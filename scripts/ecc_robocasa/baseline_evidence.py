@@ -68,6 +68,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from scripts.ecc_robocasa.common import read_rows as read_rows
+
 #: The final test's planner names of the baseline arms.
 BASELINE_PLANNERS = ("hsp_plan", "hsp_plan_sens", "brace", "cope", "routellm")
 #: The launcher switch of a baseline arm.
@@ -254,28 +256,6 @@ def expected_for(
         "senior_max_images": senior_max_images,
         "task": task,
     }
-
-
-def read_rows(path: Path) -> tuple[list[dict[str, Any]], int]:
-    """(rows, unparsable lines) of a JSON-lines file; no file -> ([], 0)."""
-    try:
-        lines = path.read_text(errors="replace").splitlines()
-    except OSError:
-        return [], 0
-    rows, bad = [], 0
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            bad += 1
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
-        else:
-            bad += 1
-    return rows, bad
 
 
 def env_done_requests(try_dir: Path) -> set[int]:

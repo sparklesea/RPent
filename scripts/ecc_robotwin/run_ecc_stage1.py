@@ -15,7 +15,7 @@
 
 """ECC RoboTwin stage 1: device-side task-memory exploration.
 
-Qwen3.6-27B alone explores all 50 ``demo_randomized`` tasks using the first
+Qwen alone explores all 50 ``demo_randomized`` tasks using the first
 official seed entry for each task. Each task uses independent exploration
 sessions with a per-session planner timeout. The source memory is copied to
 ``memory_dir`` so the official corpus is never mutated.
@@ -32,115 +32,28 @@ import argparse
 import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-EVALUATION_PATH = ROOT / "robots" / "robotwin" / "eval" / "demo_randomized.json"
 DEFAULT_SOURCE_MEMORY = ROOT / "memory" / "robotwin"
 RUNNER = Path(__file__).resolve().parent / "run_explore_qwen.sh"
-SHARED_VLA_RUNNER = Path(__file__).resolve().parent / "run_shared_vla.sh"
 MODEL_ID = "openai-chat:qwen3.6-27b"
 
 
-def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def write_json(path: Path, value: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-
-
-def pick_free_port() -> int:
-    with socket.socket() as server:
-        server.bind(("127.0.0.1", 0))
-        return int(server.getsockname()[1])
-
-
-def start_shared_vla(
-    gpu: str, model_path: Path, run_dir: Path
-) -> tuple[subprocess.Popen, str]:
-    port = pick_free_port()
-    log_path = run_dir / f"shared_vla_gpu{gpu}.log"
-    command = [str(SHARED_VLA_RUNNER), gpu, str(port), str(model_path)]
-    environment = os.environ.copy()
-    environment["PYTHON_BIN"] = sys.executable
-    log_stream = log_path.open("w", encoding="utf-8")
-    process = subprocess.Popen(
-        command,
-        cwd=ROOT,
-        env=environment,
-        stdin=subprocess.PIPE,
-        stdout=log_stream,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-
-    deadline = time.monotonic() + 900.0
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            log_stream.close()
-            raise RuntimeError(
-                f"shared VLA on GPU {gpu} exited with code {process.returncode}; "
-                f"see {log_path}"
-            )
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=1.0):
-                log_stream.close()
-                return process, f"ws://127.0.0.1:{port}"
-        except OSError:
-            time.sleep(1.0)
-    process.terminate()
-    try:
-        process.wait(timeout=10.0)
-    except subprocess.TimeoutExpired:
-        process.kill()
-    log_stream.close()
-    raise RuntimeError(f"shared VLA on GPU {gpu} did not listen within 900s")
-
-
-def stop_shared_vla(process: subprocess.Popen) -> None:
-    if process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=10.0)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=10.0)
-    if process.stdin is not None:
-        process.stdin.close()
-
-
-def load_tasks(entry_index: int, only: set[str] | None) -> list[dict[str, Any]]:
-    evaluation = json.loads(EVALUATION_PATH.read_text(encoding="utf-8"))
-    tasks = []
-    for task_name, entries in evaluation["tasks"].items():
-        if only is not None and task_name not in only:
-            continue
-        if entry_index >= len(entries):
-            raise ValueError(
-                f"task {task_name!r} has no entry {entry_index}; "
-                f"only {len(entries)} entries are available"
-            )
-        tasks.append(
-            {
-                "task_name": task_name,
-                "seed": int(entries[entry_index]["seed"]),
-                "task_language": entries[entry_index]["task_language"],
-            }
-        )
-    if len(tasks) != 50 and only is None:
-        raise RuntimeError(f"expected 50 RoboTwin tasks, found {len(tasks)}")
-    return tasks
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from twin_runtime import (  # noqa: E402
+    environment_result,
+    load_tasks,
+    start_shared_vla,
+    stop_shared_vla,
+    utc_now,
+    write_json,
+)
 
 
 def initialize_memory(
@@ -172,21 +85,9 @@ def recipe_paths(output_dir: Path, task_name: str, seed: int) -> tuple[Path, Pat
 
 def parse_episode(output_dir: Path, task_name: str, seed: int) -> dict[str, Any]:
     audit, recipe = recipe_paths(output_dir, task_name, seed)
-    states_path = output_dir / "states.json"
-    environment_success = None
-    if states_path.is_file():
-        try:
-            states = json.loads(states_path.read_text(encoding="utf-8"))
-            environment_success = any(
-                (step.get("result") or {}).get("episode_status", {}).get("eval_success")
-                is True
-                for step in reversed(states.get("steps") or [])
-            )
-        except (OSError, json.JSONDecodeError):
-            environment_success = None
     return {
         "solved": audit.is_file() and recipe.is_file(),
-        "environment_success": environment_success,
+        "environment_success": environment_result(output_dir)["environment_success"],
         "audit": str(audit) if audit.exists() else None,
         "recipe": str(recipe) if recipe.exists() else None,
     }
@@ -242,6 +143,7 @@ def run_task(
     environment = os.environ.copy()
     environment.update(
         {
+            "RACE_WORKER_MODEL": settings.get("model", MODEL_ID),
             "TASK_NAME": task_name,
             "SEED": str(seed),
             "OUTPUT_DIR": str(output_dir),
@@ -299,7 +201,7 @@ def run_task(
         "seed": seed,
         "task_language": task["task_language"],
         "gpu": gpu,
-        "model": MODEL_ID,
+        "model": settings.get("model", MODEL_ID),
         "reasoning_effort": "none",
         "planner_timeout_s": settings["planner_timeout_s"],
         "tool_timeout_s": settings["tool_timeout_s"],
@@ -326,7 +228,7 @@ def update_status(
         run_dir / "status.json",
         {
             "phase": 1,
-            "model": MODEL_ID,
+            "model": settings.get("model", MODEL_ID),
             "reasoning_effort": "none",
             "planner_timeout_s": settings["planner_timeout_s"],
             "tool_timeout_s": settings["tool_timeout_s"],
@@ -359,6 +261,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--base-url", default="https://cloud.infini-ai.com/maas")
     parser.add_argument("--rpent", default=None)
     parser.add_argument("--only", default=None, help="comma list of task names")
+    parser.add_argument(
+        "--model", default=os.environ.get("RACE_WORKER_MODEL", MODEL_ID)
+    )
     args = parser.parse_args()
     if args.sessions < 1 or args.attempts < 0:
         parser.error("--sessions must be positive and --attempts nonnegative")
@@ -387,9 +292,23 @@ def main() -> int:
     only = set(args.only.split(",")) if args.only else None
     tasks = load_tasks(args.entry_index, only)
     args.run_dir.mkdir(parents=True, exist_ok=True)
+    rows = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted(args.run_dir.glob("*/result.json"))
+    ]
+    seeds = {task["task_name"]: task["seed"] for task in tasks}
+    if any(
+        row.get("model") != args.model or row["seed"] != seeds[row["task"]]
+        for row in rows
+        if row["task"] in seeds
+    ):
+        raise ValueError(
+            "Different worker or seed in existing results. Use a new run and memory directory."
+        )
     initialize_memory(args.memory_dir, args.source_memory, tasks)
 
     settings = {
+        "model": args.model,
         "assets_path": str(Path(args.assets_path).resolve()),
         "model_path": str(Path(args.model_path).resolve()),
         "base_url": args.base_url,
@@ -408,7 +327,7 @@ def main() -> int:
         args.run_dir / "batch.json",
         {
             "stage": "ECC RoboTwin stage 1 device-side exploration",
-            "model": MODEL_ID,
+            "model": settings.get("model", MODEL_ID),
             "reasoning_effort": "none",
             "entry_index": args.entry_index,
             "sessions": args.sessions,
@@ -424,10 +343,7 @@ def main() -> int:
         },
     )
 
-    rows = [
-        json.loads(path.read_text(encoding="utf-8"))
-        for path in sorted(args.run_dir.glob("*/result.json"))
-    ]
+    rows = [row for row in rows if row["task"] in seeds]
     finished_tasks = {row["task"] for row in rows}
     pending = [task for task in tasks if task["task_name"] not in finished_tasks]
     update_status(args.run_dir, rows, len(tasks), settings)
@@ -475,7 +391,7 @@ def main() -> int:
                     "seed": task["seed"],
                     "task_language": task["task_language"],
                     "gpu": gpu_by_task[task_name],
-                    "model": MODEL_ID,
+                    "model": settings.get("model", MODEL_ID),
                     "reasoning_effort": "none",
                     "planner_timeout_s": settings["planner_timeout_s"],
                     "tool_timeout_s": settings["tool_timeout_s"],

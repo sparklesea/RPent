@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# One RoboTwin evaluation cell with Qwen3.6-27B (thinking disabled).
+# One RoboTwin evaluation cell with Qwen (thinking disabled).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 
-: "${TASK_NAME:?}" "${SEED:?}" "${OUTPUT_DIR:?}" "${MEMORY_DIR:?}" "${GPU:?}"
+: "${TASK_NAME:?}" "${SEED:?}" "${OUTPUT_DIR:?}" "${GPU:?}"
 : "${ROBOTWIN_ASSETS_PATH:?}" "${INFINI_BASE_URL:?}" "${INFINI_API_KEY:?}"
 
 v1() {
@@ -41,6 +41,11 @@ else
   )
 fi
 
+case "${RACE_MEMORY_PROFILE:-local}" in
+  local) MEMORY_ARGS=(--memory-profile local --memory-dir "${MEMORY_DIR:?}") ;;
+  hf) MEMORY_ARGS=(--memory-profile hf) ;;
+  *) echo "Expected local or hf memory" >&2; exit 2 ;;
+esac
 mkdir -p "$OUTPUT_DIR"
 exec "$RPENT_BIN" \
   --robot robotwin \
@@ -48,11 +53,10 @@ exec "$RPENT_BIN" \
   --task-config demo_randomized \
   --seed "$SEED" \
   --planner api \
-  --model openai-chat:qwen3.6-27b \
+  --model "${RACE_WORKER_MODEL:-openai-chat:qwen3.6-27b}" \
   --base-url "$(v1 "$INFINI_BASE_URL")" \
   --reasoning-effort none \
-  --memory-profile local \
-  --memory-dir "$MEMORY_DIR" \
+  "${MEMORY_ARGS[@]}" \
   --planner-timeout-s "${SESSION_TIMEOUT_S:-1200}" \
   --max-turns "${MAX_TURNS:-100}" \
   --max-episode-steps "${MAX_EPISODE_STEPS:-10000}" \

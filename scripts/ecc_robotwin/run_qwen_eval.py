@@ -33,74 +33,20 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-EVALUATION_PATH = ROOT / "robots" / "robotwin" / "eval" / "demo_randomized.json"
 RUNNER = Path(__file__).resolve().parent / "run_eval_qwen.sh"
 MODEL_ID = "openai-chat:qwen3.6-27b"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run_ecc_stage1 import (  # noqa: E402
+from twin_runtime import (  # noqa: E402
+    environment_result,
+    evaluation_dir,
+    load_runs,
     start_shared_vla,
     stop_shared_vla,
     utc_now,
+    validate_memory,
     write_json,
 )
-
-
-def load_runs(entry_indexes: list[int]) -> list[dict[str, Any]]:
-    evaluation = json.loads(EVALUATION_PATH.read_text(encoding="utf-8"))
-    runs: list[dict[str, Any]] = []
-    for entry_index in entry_indexes:
-        for task_name, entries in evaluation["tasks"].items():
-            if entry_index >= len(entries):
-                raise ValueError(
-                    f"task {task_name!r} has no entry {entry_index}; "
-                    f"only {len(entries)} entries are available"
-                )
-            entry = entries[entry_index]
-            runs.append(
-                {
-                    "entry_index": entry_index,
-                    "task_name": task_name,
-                    "seed": int(entry["seed"]),
-                    "task_language": entry["task_language"],
-                }
-            )
-    if len(runs) != 50 * len(entry_indexes):
-        raise RuntimeError(
-            f"expected {50 * len(entry_indexes)} runs, found {len(runs)}"
-        )
-    return runs
-
-
-def validate_memory(memory_dir: Path, runs: list[dict[str, Any]]) -> None:
-    task_specific = memory_dir / "task-specific"
-    if not task_specific.is_dir():
-        raise RuntimeError(f"memory task-specific directory not found: {task_specific}")
-    for run in runs:
-        stem = f"robotwin_{run['task_name']}_demo_randomized_s0"
-        for suffix in (".json", "_recipe.jsonl"):
-            if not (task_specific / f"{stem}{suffix}").is_file():
-                raise RuntimeError(f"memory reference missing: {stem}{suffix}")
-
-
-def parse_episode(output_dir: Path) -> dict[str, Any]:
-    states_path = output_dir / "states.json"
-    environment_success = None
-    if states_path.is_file():
-        try:
-            states = json.loads(states_path.read_text(encoding="utf-8"))
-            environment_success = any(
-                (step.get("result") or {}).get("episode_status", {}).get("eval_success")
-                is True
-                for step in reversed(states.get("steps") or [])
-            )
-        except (OSError, json.JSONDecodeError):
-            environment_success = None
-    return {
-        "solved": environment_success is True,
-        "environment_success": environment_success,
-        "states": str(states_path) if states_path.exists() else None,
-    }
 
 
 def run_episode(
@@ -114,15 +60,15 @@ def run_episode(
     task_name = run["task_name"]
     seed = run["seed"]
     entry_index = run["entry_index"]
-    output_dir = run_dir / f"{task_name}_entry{entry_index}_s{seed}"
+    output_dir = evaluation_dir(run_dir, run)
     result_path = output_dir / "result.json"
-    if result_path.exists():
-        return json.loads(result_path.read_text(encoding="utf-8"))
 
     output_dir.mkdir(parents=True, exist_ok=True)
     environment = os.environ.copy()
     environment.update(
         {
+            "RACE_MEMORY_PROFILE": settings["memory_profile"],
+            "RACE_WORKER_MODEL": settings["model"],
             "TASK_NAME": task_name,
             "SEED": str(seed),
             "OUTPUT_DIR": str(output_dir),
@@ -164,20 +110,21 @@ def run_episode(
             )
 
     result = {
-        "phase": "qwen-memory-eval",
+        "phase": settings["phase"],
+        "memory_profile": settings["memory_profile"],
         "task": task_name,
         "entry_index": entry_index,
         "seed": seed,
         "task_language": run["task_language"],
         "gpu": gpu,
-        "model": MODEL_ID,
+        "model": settings["model"],
         "reasoning_effort": "none",
         "planner_timeout_s": settings["timeout_s"],
         "tool_timeout_s": settings["timeout_s"],
         "exit_code": return_code,
         "subprocess_timeout": timed_out,
         "elapsed_s": round(time.monotonic() - started, 1),
-        **parse_episode(output_dir),
+        **environment_result(output_dir),
         "finished_at": utc_now(),
     }
     write_json(result_path, result)
@@ -189,6 +136,7 @@ def update_status(
     rows: list[dict[str, Any]],
     total: int,
     entry_indexes: list[int],
+    settings: dict[str, Any],
 ) -> None:
     by_entry = {
         entry_index: {
@@ -203,8 +151,9 @@ def update_status(
     write_json(
         run_dir / "status.json",
         {
-            "phase": "qwen-memory-eval",
-            "model": MODEL_ID,
+            "phase": settings["phase"],
+            "memory_profile": settings["memory_profile"],
+            "model": settings["model"],
             "reasoning_effort": "none",
             "task_config": "demo_randomized",
             "entry_indexes": entry_indexes,
@@ -217,7 +166,9 @@ def update_status(
     )
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(
+    default_model: str = MODEL_ID, memory_profile: str = "local"
+) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("run_dir", type=Path)
     parser.add_argument("memory_dir", type=Path)
@@ -232,6 +183,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-episode-steps", type=int, default=10000)
     parser.add_argument("--base-url", default="https://cloud.infini-ai.com/maas")
     parser.add_argument("--rpent", default=None)
+    parser.add_argument(
+        "--model",
+        default=os.environ.get("RACE_WORKER_MODEL", default_model),
+        help="RPent model ID, including its provider prefix",
+    )
+    parser.add_argument(
+        "--memory-profile", choices=("local", "hf"), default=memory_profile
+    )
     args = parser.parse_args()
     if args.workers_per_gpu < 1:
         parser.error("--workers-per-gpu must be positive")
@@ -250,8 +209,8 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def main() -> int:
-    args = parse_args()
+def main(*, default_model: str = MODEL_ID, memory_profile: str = "local") -> int:
+    args = parse_args(default_model, memory_profile)
     if not RUNNER.is_file():
         raise RuntimeError(f"evaluation runner not found: {RUNNER}")
     if not Path(args.assets_path).is_dir():
@@ -261,11 +220,40 @@ def main() -> int:
     if not os.environ.get("INFINI_API_KEY"):
         raise RuntimeError("INFINI_API_KEY is required")
 
+    if args.memory_profile == "hf":
+        # RPent resolves the HF corpus from the repository and rejects --memory-dir.
+        corpus = Path(os.environ.get("RPENT_REPO_ROOT") or ROOT) / "memory" / "robotwin"
+        if args.memory_dir.resolve() != corpus.resolve():
+            raise ValueError(
+                f"The hf profile reads {corpus}. Use --memory-profile local for a custom corpus."
+            )
     runs = load_runs(args.entry_indexes)
+    rows = []
+    for run in runs:
+        path = evaluation_dir(args.run_dir, run) / "result.json"
+        if path.is_file():
+            row = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                row.get("model") != args.model
+                or row.get(
+                    "memory_profile",
+                    "hf" if row.get("phase") == "qwen38-gpt-memory-eval" else "local",
+                )
+                != args.memory_profile
+            ):
+                raise ValueError(
+                    f"Different evaluation settings in {path}. Use a separate run directory."
+                )
+            rows.append(row)
     args.run_dir.mkdir(parents=True, exist_ok=True)
-    validate_memory(args.memory_dir, runs)
+    validate_memory(args.memory_dir, runs, args.memory_profile)
 
     settings = {
+        "model": args.model,
+        "phase": "qwen38-gpt-memory-eval"
+        if args.memory_profile == "hf" and args.model == "openai-chat:qwen3.8-27b"
+        else "qwen-memory-eval",
+        "memory_profile": args.memory_profile,
         "assets_path": str(Path(args.assets_path).resolve()),
         "model_path": str(Path(args.model_path).resolve()),
         "base_url": args.base_url,
@@ -281,7 +269,8 @@ def main() -> int:
         args.run_dir / "batch.json",
         {
             "stage": "RoboTwin Qwen memory evaluation",
-            "model": MODEL_ID,
+            "memory_profile": args.memory_profile,
+            "model": settings["model"],
             "reasoning_effort": "none",
             "entry_indexes": args.entry_indexes,
             "timeout_s": args.timeout_s,
@@ -294,17 +283,13 @@ def main() -> int:
         },
     )
 
-    rows = [
-        json.loads(path.read_text(encoding="utf-8"))
-        for path in sorted(args.run_dir.glob("*/result.json"))
-    ]
     finished_runs = {(row["task"], row["entry_index"], row["seed"]) for row in rows}
     pending = [
         run
         for run in runs
         if (run["task_name"], run["entry_index"], run["seed"]) not in finished_runs
     ]
-    update_status(args.run_dir, rows, len(runs), args.entry_indexes)
+    update_status(args.run_dir, rows, len(runs), args.entry_indexes, settings)
 
     gpus = [gpu.strip() for gpu in args.gpus.split(",") if gpu.strip()]
     batches = {gpu: pending[index :: len(gpus)] for index, gpu in enumerate(gpus)}
@@ -312,7 +297,7 @@ def main() -> int:
     executors = []
     futures = {}
     try:
-        for gpu in gpus:
+        for gpu in gpus if pending else []:
             shared_vlas[gpu] = start_shared_vla(
                 gpu, Path(settings["model_path"]), args.run_dir
             )
@@ -336,7 +321,7 @@ def main() -> int:
         for future in as_completed(futures):
             result = future.result()
             rows.append(result)
-            update_status(args.run_dir, rows, len(runs), args.entry_indexes)
+            update_status(args.run_dir, rows, len(runs), args.entry_indexes, settings)
             print(
                 json.dumps(
                     {
@@ -357,7 +342,7 @@ def main() -> int:
         for process, _ in shared_vlas.values():
             stop_shared_vla(process)
 
-    update_status(args.run_dir, rows, len(runs), args.entry_indexes)
+    update_status(args.run_dir, rows, len(runs), args.entry_indexes, settings)
     write_json(
         args.run_dir / "summary.json",
         {
@@ -370,4 +355,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

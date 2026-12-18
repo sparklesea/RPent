@@ -1,19 +1,20 @@
-# APXInf-RACE on RoboCasa365 (Target50): Benchmark & Routing Search Suite
+# APXInf-RACE on RoboCasa365 Target50
 
-End-to-end **APXInf-RACE** pipeline and baseline evaluation suite on the 50 **RoboCasa365 Target50** tasks (5 evaluation seeds per task = 250 test episodes per arm).
+The [example configuration](config.example.toml) uses Qwen3.8-27B and GPT-6 Astra
+at high effort. Append the section printed by `python final_test.py example-config`
+to a private copy and set the product paths. Its selected arm runs 50 tasks on
+seeds 1 and 2 twice each, for 200 episodes.
 
-## Pipeline Map
-
-| Paper Component | Script / Module | Purpose |
+| Step | Entry point | Output |
 |---|---|---|
-| **T1 Stage 1** — Edge Task Memory Consolidation | `scripts/ecc_robocasa/stage1.py`, `explore_cell.sh`, `robots/robocasa/memory.py` | On-device worker explores seed 0 from cloud memory and freezes a SHA-256 content-addressed native edge memory corpus |
-| **T1 Stage 2** — Importance-Guided 6-Config Routing Search | `scripts/ecc_robocasa/stage2.py`, `hybrid_cell.sh`, `hybrid_episode.py` | Searches the 6-rung `(plan, K, N)` escalation ladder $\theta_1 \dots \theta_6$ per task with monotonic early stopping |
-| **T1 Stage 3** — Targeted Failure Reflection & Corrections | `scripts/ecc_robocasa/stage3.py`, `reflect.py`, `reflect_client.py` | Synthesizes targeted failure-recovery corrections from unsolved trajectories without inflating steady-state prompts |
-| **T2** — Shared-VLA Concurrent Search & Queue-Wait Accounting | `robots/robocasa/vla_server.py`, `vla_server.sh`, `rpent/utils/sys_meas.py` | Multiplexes concurrent episodes onto shared RLDX VLA GPUs via per-session FIFO queues while excluding queue wait from planner timeout budgets |
-| **Fast-Mode & Latency Optimizations** | `rpent/planner/escalation.py`, `rpent/planner/base.py`, `robots/robocasa/env_server.py` | Block-aligned image windowing (`RPENT_HISTORY_IMAGE_BLOCK`), two-step `stop_verdict` verification, adaptive worker thinking, and lazy offscreen rendering (`RPENT_RLDX_LAZY_RENDER`) |
-| **Held-Out Evaluation & Baselines** | `scripts/ecc_robocasa/final_test.py`, `rpent/planner/baselines/{hsp_plan,brace,cope,routellm}.py`, `routellm_calibrate.py` | Evaluates held-out seeds 1–5 across `APXInf-RACE`, ablations, and edge-cloud baselines (**HSP-Plan**, **BRACE**, **COPE**, **RouteLLM**) with full evidence verification |
+| Explore seed 0 | `stage1.py` | Frozen task memory |
+| Search seed 11 | `stage2.py` | First successful routing rule per task, or the last rule |
+| Evaluate | `final_test.py` | Episode records and scores computed in `scoring.py` |
+| Optional corrections | `stage3.py` | Verified corrections for an additional evaluation arm |
 
----
+The [experiment guide](../README.md) maps the paper to the runners. See
+`rpent/planner/baselines.py` for the baseline adapters and `hybrid_episode.py`
+for the routing checks shared by search and evaluation.
 
 ## Stage 1 Runner (`stage1.py`)
 
@@ -93,7 +94,7 @@ setsid -f nohup $PY $S run --run-id s1_full --go --concurrency 2 > /tmp/s1_full.
 $PY $S status --run-id s1_full --tasks-table
 # when the smoke checks below pass: full speed (read before every launch, capped by scheduler.max_slots
 # and by the slots of the endpoints that are up)
-echo 50 > <runs_dir>/s1_full/concurrency
+echo 16 > <runs_dir>/s1_full/concurrency
 ```
 
 Smoke checks on the first cells (`<run>/tasks/<Task>/try1/`, `progress.jsonl`):
@@ -115,8 +116,7 @@ full budget (up to 5 x 2400 s of planner time); a smoke run with
 `--tasks NavigateKitchen,TurnOnElectricKettle` reaches the solve-and-publish path sooner.
 
 - **Concurrency.** Each `[[endpoints]]` entry is one shared RLDX server (its own port) with `slots`
-  cells; several entries may share a GPU (measured full speed: 3 servers x 8-9 cells per GPU,
-  64 GB). The config is refused when a GPU's plan (`servers.server_mb` per server +
+  cells. The example uses one server and eight slots on each of two GPUs. The config is refused when a GPU's plan (`servers.server_mb` per server +
   `servers.cell_mb` per slot) exceeds `gpus.plan_max_mb`. `scheduler.max_slots` caps the total,
   and a number in `<run>/concurrency` sets the live limit below that cap (read before every
   launch; `--concurrency N` writes it at start). A cell goes to the endpoint with the most free
@@ -249,8 +249,8 @@ stage 3 and the final test), `hybrid_cell.sh` (one hybrid episode).
 
 | Item | Value (config key) |
 |---|---|
-| Planner | Qwen worker plus GPT-6 senior at low effort with the 0.2 share cap: the Target50 launcher's base arm (same `RPENT_*`, `RLDX_*`, CPU rendering, credentials sourced from a file) |
-| Ladder | `stage2.ladder` (empty: the ECC rule's six rungs (plan, K, N) = (Qwen,12,4), (GPT-6,12,4), (Qwen,6,4), (GPT-6,6,4), (GPT-6,6,3), (GPT-6,6,2), named `c1_qwenplan_K12_N4` ... `c6_gptplan_K6_N2` as in `scripts/ecc/run_ecc_stage2.py`). "GPT-6 plan" is the plain plan turn; Qwen plan is `RPENT_ESCALATION_PLAN=0`; K is `RPENT_ESCALATION_CHECKIN`; N is `RPENT_ESCALATION_ERRORS` |
+| Planner | The example sets GPT-6 effort to high, `max_share = 1.0`, `stall = "off"` and `max_vetoes = 0`. Existing configurations keep their settings. |
+| Ladder | `stage2.ladder` defaults to (Qwen,12,4), (GPT-6,12,4), (Qwen,6,4), (GPT-6,6,4), (GPT-6,6,3), (GPT-6,6,2). Each tuple specifies the initial planner, check-in interval K and consecutive error threshold N. |
 | Seed / split | `stage2.seed` = 11 (refused if equal to stage 1's seed), environment split `target`; every rung of a task plays the same seed-11 scene |
 | Memory | the frozen stage-1 corpus `stage2.s1_product`/corpus, `--memory-profile local`, read-only: evaluation's RoboCasa memory manager refuses writes, the frozen files are 0444, `hybrid_cell.sh` refuses a writable corpus, and the corpus hash is checked after every launch |
 | Budget | one valid episode per rung, planner timeout `stage2.timeout_s_by_split` (Target50: 1800 s atomic, 3600 s composite; a timeout is a valid failure), `episode.max_turns` = 100 |
@@ -287,11 +287,10 @@ the launch an infrastructure error and writes `STOP` (running cells drain and ar
 `stage2.require_config_row` (default true) refuses code without the config row, since it is the
 only record of N. Each episode records how often the errors trigger fired.
 
-**Scheduling.** One job per (task, rung), or per (task, rung, attempt) with N > 1, on
-`common.Scheduler`: all tasks run in parallel, a task's jobs one after another (rung k+1 only
-after rung k failed validly, attempt a+1 only after attempt a succeeded validly; with fewer slots
-than tasks, every task's job at step s goes before any job at step s+1), infrastructure retries
-first, render retries last.
+**Scheduling.** A task advances after a valid failure. With `stage2.strict_rounds = true`,
+the scheduler finishes the current rung across tasks before launching the next.
+When omitted, a free slot can start the next eligible rung immediately.
+Infrastructure retries come first within a rung, render retries last.
 Slots, the live `concurrency` file, the launch ceiling (tasks x rungs x N + tasks x infra retries +
 tasks, or `scheduler.max_total_launches`), the infrastructure breaker, the cost ceiling, `STOP`,
 resume and adoption of live cells work as in stage 1.
@@ -303,7 +302,7 @@ $PY /path/to/ecc-code/scripts/ecc_robocasa/stage1.py verify /path/to/runs/s1_ful
 $PY $S plan --run-id s2_full                    # dry run: S1 product verified, ladder, first launch; starts nothing
 setsid -f nohup $PY $S run --run-id s2_full --go --concurrency 2 > /path/to/s2_full.out 2>&1 < /dev/null
 $PY $S status --run-id s2_full --tasks-table    # progress bar, per split: decided/running/queued/blocked, rungs, $
-echo 50 > /path/to/runs/s2_full/concurrency     # full speed once the first episodes look right
+echo 16 > /path/to/runs/s2_full/concurrency     # full speed once the first episodes look right
 $PY $S stop --run-id s2_full [--now]            # drain (or stop the running cells: relaunched, not counted)
 $PY $S verify /path/to/runs/s2_full/product     # recompute the frozen rules' hashes
 $PY $S rules /path/to/runs/s2_full/product      # one line per task, and the summary

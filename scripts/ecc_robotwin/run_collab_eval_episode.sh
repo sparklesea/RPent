@@ -54,12 +54,12 @@ fi
 
 mkdir -p "$OUTPUT_DIR"
 exec "$RPENT_BIN" \
-  --robot robotwin \
+  --robot "${RACE_ROBOT:-robotwin}" \
   --task-name "$TASK_NAME" \
   --task-config demo_randomized \
   --seed "$SEED" \
   --planner api \
-  --model openai-chat:qwen3.6-27b \
+  --model "${RACE_WORKER_MODEL:-openai-chat:qwen3.6-27b}" \
   --base-url "$(v1 "$INFINI_BASE_URL")" \
   --reasoning-effort none \
   --memory-profile local \

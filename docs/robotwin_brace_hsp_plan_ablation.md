@@ -312,7 +312,7 @@ replan”，直接统计 `escalation.jsonl` 中 `role=senior` 且 `reason=time_r
 
 入口文件：
 
-- `scripts/ecc_robotwin/run_ecc_stage2_random_qwen38.py`
+- `scripts/ecc_robotwin/run_ecc_stage2_random.py`（Qwen3.8 入口保留原命令）
 - `scripts/ecc_robotwin/run_ecc_stage2_qwen38_episode.sh`
 
 ### 4.2 配置空间

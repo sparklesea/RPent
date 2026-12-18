@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""LIBERO-PRO 80-task batch: Qwen-led api planner + GPT escalation, shared VLA/SAM3.
+# Copyright 2026 The RPent Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
-8 suites ({10, goal, object, spatial} x {swap, task}) x tasks 0-9, seed 1, one attempt
-per task, PARALLEL tasks at a time.  Each task runs run_escalation_smoke.sh with its own
-env_server and the shared perception servers from start_shared_perception.sh.
+"""Run LIBERO-Pro cells against the shared VLA and SAM3 servers.
 
-Resumable: tasks with a result.json are skipped.  A task whose planner never started
-(service/infra failure before turn 1) is relaunched up to INFRA_RETRIES times.
-
-RUNNER_SCRIPT=run_explore_qwen.sh (with MEMORY_DIR) runs exploration cells instead.
-
-Usage: python3 scripts/ecc/run_escalation_batch80.py RUN_DIR [--parallel 5] [--only suite:task,...] [--repeats N]
+RUNNER_SCRIPT selects the launcher. Resume completed episodes and retry
+launches that never reach the first planner turn.
 """
 
 import argparse
@@ -18,15 +24,21 @@ import json
 import os
 import re
 import subprocess
-import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 SUITES = [
-    "libero_10_swap", "libero_10_task", "libero_goal_swap", "libero_goal_task",
-    "libero_object_swap", "libero_object_task", "libero_spatial_swap", "libero_spatial_task",
+    "libero_10_swap",
+    "libero_10_task",
+    "libero_goal_swap",
+    "libero_goal_task",
+    "libero_object_swap",
+    "libero_object_task",
+    "libero_spatial_swap",
+    "libero_spatial_task",
 ]
 TASKS = [(suite, i) for i in range(10) for suite in SUITES]
 SEED = 1
@@ -34,7 +46,9 @@ INFRA_RETRIES = 2
 
 
 def write_json(path: Path, value) -> None:
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    path.write_text(
+        json.dumps(value, ensure_ascii=False, indent=2, default=str), encoding="utf-8"
+    )
 
 
 def prune_npz(out: Path) -> None:
@@ -51,15 +65,6 @@ def prune_npz(out: Path) -> None:
     for path in sorted(out.rglob("*.npz"), key=lambda p: len(p.parts), reverse=True):
         if path.is_dir() and not any(path.iterdir()):
             path.rmdir()
-    # Codex keeps a ~25 MB rollout per episode in its home; finished ones are not reused.
-    sessions = Path("/mnt/user_dir/hanjinchen/lijinhao/duanyun/codex-home-rpent/sessions")
-    cutoff = time.time() - 30 * 60
-    for path in sessions.rglob("rollout-*.jsonl") if sessions.is_dir() else ():
-        try:
-            if path.stat().st_mtime < cutoff:
-                path.unlink()
-        except OSError:
-            pass
 
 
 def outcome(out: Path) -> dict:
@@ -90,37 +95,105 @@ def outcome(out: Path) -> dict:
     }
 
 
-def run_one(run_dir: Path, index: int, suite: str, task: int, slots: threading.Semaphore,
-            rep: int | None = None, seed: int = SEED) -> None:
-    out = run_dir / (f"{index:02d}_{suite}_task{task}_seed{seed}" + (f"_r{rep}" if rep is not None else ""))
-    label = f"{index:02d} {suite} t{task} s{seed}" + (f" r{rep}" if rep is not None else "")
-    if (out / "result.json").exists():
+def run_one(
+    run_dir: Path,
+    index: int,
+    suite: str,
+    task: int,
+    rep: int | None = None,
+    seed: int = SEED,
+) -> None:
+    out = run_dir / (
+        f"{index:02d}_{suite}_task{task}_seed{seed}"
+        + (f"_r{rep}" if rep is not None else "")
+    )
+    label = f"{index:02d} {suite} t{task} s{seed}" + (
+        f" r{rep}" if rep is not None else ""
+    )
+    path = out / "result.json"
+    if path.is_file() and json.loads(path.read_text())["started"]:
         return
-    with slots:
-        for attempt in range(INFRA_RETRIES + 1):
-            out.mkdir(parents=True, exist_ok=True)
-            env = {**os.environ, "SUITE": suite, "TASK": str(task), "SEED": str(seed), "OUTPUT_DIR": str(out),
-                   "VLA_ENDPOINT": "http://127.0.0.1:51157", "SAM3_ENDPOINT": "http://127.0.0.1:56897"}
-            started = time.time()
-            with open(out / f"stdout.attempt{attempt}.log", "w") as log:
-                proc = subprocess.Popen([str(ROOT / os.environ.get("RUNNER_SCRIPT", "run_escalation_smoke.sh"))], env=env, stdout=log,
-                                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
-                write_json(out / "launch.json", {"suite": suite, "task": task, "seed": seed, "pid": proc.pid,
-                                                 "attempt": attempt, "started_at": datetime.now(timezone.utc)})
-                print(f"start {label} attempt={attempt} pid={proc.pid}", flush=True)
-                rc = proc.wait()
-            res = {"suite": suite, "task": task, "seed": seed, "repeat": rep, "returncode": rc, "attempt": attempt,
-                   "wall_s": round(time.time() - started, 1), **outcome(out)}
-            if res["started"] or attempt == INFRA_RETRIES:
-                break
-            print(f"infra-retry {label}: {res['last_error']}", flush=True)
-            for stale in out.glob("transcript_*.json"):
-                stale.rename(stale.with_suffix(f".attempt{attempt}.json"))
-            time.sleep(10)
-        write_json(out / "result.json", res)
-        prune_npz(out)
-        print(f"done  {label} success={res['success']} turns={res['turns']} "
-              f"retries={res['api_retries']} rc={rc}", flush=True)
+    res = launch(
+        out,
+        suite,
+        task,
+        seed,
+        label,
+        os.environ.get("RUNNER_SCRIPT", "run_escalation_smoke.sh"),
+        os.environ,
+    )
+    res["repeat"] = rep
+    write_json(out / "result.json", res)
+    prune_npz(out)
+    print(
+        f"done  {label} success={res['success']} turns={res['turns']} "
+        f"retries={res['api_retries']} rc={res['returncode']}",
+        flush=True,
+    )
+
+
+def launch(
+    out: Path,
+    suite: str,
+    task: int,
+    seed: int,
+    label: str,
+    runner: str,
+    environment,
+    config=None,
+) -> dict:
+    """Retry startup errors without counting them as completed episodes."""
+    for attempt in range(INFRA_RETRIES + 1):
+        out.mkdir(parents=True, exist_ok=True)
+        env = {
+            **environment,
+            "SUITE": suite,
+            "TASK": str(task),
+            "SEED": str(seed),
+            "OUTPUT_DIR": str(out),
+            "VLA_ENDPOINT": "http://127.0.0.1:51157",
+            "SAM3_ENDPOINT": "http://127.0.0.1:56897",
+        }
+        started = time.time()
+        with open(out / f"stdout.attempt{attempt}.log", "w") as log:
+            proc = subprocess.Popen(
+                [str(ROOT / runner)],
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            write_json(
+                out / "launch.json",
+                {
+                    "suite": suite,
+                    "task": task,
+                    "seed": seed,
+                    "pid": proc.pid,
+                    **({"config": list(config)} if config is not None else {}),
+                    "attempt": attempt,
+                    "started_at": datetime.now(timezone.utc),
+                },
+            )
+            print(f"start {label} attempt={attempt} pid={proc.pid}", flush=True)
+            rc = proc.wait()
+        res = {
+            "suite": suite,
+            "task": task,
+            "seed": seed,
+            "returncode": rc,
+            "attempt": attempt,
+            "wall_s": round(time.time() - started, 1),
+            **outcome(out),
+        }
+        if res["started"] or attempt == INFRA_RETRIES:
+            break
+        print(f"infra-retry {label}: {res['last_error']}", flush=True)
+        for stale in out.glob("transcript_*.json"):
+            stale.rename(stale.with_suffix(f".json.attempt{attempt}"))
+        time.sleep(10)
+    return res
 
 
 def main() -> None:
@@ -128,9 +201,16 @@ def main() -> None:
     ap.add_argument("run_dir", type=Path)
     ap.add_argument("--parallel", type=int, default=5)
     ap.add_argument("--only", default=None, help="comma list of suite:task to (re)run")
-    ap.add_argument("--repeats", type=int, default=1, help="independent runs per task (same seed)")
-    ap.add_argument("--seeds", default=str(SEED), help="comma list of env seeds (default 1)")
-    ap.add_argument("--planner-label", default="api qwen3.6-27b (Infini) + GPT-6-astra escalation (Sorux)")
+    ap.add_argument(
+        "--repeats", type=int, default=1, help="independent runs per task (same seed)"
+    )
+    ap.add_argument(
+        "--seeds", default=str(SEED), help="comma list of env seeds (default 1)"
+    )
+    ap.add_argument(
+        "--planner-label",
+        default=os.environ.get("RACE_WORKER_MODEL", "openai-chat:qwen3.6-27b"),
+    )
     args = ap.parse_args()
     only = None
     if args.only:
@@ -139,38 +219,67 @@ def main() -> None:
         if unknown:
             raise SystemExit(f"unknown tasks: {sorted(unknown)}")
     seeds = [int(x) for x in args.seeds.split(",")]
+    if args.repeats < 1 or args.parallel < 1:
+        ap.error("repeats and parallel must be positive")
     args.run_dir.mkdir(parents=True, exist_ok=True)
-    write_json(args.run_dir / "batch.json", {
-        "task_set": "LIBERO-PRO 8 suites x 10 tasks", "suites": SUITES, "seeds": seeds,
-        "parallel": args.parallel, "planner": args.planner_label,
-        "attempts_per_task": 1, "repeats": args.repeats, "started_at": datetime.now(timezone.utc),
-        "only": sorted(only) if only else None,
-    })
-    slots = threading.Semaphore(args.parallel)
-    threads = []
-    # Repeat-major order so every task gets its first runs before any fourth.
-    for seed, r in [(seed, r) for seed in seeds for r in range(args.repeats)]:
-        for index, (suite, task) in enumerate(TASKS, 1):
-            if only is not None and (suite, task) not in only:
-                continue
-            th = threading.Thread(target=run_one, args=(args.run_dir, index, suite, task, slots,
-                                                        r if args.repeats > 1 else None, seed))
-            th.start()
-            threads.append(th)
-            time.sleep(0.05)  # keep launch order roughly FIFO through the semaphore
-    for th in threads:
-        th.join()
-    rows = [json.loads(p.read_text()) for p in sorted(args.run_dir.glob("*/result.json"))]
-    write_json(args.run_dir / "summary.json", {
-        "only": sorted(only) if only else None,
-        "finished": len(rows), "success": sum(r["success"] for r in rows),
-        "by_suite": {s: f"{sum(r['success'] for r in rows if r['suite'] == s)}/"
-                        f"{sum(1 for r in rows if r['suite'] == s)}" for s in SUITES},
-        "by_task": {f"{s}:{t}": f"{sum(r['success'] for r in rows if (r['suite'], r['task']) == (s, t))}/"
-                                f"{sum(1 for r in rows if (r['suite'], r['task']) == (s, t))}"
-                    for s, t in TASKS if any((r['suite'], r['task']) == (s, t) for r in rows)},
-    })
-    print(json.dumps(json.loads((args.run_dir / "summary.json").read_text()), indent=2), flush=True)
+    write_json(
+        args.run_dir / "batch.json",
+        {
+            "task_set": "LIBERO-PRO 8 suites x 10 tasks",
+            "suites": SUITES,
+            "seeds": seeds,
+            "parallel": args.parallel,
+            "planner": args.planner_label,
+            "attempts_per_task": 1,
+            "repeats": args.repeats,
+            "started_at": datetime.now(timezone.utc),
+            "only": sorted(only) if only else None,
+        },
+    )
+    with ThreadPoolExecutor(max_workers=args.parallel) as pool:
+        jobs = [
+            pool.submit(
+                run_one,
+                args.run_dir,
+                index,
+                suite,
+                task,
+                r if args.repeats > 1 else None,
+                seed,
+            )
+            for seed in seeds
+            for r in range(args.repeats)
+            for index, (suite, task) in enumerate(TASKS, 1)
+            if only is None or (suite, task) in only
+        ]
+        for job in jobs:
+            job.result()
+    rows = [
+        json.loads(p.read_text()) for p in sorted(args.run_dir.glob("*/result.json"))
+    ]
+    write_json(
+        args.run_dir / "summary.json",
+        {
+            "only": sorted(only) if only else None,
+            "finished": len(rows),
+            "success": sum(r["success"] for r in rows),
+            "by_suite": {
+                s: f"{sum(r['success'] for r in rows if r['suite'] == s)}/"
+                f"{sum(1 for r in rows if r['suite'] == s)}"
+                for s in SUITES
+            },
+            "by_task": {
+                f"{s}:{t}": f"{sum(r['success'] for r in rows if (r['suite'], r['task']) == (s, t))}/"
+                f"{sum(1 for r in rows if (r['suite'], r['task']) == (s, t))}"
+                for s, t in TASKS
+                if any((r["suite"], r["task"]) == (s, t) for r in rows)
+            },
+        },
+    )
+    print(
+        json.dumps(json.loads((args.run_dir / "summary.json").read_text()), indent=2),
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

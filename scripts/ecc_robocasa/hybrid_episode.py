@@ -25,7 +25,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import os
 import re
@@ -35,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from scripts.ecc_robocasa import common as C
+from scripts.ecc_robocasa.common import read_rows as read_rows
 
 SPLIT = "target"
 #: The senior's routing reasons (``rpent/planner/escalation.py``); ``control`` needs takeover.
@@ -96,7 +96,7 @@ class Rule:
         )
 
 
-#: The ECC rule's stage-2 ladder (``CONFIGS`` in ``scripts/ecc/run_ecc_stage2.py``), weakest first.
+#: RoboCasa search order, with check-ins every 12 or 6 worker requests.
 LEADER_LADDER = (
     Rule(False, 12, 4),
     Rule(True, 12, 4),
@@ -186,6 +186,9 @@ def hybrid_env(
         ECC_RC_LLVMPIPE_SCRIPT=str(cfg["paths"].get("llvmpipe_index_script") or ""),
         ECC_RC_MESA_EGL_VENDOR=str(cfg["paths"]["mesa_egl_vendor_json"]),
     )
+    for key in ("stall", "max_vetoes"):
+        if key in senior:
+            env[f"ECC_RC_{key.upper()}"] = str(senior[key])
     if stop_verdict > 0:
         env["ECC_RC_STOP_VERDICT"] = str(int(stop_verdict))
     if takeover > 0:
@@ -235,6 +238,9 @@ def expected_routing(
         "worker": model_name(str(cfg["worker"]["model"])),
         "senior": model_name(str(cfg["senior"]["model"])),
     }
+    for key in ("stall", "max_vetoes"):
+        if key in cfg["senior"]:
+            out[key] = cfg["senior"][key]
     if vla_takeover is not None:
         trigger = str(vla_takeover.get("trigger") or "vla_fail")
         if trigger not in TAKEOVER_TRIGGERS:
@@ -291,28 +297,6 @@ def takeover_draw(key: str, request: int) -> float:
 # ---------------------------------------------------------------------------
 # escalation evidence
 # ---------------------------------------------------------------------------
-
-
-def read_rows(path: Path) -> tuple[list[dict[str, Any]], int]:
-    """(rows, unparsable lines) of a JSON-lines file; no file -> ([], 0)."""
-    try:
-        lines = path.read_text(errors="replace").splitlines()
-    except OSError:
-        return [], 0
-    rows, bad = [], 0
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            bad += 1
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
-        else:
-            bad += 1
-    return rows, bad
 
 
 def config_row_problems(

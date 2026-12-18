@@ -29,12 +29,11 @@ import os
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-EVALUATION_PATH = ROOT / "robots" / "robotwin" / "eval" / "demo_randomized.json"
 RUNNER = Path(__file__).resolve().parent / "run_ecc_stage2_episode.sh"
 WORKER_MODEL = "openai-chat:qwen3.6-27b"
 SENIOR_MODEL = "openai:gpt-6-astra"
@@ -48,10 +47,13 @@ CONFIGS = [
 ]
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run_ecc_stage1 import (  # noqa: E402
+from twin_runtime import (  # noqa: E402
+    load_tasks,
+    parse_episode,
     start_shared_vla,
     stop_shared_vla,
     utc_now,
+    validate_memory,
     write_json,
 )
 
@@ -59,85 +61,6 @@ from run_ecc_stage1 import (  # noqa: E402
 def config_name(index: int, config: tuple[bool, int, int]) -> str:
     gpt_plan, checkin, errors = config
     return f"c{index + 1}_{'gptplan' if gpt_plan else 'qwenplan'}_K{checkin}_N{errors}"
-
-
-def load_tasks(entry_index: int) -> list[dict[str, Any]]:
-    evaluation = json.loads(EVALUATION_PATH.read_text(encoding="utf-8"))
-    tasks = []
-    for task_name, entries in evaluation["tasks"].items():
-        if entry_index >= len(entries):
-            raise ValueError(
-                f"task {task_name!r} has no entry {entry_index}; "
-                f"only {len(entries)} entries are available"
-            )
-        tasks.append(
-            {
-                "task_name": task_name,
-                "seed": int(entries[entry_index]["seed"]),
-                "task_language": entries[entry_index]["task_language"],
-            }
-        )
-    if len(tasks) != 50:
-        raise RuntimeError(f"expected 50 RoboTwin tasks, found {len(tasks)}")
-    return tasks
-
-
-def validate_memory(memory_dir: Path, tasks: list[dict[str, Any]]) -> None:
-    task_specific = memory_dir / "task-specific"
-    if not task_specific.is_dir():
-        raise RuntimeError(f"memory task-specific directory not found: {task_specific}")
-    for task in tasks:
-        stem = f"robotwin_{task['task_name']}_demo_randomized_s0"
-        for suffix in (".json", "_recipe.jsonl"):
-            if not (task_specific / f"{stem}{suffix}").is_file():
-                raise RuntimeError(f"stage-1 memory reference missing: {stem}{suffix}")
-
-
-def parse_episode(output_dir: Path) -> dict[str, Any]:
-    states_path = output_dir / "states.json"
-    environment_success = None
-    if states_path.is_file():
-        try:
-            states = json.loads(states_path.read_text(encoding="utf-8"))
-            environment_success = any(
-                (step.get("result") or {}).get("episode_status", {}).get("eval_success")
-                is True
-                for step in reversed(states.get("steps") or [])
-            )
-        except (OSError, json.JSONDecodeError):
-            environment_success = None
-
-    gpt_calls = 0
-    escalation_path = output_dir / "escalation.jsonl"
-    if escalation_path.is_file():
-        try:
-            gpt_calls = sum(
-                json.loads(line).get("role") == "senior"
-                for line in escalation_path.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            )
-        except (OSError, json.JSONDecodeError):
-            gpt_calls = 0
-
-    turns = None
-    finish_status = None
-    transcripts = sorted(output_dir.glob("transcript_*.json"))
-    if transcripts:
-        try:
-            transcript = json.loads(transcripts[-1].read_text(encoding="utf-8"))
-            turns = (transcript.get("stats") or {}).get("turns_used")
-            finish_status = (transcript.get("finish") or {}).get("status")
-        except (OSError, json.JSONDecodeError):
-            pass
-
-    return {
-        "solved": environment_success is True,
-        "environment_success": environment_success,
-        "gpt_calls": gpt_calls,
-        "turns": turns,
-        "finish_status": finish_status,
-        "states": str(states_path) if states_path.exists() else None,
-    }
 
 
 def run_episode(
@@ -164,12 +87,22 @@ def run_episode(
         )
     result_path = output_dir / "result.json"
     if result_path.exists():
-        return json.loads(result_path.read_text(encoding="utf-8"))
+        row = json.loads(result_path.read_text(encoding="utf-8"))
+        if (
+            row.get("worker_model") != settings["model"]
+            or row.get("seed") != task["seed"]
+        ):
+            raise ValueError(
+                f"Different model in {result_path}. Use a separate run directory."
+            )
+        if row.get("environment_success") is not None:
+            return row
 
     output_dir.mkdir(parents=True, exist_ok=True)
     environment = os.environ.copy()
     environment.update(
         {
+            "RACE_WORKER_MODEL": settings["model"],
             "TASK_NAME": task["task_name"],
             "SEED": str(task["seed"]),
             "OUTPUT_DIR": str(output_dir),
@@ -220,7 +153,7 @@ def run_episode(
         "seed": task["seed"],
         "task_language": task["task_language"],
         "gpu": gpu,
-        "worker_model": WORKER_MODEL,
+        "worker_model": settings["model"],
         "worker_reasoning_effort": "none",
         "senior_model": SENIOR_MODEL,
         "senior_reasoning_effort": "high",
@@ -243,7 +176,9 @@ def run_episode(
     return result
 
 
-def search_task(
+def run_rung(
+    index: int,
+    history: list[dict[str, Any]],
     task: dict[str, Any],
     *,
     run_dir: Path,
@@ -251,77 +186,62 @@ def search_task(
     memory_dir: Path,
     gpu: str,
     settings: dict[str, Any],
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     task_name = task["task_name"]
     rule_path = rules_dir / f"{task_name}.json"
-    if rule_path.exists():
-        existing_rule = json.loads(rule_path.read_text(encoding="utf-8"))
-        if existing_rule.get("success_threshold", 1) == settings["success_threshold"]:
-            return existing_rule
-        rule_path.unlink()
-
-    history: list[dict[str, Any]] = []
-    for index, config in enumerate(CONFIGS):
-        name = config_name(index, config)
-        attempt_results = []
-        successes = 0
-        for attempt in range(1, settings["success_threshold"] + 1):
-            result = run_episode(
-                task,
-                config,
-                run_dir=run_dir,
-                memory_dir=memory_dir,
-                gpu=gpu,
-                settings=settings,
-                attempt=attempt,
+    config = CONFIGS[index]
+    name = config_name(index, config)
+    attempt_results = []
+    successes = 0
+    for attempt in range(1, settings["success_threshold"] + 1):
+        result = run_episode(
+            task,
+            config,
+            run_dir=run_dir,
+            memory_dir=memory_dir,
+            gpu=gpu,
+            settings=settings,
+            attempt=attempt,
+        )
+        if result["environment_success"] is None:
+            raise RuntimeError(
+                f"No environment result for {task_name} at {name}. Check stdout.log before resuming."
             )
-            attempt_results.append(result)
-            if not result.get("solved"):
-                break
-            successes += 1
-
-        config_success = successes >= settings["success_threshold"]
-        history.append(
-            {
-                "config": name,
-                "success": config_success,
-                "attempts": len(attempt_results),
-                "successes": successes,
-                "gpt_calls": sum(
-                    result.get("gpt_calls", 0) for result in attempt_results
-                ),
-                "turns": [result.get("turns") for result in attempt_results],
-                "finish_status": [
-                    result.get("finish_status") for result in attempt_results
-                ],
-                "subprocess_timeout": any(
-                    bool(result.get("subprocess_timeout")) for result in attempt_results
-                ),
-            }
-        )
-        if config_success:
+        attempt_results.append(result)
+        if not result.get("solved"):
             break
+        successes += 1
 
-    chosen = next((item for item in history if item["success"]), None)
-    chosen_index = (
-        next(
-            index
-            for index, item in enumerate(history)
-            if item["config"] == chosen["config"]
-        )
-        if chosen is not None
-        else len(CONFIGS) - 1
+    config_success = successes >= settings["success_threshold"]
+    history.append(
+        {
+            "config": name,
+            "success": config_success,
+            "attempts": len(attempt_results),
+            "successes": successes,
+            "gpt_calls": sum(result.get("gpt_calls", 0) for result in attempt_results),
+            "turns": [result.get("turns") for result in attempt_results],
+            "finish_status": [
+                result.get("finish_status") for result in attempt_results
+            ],
+            "subprocess_timeout": any(
+                bool(result.get("subprocess_timeout")) for result in attempt_results
+            ),
+        }
     )
+    if not config_success and index + 1 < len(CONFIGS):
+        return None
     rule = {
         "task": task_name,
         "search_seed": task["seed"],
+        "worker_model": settings["model"],
         "rule": {
-            "gpt_plan": CONFIGS[chosen_index][0],
-            "checkin_K": CONFIGS[chosen_index][1],
-            "errors_N": CONFIGS[chosen_index][2],
+            "gpt_plan": config[0],
+            "checkin_K": config[1],
+            "errors_N": config[2],
         },
-        "config": config_name(chosen_index, CONFIGS[chosen_index]),
-        "solved_in_search": chosen is not None,
+        "config": name,
+        "solved_in_search": config_success,
         "episodes": sum(item.get("attempts", 1) for item in history),
         "gpt_calls_in_search": sum(item["gpt_calls"] for item in history),
         "success_threshold": settings["success_threshold"],
@@ -344,13 +264,14 @@ def update_status(
     rules: list[dict[str, Any]],
     total: int,
     entry_index: int,
+    settings: dict[str, Any],
 ) -> None:
     episodes = [item for rule in rules for item in rule.get("history", [])]
     write_json(
         run_dir / "status.json",
         {
             "phase": 2,
-            "worker_model": WORKER_MODEL,
+            "worker_model": settings["model"],
             "worker_reasoning_effort": "none",
             "senior_model": SENIOR_MODEL,
             "senior_reasoning_effort": "high",
@@ -372,7 +293,7 @@ def update_status(
     )
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(default_model: str = WORKER_MODEL) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("run_dir", type=Path)
     parser.add_argument("rules_dir", type=Path)
@@ -390,6 +311,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--worker-base-url", default="https://cloud.infini-ai.com/maas")
     parser.add_argument("--senior-base-url", default="https://ai.soruxgpt.com")
     parser.add_argument("--rpent", default=None)
+    parser.add_argument(
+        "--model",
+        default=os.environ.get("RACE_WORKER_MODEL", default_model),
+        help="RPent model ID, including its provider prefix",
+    )
     args = parser.parse_args()
     if args.workers_per_gpu < 1:
         parser.error("--workers-per-gpu must be positive")
@@ -402,8 +328,8 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def main() -> int:
-    args = parse_args()
+def main(*, default_model: str = WORKER_MODEL) -> int:
+    args = parse_args(default_model)
     if not RUNNER.is_file():
         raise RuntimeError(f"stage-2 episode runner not found: {RUNNER}")
     if not Path(args.assets_path).is_dir():
@@ -421,6 +347,7 @@ def main() -> int:
     args.rules_dir.mkdir(parents=True, exist_ok=True)
 
     settings = {
+        "model": args.model,
         "assets_path": str(Path(args.assets_path).resolve()),
         "model_path": str(Path(args.model_path).resolve()),
         "worker_base_url": args.worker_base_url,
@@ -434,11 +361,24 @@ def main() -> int:
         "success_threshold": args.success_threshold,
         "vla_endpoints": {},
     }
+    rules = collect_rules(args.rules_dir)
+    seeds = {task["task_name"]: task["seed"] for task in tasks}
+    for rule in rules:
+        if (
+            rule.get("worker_model", WORKER_MODEL) != args.model
+            or rule.get("success_threshold", 1) != args.success_threshold
+            or rule.get("search_seed") != seeds.get(rule["task"])
+            or rule.get("algorithm")
+        ):
+            raise ValueError(
+                f"Incompatible rule for {rule['task']}. Use a separate rules directory."
+            )
+    finished_tasks = {rule["task"] for rule in rules}
     write_json(
         args.run_dir / "batch.json",
         {
             "stage": "ECC RoboTwin stage 2 call-rule search",
-            "worker_model": WORKER_MODEL,
+            "worker_model": settings["model"],
             "worker_reasoning_effort": "none",
             "senior_model": SENIOR_MODEL,
             "senior_reasoning_effort": "high",
@@ -457,70 +397,69 @@ def main() -> int:
         },
     )
 
-    rules = collect_rules(args.rules_dir)
-    finished_tasks = {
-        rule["task"]
-        for rule in rules
-        if rule.get("success_threshold", 1) == args.success_threshold
-    }
     pending = [task for task in tasks if task["task_name"] not in finished_tasks]
-    update_status(args.run_dir, rules, len(tasks), args.entry_index)
+    update_status(args.run_dir, rules, len(tasks), args.entry_index, settings)
 
     gpus = [gpu.strip() for gpu in args.gpus.split(",") if gpu.strip()]
-    batches = {gpu: pending[index :: len(gpus)] for index, gpu in enumerate(gpus)}
+    if not gpus or len(set(gpus)) != len(gpus):
+        raise ValueError("--gpus requires distinct GPU ids")
+    histories = {task["task_name"]: [] for task in pending}
     shared_vlas: dict[str, tuple[subprocess.Popen, str]] = {}
-    executors = []
-    futures = {}
     try:
-        for gpu in gpus:
+        for gpu in gpus if pending else []:
             shared_vlas[gpu] = start_shared_vla(
                 gpu, Path(settings["model_path"]), args.run_dir
             )
             settings["vla_endpoints"][gpu] = shared_vlas[gpu][1]
-        for gpu, batch in batches.items():
-            executor = ThreadPoolExecutor(
-                max_workers=settings["workers_per_gpu"], thread_name_prefix=f"gpu{gpu}"
-            )
-            executors.append(executor)
-            for task in batch:
-                future = executor.submit(
-                    search_task,
-                    task,
-                    run_dir=args.run_dir,
-                    rules_dir=args.rules_dir,
-                    memory_dir=args.memory_dir,
-                    gpu=gpu,
-                    settings=settings,
-                )
-                futures[future] = task
 
-        for future in as_completed(futures):
-            rule = future.result()
-            rules = collect_rules(args.rules_dir)
-            update_status(args.run_dir, rules, len(tasks), args.entry_index)
-            print(
-                json.dumps(
-                    {
-                        "finished": len(rules),
-                        "total": len(tasks),
-                        "task": rule["task"],
-                        "config": rule["config"],
-                        "solved_in_search": rule["solved_in_search"],
-                        "episodes": rule["episodes"],
-                        "gpt_calls": rule["gpt_calls_in_search"],
-                    },
-                    ensure_ascii=False,
-                ),
-                flush=True,
-            )
+        slots = dict.fromkeys(gpus, args.workers_per_gpu)
+        with ThreadPoolExecutor(max_workers=sum(slots.values())) as pool:
+            for index in range(len(CONFIGS)):
+                if not pending:
+                    break
+                queue = list(reversed(pending))
+                running = {}
+                while queue or running:
+                    while queue and max(slots.values()):
+                        gpu = max(slots, key=slots.__getitem__)
+                        task = queue.pop()
+                        slots[gpu] -= 1
+                        future = pool.submit(
+                            run_rung,
+                            index,
+                            histories[task["task_name"]],
+                            task,
+                            run_dir=args.run_dir,
+                            rules_dir=args.rules_dir,
+                            memory_dir=args.memory_dir,
+                            gpu=gpu,
+                            settings=settings,
+                        )
+                        running[future] = gpu
+                    done, _ = wait(running, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        slots[running.pop(future)] += 1
+                        rule = future.result()
+                        if rule is None:
+                            continue
+                        rules.append(rule)
+                        finished_tasks.add(rule["task"])
+                        update_status(
+                            args.run_dir, rules, len(tasks), args.entry_index, settings
+                        )
+                        print(
+                            f"{len(rules)}/{len(tasks)} {rule['task']} {rule['config']}",
+                            flush=True,
+                        )
+                pending = [
+                    task for task in pending if task["task_name"] not in finished_tasks
+                ]
     finally:
-        for executor in executors:
-            executor.shutdown(wait=True, cancel_futures=True)
         for process, _ in shared_vlas.values():
             stop_shared_vla(process)
 
     rules = collect_rules(args.rules_dir)
-    update_status(args.run_dir, rules, len(tasks), args.entry_index)
+    update_status(args.run_dir, rules, len(tasks), args.entry_index, settings)
     chosen_counts: dict[str, int] = {}
     for rule in rules:
         chosen_counts[rule["config"]] = chosen_counts.get(rule["config"], 0) + 1
@@ -543,4 +482,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -91,6 +91,21 @@ def test_plan_goes_to_senior_once_then_worker_continues():
     assert (model.requests, model.senior_requests) == (3, 1)
 
 
+def test_compact_plan_waits_for_memory_then_fires_once():
+    from rpent.planner.baselines import plan_due
+
+    model, _, _ = build(lambda m: call("move_to"), lambda m: call("segment"))
+    missing = READY[:2] + [result("read_memory", {"error": "unknown ref"}, 2)]
+    assert not plan_due(missing, 0)
+    assert ask(model, missing).parts[0].tool_name == "move_to"
+    ready = missing + [result("read_memory", {"ref": "guide", "content": "ok"}, 3)]
+    assert plan_due(ready, 1)
+    assert ask(model, ready).parts[0].tool_name == "segment"
+    assert ask(model, ready).parts[0].tool_name == "move_to"
+    assert model.senior_requests == 1
+    assert plan_due(missing, 5)
+
+
 def test_plan_turn_can_be_disabled_and_checkin_still_runs():
     model, worker, senior = build(
         lambda m: call("move_to"), lambda m: call("segment"), plan=False, checkin=2

@@ -95,6 +95,28 @@ def read_json(path: Path | str, default: Any = None) -> Any:
         return default
 
 
+def read_rows(path: Path) -> tuple[list[dict[str, Any]], int]:
+    """(rows, unparsable lines) of a JSON-lines file; no file -> ([], 0)."""
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return [], 0
+    rows, bad = [], 0
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            bad += 1
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+        else:
+            bad += 1
+    return rows, bad
+
+
 def append_jsonl(path: Path | str, row: Mapping[str, Any]) -> None:
     """Append one JSON line (flushed) to ``path``."""
     path = Path(path)
@@ -1521,6 +1543,39 @@ class Scheduler:
             ):
                 out.append((job_id, state["tries"][-1]))
         return out
+
+    def _mismatch(
+        self,
+        job_id: str,
+        last: Mapping[str, Any],
+        problems: list[str],
+        when: str,
+        *,
+        stop: bool = True,
+    ) -> None:
+        self.log(
+            {
+                "event": "evidence_mismatch",
+                "job": job_id,
+                "try": last.get("n"),
+                "when": when,
+                "problems": problems[:5],
+            }
+        )
+        if not stop:
+            return
+        marker = infra_marker(last["dir"])
+        if not marker.exists():
+            atomic_write_text(
+                marker, f"evidence_mismatch ({when}): {'; '.join(problems[:3])[:600]}\n"
+            )
+        write_stop(
+            self.layout,
+            "escalation evidence mismatch",
+            job=job_id,
+            launch=last.get("n"),
+            problems=problems[:5],
+        )
 
     def poll(self) -> None:
         states = self.all_states()

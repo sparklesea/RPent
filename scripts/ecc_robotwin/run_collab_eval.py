@@ -35,46 +35,21 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-EVALUATION_PATH = ROOT / "robots" / "robotwin" / "eval" / "demo_randomized.json"
 RUNNER = Path(__file__).resolve().parent / "run_collab_eval_episode.sh"
 WORKER_MODEL = "openai-chat:qwen3.6-27b"
 SENIOR_MODEL = "openai:gpt-6-astra"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run_ecc_stage1 import (  # noqa: E402
+from twin_runtime import (  # noqa: E402
+    evaluation_dir,
+    load_runs,
+    parse_episode,
     start_shared_vla,
     stop_shared_vla,
     utc_now,
+    validate_memory,
     write_json,
 )
-
-
-def load_runs(entry_indexes: list[int], task_limit: int | None) -> list[dict[str, Any]]:
-    evaluation = json.loads(EVALUATION_PATH.read_text(encoding="utf-8"))
-    task_names = list(evaluation["tasks"])
-    if task_limit is not None:
-        task_names = task_names[:task_limit]
-    runs: list[dict[str, Any]] = []
-    for entry_index in entry_indexes:
-        for task_name in task_names:
-            entries = evaluation["tasks"][task_name]
-            if entry_index >= len(entries):
-                raise ValueError(
-                    f"task {task_name!r} has no entry {entry_index}; "
-                    f"only {len(entries)} entries are available"
-                )
-            runs.append(
-                {
-                    "entry_index": entry_index,
-                    "task_name": task_name,
-                    "seed": int(entries[entry_index]["seed"]),
-                    "task_language": entries[entry_index]["task_language"],
-                }
-            )
-    expected_count = len(task_names) * len(entry_indexes)
-    if len(runs) != expected_count:
-        raise RuntimeError(f"expected {expected_count} runs, found {len(runs)}")
-    return runs
 
 
 def load_rules(rules_dir: Path) -> dict[str, dict[str, Any]]:
@@ -104,19 +79,11 @@ def validate_inputs(
     if missing_rules:
         raise RuntimeError(f"stage-2 rules missing tasks: {sorted(missing_rules)}")
 
-    qwen_task_memory = qwen_memory_dir / "task-specific"
+    validate_memory(qwen_memory_dir, runs)
     gpt_task_memory = gpt_memory_source / "task-specific"
-    if not qwen_task_memory.is_dir():
-        raise RuntimeError(f"Qwen memory directory not found: {qwen_task_memory}")
     if not gpt_task_memory.is_dir():
         raise RuntimeError(f"GPT memory directory not found: {gpt_task_memory}")
     for task_name in task_names:
-        qwen_stem = f"robotwin_{task_name}_demo_randomized_s0"
-        for suffix in (".json", "_recipe.jsonl"):
-            if not (qwen_task_memory / f"{qwen_stem}{suffix}").is_file():
-                raise RuntimeError(
-                    f"Qwen memory reference missing: {qwen_stem}{suffix}"
-                )
         gpt_audit = gpt_task_memory / f"{task_name}_s0.json"
         if not gpt_audit.is_file():
             raise RuntimeError(f"GPT memory audit missing: {gpt_audit}")
@@ -171,53 +138,6 @@ def prepare_gpt_memories(
     return paths
 
 
-def parse_episode(output_dir: Path) -> dict[str, Any]:
-    states_path = output_dir / "states.json"
-    environment_success = None
-    if states_path.is_file():
-        try:
-            states = json.loads(states_path.read_text(encoding="utf-8"))
-            environment_success = any(
-                (step.get("result") or {}).get("episode_status", {}).get("eval_success")
-                is True
-                for step in reversed(states.get("steps") or [])
-            )
-        except (OSError, json.JSONDecodeError):
-            environment_success = None
-
-    gpt_calls = 0
-    escalation_path = output_dir / "escalation.jsonl"
-    if escalation_path.is_file():
-        try:
-            gpt_calls = sum(
-                json.loads(line).get("role") == "senior"
-                for line in escalation_path.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            )
-        except (OSError, json.JSONDecodeError):
-            gpt_calls = 0
-
-    turns = None
-    finish_status = None
-    transcripts = sorted(output_dir.glob("transcript_*.json"))
-    if transcripts:
-        try:
-            transcript = json.loads(transcripts[-1].read_text(encoding="utf-8"))
-            turns = (transcript.get("stats") or {}).get("turns_used")
-            finish_status = (transcript.get("finish") or {}).get("status")
-        except (OSError, json.JSONDecodeError):
-            pass
-
-    return {
-        "solved": environment_success is True,
-        "environment_success": environment_success,
-        "gpt_calls": gpt_calls,
-        "turns": turns,
-        "finish_status": finish_status,
-        "states": str(states_path) if states_path.exists() else None,
-    }
-
-
 def run_episode(
     run: dict[str, Any],
     rule: dict[str, Any],
@@ -231,15 +151,15 @@ def run_episode(
     task_name = run["task_name"]
     seed = run["seed"]
     entry_index = run["entry_index"]
-    output_dir = run_dir / f"{task_name}_entry{entry_index}_s{seed}"
+    output_dir = evaluation_dir(run_dir, run)
     result_path = output_dir / "result.json"
-    if result_path.exists():
-        return json.loads(result_path.read_text(encoding="utf-8"))
 
     output_dir.mkdir(parents=True, exist_ok=True)
     environment = os.environ.copy()
     environment.update(
         {
+            "RACE_ROBOT": "robotwin_compact" if settings["compact"] else "robotwin",
+            "RACE_WORKER_MODEL": settings["model"],
             "TASK_NAME": task_name,
             "SEED": str(seed),
             "OUTPUT_DIR": str(output_dir),
@@ -292,7 +212,7 @@ def run_episode(
         "seed": seed,
         "task_language": run["task_language"],
         "gpu": gpu,
-        "worker_model": WORKER_MODEL,
+        "worker_model": settings["model"],
         "worker_reasoning_effort": "none",
         "senior_model": SENIOR_MODEL,
         "senior_reasoning_effort": "high",
@@ -308,6 +228,8 @@ def run_episode(
         **parse_episode(output_dir),
         "finished_at": utc_now(),
     }
+    if settings["compact"]:
+        result["tool_variant"] = "compact_memory_ref_chunks"
     write_json(result_path, result)
     return result
 
@@ -317,6 +239,7 @@ def update_status(
     rows: list[dict[str, Any]],
     total: int,
     entry_indexes: list[int],
+    settings: dict[str, Any],
 ) -> None:
     by_entry = {
         entry_index: {
@@ -336,7 +259,8 @@ def update_status(
         run_dir / "status.json",
         {
             "phase": "qwen-gpt-collab-eval",
-            "worker_model": WORKER_MODEL,
+            "worker_model": settings["model"],
+            "compact": settings["compact"],
             "worker_reasoning_effort": "none",
             "senior_model": SENIOR_MODEL,
             "senior_reasoning_effort": "high",
@@ -355,7 +279,9 @@ def update_status(
     )
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(
+    default_model: str = WORKER_MODEL, compact: bool = False
+) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("run_dir", type=Path)
     parser.add_argument("rules_dir", type=Path)
@@ -374,6 +300,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--worker-base-url", default="https://cloud.infini-ai.com/maas")
     parser.add_argument("--senior-base-url", default="https://ai.soruxgpt.com")
     parser.add_argument("--rpent", default=None)
+    parser.add_argument(
+        "--model",
+        default=os.environ.get("RACE_WORKER_MODEL", default_model),
+        help="RPent model ID, including its provider prefix",
+    )
+    parser.add_argument(
+        "--compact",
+        action="store_true",
+        default=compact,
+        help="Use short memory references and compact VLA calls",
+    )
     args = parser.parse_args()
     if args.workers_per_gpu < 1:
         parser.error("--workers-per-gpu must be positive")
@@ -394,8 +331,8 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def main() -> int:
-    args = parse_args()
+def main(*, default_model: str = WORKER_MODEL, compact: bool = False) -> int:
+    args = parse_args(default_model, compact)
     if not RUNNER.is_file():
         raise RuntimeError(f"collaborative evaluation runner not found: {RUNNER}")
     if not Path(args.assets_path).is_dir():
@@ -410,12 +347,28 @@ def main() -> int:
     runs = load_runs(args.entry_indexes, args.task_limit)
     rules = load_rules(args.rules_dir)
     validate_inputs(runs, rules, args.qwen_memory_dir, args.gpt_memory_source)
+    rows = []
+    for run in runs:
+        path = evaluation_dir(args.run_dir, run) / "result.json"
+        if path.is_file():
+            row = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                row.get("worker_model") != args.model
+                or bool(row.get("tool_variant")) != args.compact
+                or row.get("rule") != rules[row["task"]]["rule"]
+            ):
+                raise ValueError(
+                    f"Different evaluation settings in {path}. Use a separate run directory."
+                )
+            rows.append(row)
     args.run_dir.mkdir(parents=True, exist_ok=True)
     gpt_memory_files = prepare_gpt_memories(
         args.run_dir, args.gpt_memory_source, {run["task_name"] for run in runs}
     )
 
     settings = {
+        "model": args.model,
+        "compact": args.compact,
         "assets_path": str(Path(args.assets_path).resolve()),
         "model_path": str(Path(args.model_path).resolve()),
         "worker_base_url": args.worker_base_url,
@@ -432,7 +385,8 @@ def main() -> int:
         args.run_dir / "batch.json",
         {
             "stage": "RoboTwin Qwen+GPT collaborative evaluation",
-            "worker_model": WORKER_MODEL,
+            "worker_model": settings["model"],
+            "compact": settings["compact"],
             "worker_reasoning_effort": "none",
             "senior_model": SENIOR_MODEL,
             "senior_reasoning_effort": "high",
@@ -450,17 +404,13 @@ def main() -> int:
         },
     )
 
-    rows = [
-        json.loads(path.read_text(encoding="utf-8"))
-        for path in sorted(args.run_dir.glob("*/result.json"))
-    ]
     finished_runs = {(row["task"], row["entry_index"], row["seed"]) for row in rows}
     pending = [
         run
         for run in runs
         if (run["task_name"], run["entry_index"], run["seed"]) not in finished_runs
     ]
-    update_status(args.run_dir, rows, len(runs), args.entry_indexes)
+    update_status(args.run_dir, rows, len(runs), args.entry_indexes, settings)
 
     gpus = [gpu.strip() for gpu in args.gpus.split(",") if gpu.strip()]
     batches = {gpu: pending[index :: len(gpus)] for index, gpu in enumerate(gpus)}
@@ -468,7 +418,7 @@ def main() -> int:
     executors = []
     futures = {}
     try:
-        for gpu in gpus:
+        for gpu in gpus if pending else []:
             shared_vlas[gpu] = start_shared_vla(
                 gpu, Path(settings["model_path"]), args.run_dir
             )
@@ -494,7 +444,7 @@ def main() -> int:
         for future in as_completed(futures):
             result = future.result()
             rows.append(result)
-            update_status(args.run_dir, rows, len(runs), args.entry_indexes)
+            update_status(args.run_dir, rows, len(runs), args.entry_indexes, settings)
             print(
                 json.dumps(
                     {
@@ -516,7 +466,7 @@ def main() -> int:
         for process, _ in shared_vlas.values():
             stop_shared_vla(process)
 
-    update_status(args.run_dir, rows, len(runs), args.entry_indexes)
+    update_status(args.run_dir, rows, len(runs), args.entry_indexes, settings)
     write_json(
         args.run_dir / "summary.json",
         {
@@ -530,4 +480,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

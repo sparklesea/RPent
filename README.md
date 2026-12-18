@@ -203,6 +203,8 @@ For a complete list of CLI options, see the [Key CLI options](https://rpent.read
 
 For more detailed documentation, see the [RPent documentation](https://rpent.readthedocs.io/en/latest/).
 
+See the [APXInf-RACE experiment guide](scripts/README.md) for routing search and evaluation on LIBERO-Pro, RoboCasa365 and RoboTwin.
+
 ## Contributing
 
 Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the

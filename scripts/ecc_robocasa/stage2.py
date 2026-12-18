@@ -13,25 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""RC-ECC stage 2 on RoboCasa Target50: the call-rule ladder (Qwen worker + GPT-6 senior, seed 11).
+"""Search Target50 with the frozen stage-1 corpus and a fixed scene per task.
 
-For every task, one hybrid evaluation episode per rung, from the weakest rule to
-the strongest (default: the ECC rule's six rungs (plan, K, N) = (Qwen,12,4),
-(GPT-6,12,4), (Qwen,6,4), (GPT-6,6,4), (GPT-6,6,3), (GPT-6,6,2)); the first rung
-with a valid success becomes the task's rule, and a task whose rungs all fail
-validly gets the strongest rung. With ``stage2.successes_to_accept`` = N > 1, a
-rung's episode is repeated after each valid success: N valid successes in a row
-accept the rung, and its first valid failure moves the task to the next rung.
-Every episode reads the frozen stage-1 corpus (read-only memory profile,
-read-only files). Invalid episodes (infrastructure errors, rendered noise) are
-launched again under a cap and never count as a rung failure; a planner timeout
-is a valid failure. Every finished episode's escalation log is checked against
-its rule; a mismatch is an infrastructure error that stops the run. When every
-task has its rule, the rules are frozen with sha256 hashes for stage 3 and the
-final test.
-
-All tasks run in parallel, rungs one after another within a task. Dry run by
-default (prints the plan); ``run --go`` launches. See README.md.
+The first successful rung wins. A valid failure advances the task, and six
+valid failures select the last rule of the default ladder. Infrastructure
+retries do not advance the ladder. See README.md for custom ladders, round
+ordering and the optional consecutive-success threshold.
 """
 
 from __future__ import annotations
@@ -103,6 +90,8 @@ def stage2_config(cfg: dict[str, Any]) -> dict[str, Any]:
     if merged["s1_product"]:
         merged["s1_product"] = str(Path(merged["s1_product"]).expanduser().resolve())
     cfg["stage2"] = merged
+    if not isinstance(merged.get("strict_rounds", False), bool):
+        raise ValueError("stage2.strict_rounds must be a boolean")
     seed = merged["seed"]
     if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
         raise ValueError("stage2.seed must be a nonnegative integer")
@@ -791,7 +780,8 @@ class LadderScheduler(C.Scheduler):
         )
 
     def next_job(self, states: Mapping[str, Mapping[str, Any]]) -> str | None:
-        busy = {self.jobs[j].task for j, _ in self.running(states)}
+        running = [self.jobs[j] for j, _ in self.running(states)]
+        busy = {job.task for job in running}
         candidates = [
             self.jobs[j]
             for j, s in states.items()
@@ -799,6 +789,10 @@ class LadderScheduler(C.Scheduler):
             and self.jobs[j].task not in busy
             and self.stage.eligible(self.jobs[j], states)
         ]
+
+        if candidates and self.cfg["stage2"].get("strict_rounds"):
+            rung = min(job.meta["rung"] for job in running + candidates)
+            candidates = [job for job in candidates if job.meta["rung"] == rung]
 
         def key(job: C.Job) -> tuple[int, int]:
             tries = states[job.job_id]["tries"]
@@ -810,31 +804,6 @@ class LadderScheduler(C.Scheduler):
 
         candidates.sort(key=key)
         return candidates[0].job_id if candidates else None
-
-    def _mismatch(
-        self, job_id: str, last: Mapping[str, Any], problems: list[str], when: str
-    ) -> None:
-        marker = C.infra_marker(last["dir"])
-        if not marker.exists():
-            C.atomic_write_text(
-                marker, f"evidence_mismatch ({when}): {'; '.join(problems[:3])[:600]}\n"
-            )
-        C.write_stop(
-            self.layout,
-            "escalation evidence mismatch",
-            job=job_id,
-            launch=last.get("n"),
-            problems=problems[:5],
-        )
-        self.log(
-            {
-                "event": "evidence_mismatch",
-                "job": job_id,
-                "try": last.get("n"),
-                "when": when,
-                "problems": problems[:5],
-            }
-        )
 
     def poll(self) -> None:
         super().poll()

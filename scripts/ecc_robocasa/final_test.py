@@ -13,108 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""RC-ECC final test on RoboCasa Target50: named arms on held-out seeds, paired by cell.
+"""Evaluate Target50 planners on held-out seeds.
 
-Each arm of ``[final_test.arms.<name>]`` is one planner configuration:
-
-- ``planner``: ``hybrid`` (Qwen worker, GPT-6 senior), ``qwen`` (Qwen alone) or
-  ``gpt6`` (the senior's model alone on every turn: ``senior.model`` at
-  ``senior.reasoning_effort``, through the senior's base URL and key, with no
-  escalation wrapper; ``max_images``, default 40, caps the images of every
-  request, and ``reasoning_ids``, default false, sends no ids of earlier
-  response items, as the senior's requests), or a published baseline on the
-  same worker and senior: ``hsp_plan`` (HSP-Plan), ``brace`` (BRACE without
-  E-RECAP; ``slo_ms``, default 250, its latency SLO), ``cope`` (the leader's
-  qg4 design; ``gate_retry``, ``wrapper`` or ``none``, required) or
-  ``routellm`` (a router between worker and senior; ``router_spec``, an
-  absolute path, and ``router_spec_sha256``, both required: ``run`` refuses
-  until the file exists with that sha256 and names a decision RPent
-  implements), through ``ECC_RC_BASELINE`` (:mod:`baseline_evidence`: the
-  method's frozen parameters and prompt hashes are the arm's knobs, and the
-  evidence check replays the method from the episode's log); a baseline arm
-  takes only ``memory`` and its method's keys (no rule, corrections or takeover);
-- lightweight trigger keys of a hybrid arm (each optional; without them the arm
-  routes as before): ``max_share`` (in (0, 1]; replaces ``senior.max_share``),
-  ``max_vetoes`` (give-up vetoes, default RPent's 3), ``stall`` (``off`` or
-  ``first_frame``) and ``time_replan_frac`` (in (0, 1]: GPT-6 replans every
-  that fraction of the episode's planner timeout), passed as
-  ``ECC_RC_MAX_SHARE``, ``ECC_RC_MAX_VETOES``, ``ECC_RC_STALL`` and
-  ``ECC_RC_TIME_REPLAN_S``;
-- ``memory``: ``s1`` (the frozen stage-1 corpus), ``cloud`` (``paths.cloud_corpus``)
-  or an absolute corpus path;
-- ``rule`` (hybrid only): ``s2`` (each task's stage-2 rule) or ``fixed`` with
-  ``plan``, ``checkin`` (K) and ``errors`` (N);
-- ``s2_product`` (rule ``s2`` only): the name of a frozen stage-2 product in
-  ``[final_test.s2_products]`` (name = path) whose rules the arm uses instead of
-  ``products.s2``, so one run can play the rules of two stage-2 searches on the
-  same cells; it is verified, copied and recorded like ``products.s2``, and an
-  arm with it cannot take stage-3 corrections (they were built under one
-  stage-2 product);
-- ``corrections`` (hybrid only): ``none`` or ``s3`` (the task's stage-3
-  ``final/<Task>.md``, appended to the senior's notes only);
-- ``vla_takeover`` (hybrid only, default false): GPT-6 takes over after a VLA
-  call without task progress (``RPENT_ESCALATION_VLA_TAKEOVER=1``, through
-  ``ECC_RC_VLA_TAKEOVER``), for at most ``vla_takeover_tmax`` requests (default
-  8) and ``vla_takeover_max`` times per episode (default 4); the evidence check
-  then replays the takeovers from the escalation log, and the config row must
-  show the switch with these values and the task. ``vla_takeover_trigger =
-  "random"`` (default ``"vla_fail"``) with ``vla_takeover_p`` is its timing
-  control: a takeover starts at each eligible request with probability p, drawn
-  from the job id and the request number, which the evidence check recomputes;
-- ``cells`` (optional): the cells the arm plays, a list of blocks
-  ``{seeds = [...], tasks = [...]}`` (``tasks`` empty or absent: every run task;
-  the seeds must be in ``final_test.seeds``); the arm plays their union. Without
-  it the arm plays every cell, and an arm without it has the same jobs, knobs
-  and launch environment as before the key existed;
-- ``launcher_env`` (GPT-6-alone and Qwen-alone arms only, optional): launcher
-  variables that replace the run's values for this arm, only those the arm's
-  episodes never run: for GPT-6 alone ``ECC_RC_WORKER_MODEL``,
-  ``ECC_RC_CRED_FILE`` and ``ECC_RC_MAX_SHARE`` (it never runs the worker model
-  or the escalation wrapper, and takes the senior's route and key from the
-  credentials file); for Qwen alone ``ECC_RC_SENIOR_MODEL``,
-  ``ECC_RC_SENIOR_EFFORT`` and ``ECC_RC_MAX_SHARE`` (it has no senior), so one
-  run can replay an alone row made under another worker, senior, credentials
-  file or share cap with its launch environment unchanged.
-
-A cell is (task, seed, repeat). Every run arm plays every cell (unless its ``cells``
-narrow it); the arms of a cell
-are launched one after another in a seeded random order, so they meet the same
-provider and RLDX conditions. All inputs (memory corpora, rules, corrections) are
-copied read-only into the run root and hashed when the run is created, and the
-episodes use the copies. Episodes start through ``hybrid_cell.sh`` with the
-environment of :func:`hybrid_episode.hybrid_env` (``ECC_RC_ESCALATION=0`` for a
-Qwen-alone arm, also ``ECC_RC_SENIOR_ALONE=1`` for a GPT-6-alone arm). After
-every valid episode the escalation log is checked with
-:func:`hybrid_episode.check_escalation`, as in stages 2 and 3 (config row: plan,
-K, N, corrections; replayed plan turn, check-ins and share cap;
-``corrections_chars`` on every senior row); a Qwen-alone or GPT-6-alone arm must
-leave no escalation log, and a GPT-6-alone episode's ``result.json`` and
-``run.log`` must show its model, effort, image cap and reasoning-id setting. A
-mismatch makes that launch an infrastructure error and stops new launches
-(``final_test.evidence_policy = "stop"``). A GPT-6-alone episode's calls and
-tokens come from RPent's transcript stats (``run.log`` usage lines after a
-planner timeout) and are priced at the senior's list price, so its GPT-6 calls
-per episode count every returned request, as the hybrid arms count the
-senior's returned requests.
-
-``final_test.share_own_gpus`` (off by default) lets the runner start a server on
-a GPU that holds only this machine's ECC processes (another run's RLDX servers
-and episodes, started from ``paths.venv``) when its free memory covers this run's
-servers and slots on it plus ``servers.fit_margin_mb``; GPUs held by anything
-else are refused as before. A refused server is tried again every
-``servers.retry_busy_s`` (at most ``servers.max_refusals`` times), and the runner
-waits for it instead of exiting when no server could start.
-
-``score`` reports per arm the task-weighted success by split (Target50: a split's
-rate is the mean of its tasks' rates, overall is the mean over all tasks), GPT-6
-calls per episode by reason, how often the error trigger fired (and how often
-2, 3 or 4 errored tool results came in a row), and list-price $ per episode and
-per success. ``--pair A:B`` adds paired tests on the cells scored in both arms:
-exact McNemar, a sign test over tasks, and a task-clustered sign-flip
-permutation test of the task-weighted difference with a bootstrap interval.
-
-Dry run by default (``plan``); ``run --go`` launches. ``example-config`` prints
-a config section.
+Use example-config to generate the arm definitions. The default plan command
+checks the frozen memory, rules and launcher before run --go starts workers.
+Each task, seed and repetition forms a paired cell across the chosen arms.
+The score command reads completed records without starting a simulator.
 """
 
 from __future__ import annotations
@@ -122,11 +26,8 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
-import itertools
 import json
-import math
 import os
-import random
 import re
 import shutil
 import stat
@@ -147,6 +48,20 @@ from scripts.ecc_robocasa import common as C  # noqa: E402
 from scripts.ecc_robocasa import cope_evidence as CE  # noqa: E402
 from scripts.ecc_robocasa import hybrid_episode as HE  # noqa: E402
 from scripts.ecc_robocasa import stage1 as S1  # noqa: E402
+from scripts.ecc_robocasa.scoring import (  # noqa: E402, F401
+    _num,
+    arm_summary,
+    baseline_summary,
+    binom_two_sided,
+    bootstrap_ci,
+    format_score,
+    paired,
+    score,
+    scored,
+    sign_flip_test,
+    takeover_summary,
+    task_weighted,
+)
 
 STAGE = "final_test"
 SPLIT = S1.SPLIT  # RoboCasa environment split of every Target50 cell
@@ -266,7 +181,7 @@ BASELINE_ARM_KEYS = {
     "cope": ("gate_retry",),
     "routellm": ("router_spec", "router_spec_sha256"),
 }
-#: The launcher variables an alone arm's ``launcher_env`` may replace, by planner (see the module docstring).
+#: The launcher variables an alone arm's ``launcher_env`` may replace, by planner.
 ARM_ENV_KEYS = {
     "gpt6": ("ECC_RC_WORKER_MODEL", "ECC_RC_CRED_FILE", "ECC_RC_MAX_SHARE"),
     "qwen": ("ECC_RC_SENIOR_MODEL", "ECC_RC_SENIOR_EFFORT", "ECC_RC_MAX_SHARE"),
@@ -277,10 +192,10 @@ NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,39}")
 EXAMPLE_CONFIG = """\
 # RC-ECC final test (scripts/ecc_robocasa/final_test.py). Add to the S2/S3 config, outside the repository.
 [final_test]
-seeds = [1, 2, 3]                  # held-out Target50 seeds (S1 explored seed 0, S2 seed 11, S3 seed 12)
-repeats = 1                        # episodes per (task, seed) per arm
+seeds = [1, 2]                     # held-out Target50 seeds (S1 explored seed 0, S2 seed 11, S3 seed 12)
+repeats = 2                        # episodes per (task, seed) per arm
 tasks = []                         # empty: all 50 Target50 tasks
-run_arms = ["s2_rules", "s3_rules_corr"]   # which defined arms run (empty: all defined)
+run_arms = ["s2_rules"]   # which defined arms run (empty: all defined)
 order_seed = 20261027              # seeded arm order within every cell
 cell_order = "seed_major"          # seed 1 of every task first, then seed 2, ... ("shuffled": seeded)
 # timeout_s_by_split = { atomic = 1800, composite_seen = 3600, composite_unseen = 3600 }   # default: Target50
@@ -288,7 +203,7 @@ infra_retries = 2                  # relaunches after an invalid result (never c
 render_retries = 6
 evidence_policy = "stop"           # a launch whose escalation log does not match its arm stops new launches
 # share_own_gpus = true            # claim a GPU busy only with this machine's ECC processes once this run's plan fits
-pairs = [["s3_rules_corr", "s2_rules"]]
+pairs = []
 # launcher = ["bash", "/path/to/ecc-code/scripts/ecc_robocasa/hybrid_cell.sh"]   # the default
 
 [final_test.products]              # frozen products; each must pass its stage's verify
@@ -806,42 +721,34 @@ def launcher_script(cfg: Mapping[str, Any]) -> Path:
     return Path(next((a for a in argv if Path(a).suffix in (".sh", ".py")), argv[0]))
 
 
+def launcher_switches(cfg: Mapping[str, Any]) -> set[str]:
+    """Find launcher flag names outside comment lines. Episode logs verify the actual mode."""
+    try:
+        lines = launcher_script(cfg).read_text(errors="replace").splitlines()
+    except OSError:
+        return set()
+    return {
+        flag
+        for line in lines
+        if not line.lstrip().startswith("#")
+        for flag in re.findall(r"\bECC_RC_[A-Z0-9_]+\b", line)
+    }
+
+
 def launcher_runs_qwen_alone(cfg: Mapping[str, Any]) -> bool:
-    """Whether the launcher honours ``ECC_RC_ESCALATION=0`` (needed by Qwen-alone arms)."""
-    try:
-        return QWEN_SWITCH in launcher_script(cfg).read_text(errors="replace")
-    except OSError:
-        return False
+    return QWEN_SWITCH in launcher_switches(cfg)
 
 
-def launcher_runs_gpt6_alone(cfg: Mapping[str, Any]) -> bool:
-    """Whether the launcher honours ``ECC_RC_SENIOR_ALONE=1`` (needed by GPT-6-alone arms)."""
-    try:
-        text = launcher_script(cfg).read_text(errors="replace")
-    except OSError:
-        return False
-    return QWEN_SWITCH in text and ALONE_SWITCH in text
-
-
-def unsupported_alone_arms(cfg: Mapping[str, Any], arms: list[str]) -> list[str]:
-    """Run arms whose planner switch the launcher lacks (it would run them as hybrid episodes)."""
-    ft = cfg["final_test"]
-    out = []
-    for arm in arms:
-        planner = ft["arms"][arm]["planner"]
-        if (planner == "qwen" and not launcher_runs_qwen_alone(cfg)) or (
-            planner == "gpt6" and not launcher_runs_gpt6_alone(cfg)
-        ):
-            out.append(arm)
-    return out
-
-
-def launcher_runs_vla_takeover(cfg: Mapping[str, Any]) -> bool:
-    """Whether the launcher honours ``ECC_RC_VLA_TAKEOVER=1`` (needed by VLA-takeover arms)."""
-    try:
-        return VLA_TAKEOVER_SWITCH in launcher_script(cfg).read_text(errors="replace")
-    except OSError:
-        return False
+def unsupported_alone_arms(
+    cfg: Mapping[str, Any], arms: list[str], switches: set[str]
+) -> list[str]:
+    required = {"qwen": {QWEN_SWITCH}, "gpt6": {QWEN_SWITCH, ALONE_SWITCH}}
+    planners = cfg["final_test"]["arms"]
+    return [
+        arm
+        for arm in arms
+        if not required.get(planners[arm]["planner"], set()) <= switches
+    ]
 
 
 def baseline_arms(cfg: Mapping[str, Any], arms: list[str]) -> list[str]:
@@ -851,14 +758,6 @@ def baseline_arms(cfg: Mapping[str, Any], arms: list[str]) -> list[str]:
         for a in arms
         if cfg["final_test"]["arms"][a]["planner"] in BE.BASELINE_PLANNERS
     ]
-
-
-def launcher_runs_baselines(cfg: Mapping[str, Any]) -> bool:
-    """Whether the launcher honours ``ECC_RC_BASELINE`` (needed by baseline arms)."""
-    try:
-        return BE.SWITCH in launcher_script(cfg).read_text(errors="replace")
-    except OSError:
-        return False
 
 
 def vla_takeover_supported() -> bool:
@@ -1666,6 +1565,9 @@ def cell_env(
         adaptive_think=bool(knobs.get("adaptive_think")),
         parent=parent,
     )
+    if not knobs["escalation"] or knobs.get("baseline"):
+        env.pop("ECC_RC_STALL", None)
+        env.pop("ECC_RC_MAX_VETOES", None)
     env[QWEN_SWITCH] = "1" if knobs["escalation"] else "0"
     takeover = knobs.get("vla_takeover")
     if takeover:
@@ -2445,33 +2347,6 @@ class FinalScheduler(C.Scheduler):
                 }
                 self.save(state)
 
-    def _mismatch(
-        self, job_id: str, last: Mapping[str, Any], problems: list[str], when: str
-    ) -> None:
-        self.log(
-            {
-                "event": "evidence_mismatch",
-                "job": job_id,
-                "try": last.get("n"),
-                "when": when,
-                "problems": problems[:5],
-            }
-        )
-        if self.cfg["final_test"]["evidence_policy"] != "stop":
-            return
-        marker = C.infra_marker(last["dir"])
-        if not marker.exists():
-            C.atomic_write_text(
-                marker, f"evidence_mismatch ({when}): {'; '.join(problems[:3])[:600]}\n"
-            )
-        C.write_stop(
-            self.layout,
-            "escalation evidence mismatch",
-            job=job_id,
-            launch=last.get("n"),
-            problems=problems[:5],
-        )
-
     def poll(self) -> None:
         super().poll()
         for job_id, last in self.running(self.all_states()):
@@ -2494,7 +2369,13 @@ class FinalScheduler(C.Scheduler):
                 continue
             self._config_checked.add(last["dir"])
             if problems:
-                self._mismatch(job_id, last, problems, "config row of a running launch")
+                self._mismatch(
+                    job_id,
+                    last,
+                    problems,
+                    "config row of a running launch",
+                    stop=self.cfg["final_test"]["evidence_policy"] == "stop",
+                )
                 if (
                     self.cfg["final_test"]["evidence_policy"] == "stop"
                     and last.get("pid")
@@ -2528,7 +2409,13 @@ class FinalScheduler(C.Scheduler):
                 }
             last["evidence"] = {"ok": check["ok"], "problems": check["problems"][:20]}
             if not check["ok"]:
-                self._mismatch(job_id, last, check["problems"], "finished launch")
+                self._mismatch(
+                    job_id,
+                    last,
+                    check["problems"],
+                    "finished launch",
+                    stop=self.cfg["final_test"]["evidence_policy"] == "stop",
+                )
         super().finish_try(job_id, state, exit_code)
 
 
@@ -2658,389 +2545,6 @@ def episode_records(layout: C.RunLayout, stage: FinalTest) -> list[dict[str, Any
                 C.read_json(stage.record_path(job)) or stage.episode_record(job, state)
             )
     return out
-
-
-# ---------------------------------------------------------------------------
-# statistics
-# ---------------------------------------------------------------------------
-
-
-def binom_two_sided(b: int, c: int) -> float:
-    """Exact two-sided sign test; with discordant cell counts it is the exact McNemar test."""
-    n = b + c
-    if n == 0:
-        return 1.0
-    return min(1.0, 2 * sum(math.comb(n, i) for i in range(min(b, c) + 1)) / 2**n)
-
-
-def task_weighted(outcomes: Mapping[tuple[str, str], list[bool]]) -> dict[str, Any]:
-    """Target50 rates (%): per split the mean of its tasks' rates; overall the mean over all tasks."""
-    per_task = {key: sum(v) / len(v) for key, v in outcomes.items() if v}
-    out: dict[str, Any] = {}
-    for split in C.SPLITS:
-        rates = [r for (s, _), r in per_task.items() if s == split]
-        out[split] = 100 * statistics.fmean(rates) if rates else None
-        out[f"{split}_tasks"] = len(rates)
-    out["overall"] = 100 * statistics.fmean(per_task.values()) if per_task else None
-    out["tasks"] = len(per_task)
-    return out
-
-
-def sign_flip_test(
-    diffs: list[float], *, permutations: int, seed: int
-) -> dict[str, Any]:
-    """Two-sided task-clustered permutation test of mean(d_t) = 0, flipping each task's sign.
-
-    ``d_t`` is a task's mean paired difference (arm A minus arm B over its cells),
-    so swapping the arms of all of a task's cells flips its sign. Exact over all
-    sign patterns when at most 16 tasks differ; otherwise Monte Carlo with
-    ``permutations`` draws and p = (1 + hits) / (1 + draws).
-    """
-    if not diffs:
-        return {"stat": None, "p": None, "method": "none", "tasks_differing": 0}
-    stat = statistics.fmean(diffs)
-    nonzero = [d for d in diffs if abs(d) > 1e-12]
-    m, total = len(nonzero), len(diffs)
-    target = abs(stat) - 1e-12
-    if m == 0:
-        return {"stat": stat, "p": 1.0, "method": "exact", "tasks_differing": 0}
-    if m <= 16:
-        hits = sum(
-            1
-            for signs in itertools.product((1, -1), repeat=m)
-            if abs(sum(s * d for s, d in zip(signs, nonzero)) / total) >= target
-        )
-        return {"stat": stat, "p": hits / 2**m, "method": "exact", "tasks_differing": m}
-    rng = random.Random(seed)
-    hits = sum(
-        1
-        for _ in range(permutations)
-        if abs(sum(d if rng.random() < 0.5 else -d for d in nonzero) / total) >= target
-    )
-    return {
-        "stat": stat,
-        "p": (1 + hits) / (1 + permutations),
-        "method": f"monte_carlo_{permutations}",
-        "tasks_differing": m,
-    }
-
-
-def bootstrap_ci(diffs: list[float], *, draws: int, seed: int) -> list[float] | None:
-    """95 % percentile interval of mean(d_t), resampling tasks with replacement."""
-    if len(diffs) < 2 or draws <= 0:
-        return None
-    rng = random.Random(seed)
-    means = sorted(
-        statistics.fmean(rng.choices(diffs, k=len(diffs))) for _ in range(draws)
-    )
-    return [means[int(0.025 * (draws - 1))], means[int(math.ceil(0.975 * (draws - 1)))]]
-
-
-def scored(record: Mapping[str, Any], include_mismatch: bool = False) -> bool:
-    """A record counts when its final launch was valid and its escalation log matched the arm."""
-    return bool(record.get("valid")) and (
-        include_mismatch or record.get("evidence_ok") is not False
-    )
-
-
-def paired(
-    records: list[Mapping[str, Any]],
-    a: str,
-    b: str,
-    *,
-    permutations: int,
-    bootstrap: int,
-    seed: int,
-    include_mismatch: bool = False,
-) -> dict[str, Any]:
-    """Arm ``a`` against arm ``b`` on the cells scored in both."""
-    by = {
-        (r["arm"], r["task"], r["seed"], r["rep"]): r
-        for r in records
-        if r["arm"] in (a, b) and scored(r, include_mismatch)
-    }
-    cells = sorted({k[1:] for k in by if k[0] == a} & {k[1:] for k in by if k[0] == b})
-    split_of = {r["task"]: r["split"] for r in records}
-    out: dict[str, Any] = {"a": a, "b": b, "cells": len(cells)}
-    for scope in (*C.SPLITS, "all"):
-        cs = [c for c in cells if scope == "all" or split_of[c[0]] == scope]
-        win_a = [c for c in cs if by[(a, *c)]["success"] and not by[(b, *c)]["success"]]
-        win_b = [c for c in cs if by[(b, *c)]["success"] and not by[(a, *c)]["success"]]
-        per_task: dict[str, list[float]] = {}
-        for c in cs:
-            per_task.setdefault(c[0], []).append(
-                float(by[(a, *c)]["success"]) - float(by[(b, *c)]["success"])
-            )
-        diffs = [statistics.fmean(v) for v in per_task.values()]
-        up = sum(1 for d in diffs if d > 1e-12)
-        down = sum(1 for d in diffs if d < -1e-12)
-        ci = bootstrap_ci(diffs, draws=bootstrap, seed=seed)
-        out[scope] = {
-            "cells": len(cs),
-            "a_success": sum(1 for c in cs if by[(a, *c)]["success"]),
-            "b_success": sum(1 for c in cs if by[(b, *c)]["success"]),
-            "a_only": len(win_a),
-            "b_only": len(win_b),
-            "mcnemar_p": binom_two_sided(len(win_a), len(win_b)),
-            "tasks": len(diffs),
-            "tasks_a_better": up,
-            "tasks_b_better": down,
-            "sign_test_p": binom_two_sided(up, down),
-            "task_weighted_diff_pct": 100 * statistics.fmean(diffs) if diffs else None,
-            "permutation": sign_flip_test(diffs, permutations=permutations, seed=seed),
-            "bootstrap_ci_pct": [100 * x for x in ci] if ci else None,
-        }
-    return out
-
-
-def arm_summary(
-    records: list[Mapping[str, Any]],
-    arm: str,
-    include_mismatch: bool = False,
-    invalid_as_failure: bool = False,
-) -> dict[str, Any]:
-    """One arm's success, GPT-6 calls, error trigger and cost over its scored episodes.
-
-    Rates count the scored episodes only (as the Target50 ablation scorer does);
-    with ``invalid_as_failure`` an episode that stayed invalid after its retries
-    counts as a failed cell in the rates (a leaderboard-style denominator).
-    """
-    mine = [r for r in records if r["arm"] == arm]
-    valid = [r for r in mine if scored(r, include_mismatch)]
-    outcomes: dict[tuple[str, str], list[bool]] = {}
-    for r in valid:
-        outcomes.setdefault((r["split"], r["task"]), []).append(bool(r["success"]))
-    if invalid_as_failure:
-        for r in mine:
-            if not r.get("valid"):
-                outcomes.setdefault((r["split"], r["task"]), []).append(False)
-    n = len(valid)
-    successes = sum(1 for r in valid if r["success"])
-    reasons: dict[str, int] = {}
-    senior = worker = errors_turns = errors_episodes = 0
-    usd = usd_worker = usd_senior = 0.0
-    runs = []
-    for r in valid:
-        ep = r.get("episode") or {}
-        for reason, count in (ep.get("gpt_calls_by_reason") or {}).items():
-            reasons[reason] = reasons.get(reason, 0) + int(count or 0)
-        senior += int(ep.get("gpt_calls") or 0)
-        worker += int((ep.get("qwen") or {}).get("calls") or 0)
-        errors_turns += int(ep.get("errors_trigger") or 0)
-        errors_episodes += int((ep.get("errors_trigger") or 0) > 0)
-        usd += float(r.get("usd") or 0.0)
-        usd_worker += float((ep.get("qwen") or {}).get("usd") or 0.0)
-        usd_senior += float((ep.get("gpt6") or {}).get("usd") or 0.0)
-        if r.get("error_runs"):
-            runs.append(r["error_runs"]["max_run"])
-    audit_keys = ("cross_reads", "cross_writes", "memory_writes", "code_dir_writes")
-    summary = {
-        "arm": arm,
-        "final": len(mine),
-        "scored": n,
-        "successes": successes,
-        "invalid": sum(1 for r in mine if not r.get("valid")),
-        "evidence_mismatch": sum(
-            1 for r in mine if r.get("valid") and r.get("evidence_ok") is False
-        ),
-        "task_weighted_pct": task_weighted(outcomes),
-        "gpt6_calls_per_episode": senior / n if n else None,
-        "gpt6_calls_per_episode_by_reason": {
-            k: v / n for k, v in sorted(reasons.items()) if v
-        }
-        if n
-        else {},
-        "qwen_calls_per_episode": worker / n if n else None,
-        "errors_trigger": {
-            "turns": errors_turns,
-            "episodes": errors_episodes,
-            "episodes_with_errored_run_ge": {
-                str(k): sum(1 for x in runs if x >= k) for k in (2, 3, 4)
-            },
-            "episodes_with_transcript": len(runs),
-        },
-        "usd_per_episode": usd / n if n else None,
-        "usd_per_success": usd / successes if successes else None,
-        "usd_scored": usd,
-        "usd_qwen": usd_worker,
-        "usd_gpt6": usd_senior,
-        "usd_all_launches": sum(float(r.get("usd_all_tries") or 0.0) for r in mine),
-        "flagged_file_access": sorted(
-            r["job_id"]
-            for r in mine
-            if any((r.get("file_tool_audit") or {}).get(k) for k in audit_keys)
-        ),
-    }
-    takeovers = [
-        t
-        for r in valid
-        if isinstance(t := (r.get("episode") or {}).get("vla_takeover"), Mapping)
-    ]
-    if takeovers:  # only arms with the VLA takeover: other summaries keep their keys
-        summary["vla_takeover"] = takeover_summary(takeovers, n)
-    bases = [
-        b
-        for r in valid
-        if isinstance(b := (r.get("episode") or {}).get("baseline"), Mapping)
-    ]
-    if bases:  # only baseline arms
-        summary["baseline"] = baseline_summary(bases, n)
-    return summary
-
-
-def baseline_summary(counts: list[Mapping[str, Any]], episodes: int) -> dict[str, Any]:
-    """A baseline arm's replayed method events, summed over its scored episodes (and per episode)."""
-    totals: dict[str, Any] = {"name": sorted({str(c.get("name")) for c in counts})}
-    for c in counts:
-        for key, value in c.items():
-            if isinstance(value, bool) or key == "name":
-                continue
-            if isinstance(value, (int, float)):
-                totals[key] = totals.get(key, 0) + value
-            elif isinstance(value, Mapping):
-                bucket = totals.setdefault(key, {})
-                for k, v in value.items():
-                    bucket[str(k)] = bucket.get(str(k), 0) + int(v or 0)
-            elif isinstance(value, str):
-                bucket = totals.setdefault(key, {})
-                bucket[value] = bucket.get(value, 0) + 1
-    totals["per_episode"] = {
-        k: v / episodes
-        for k, v in totals.items()
-        if isinstance(v, (int, float)) and episodes
-    }
-    return totals
-
-
-def takeover_summary(counts: list[Mapping[str, Any]], episodes: int) -> dict[str, Any]:
-    """Takeovers, their turns, endings and unreviewed finishes over an arm's scored episodes."""
-
-    def tally(key: str) -> dict[str, int]:
-        out: dict[str, int] = {}
-        for c in counts:
-            for k, v in (c.get(key) or {}).items():
-                out[k] = out.get(k, 0) + int(v or 0)
-        return dict(sorted(out.items()))
-
-    return {
-        "trigger": sorted({str(c.get("trigger") or "vla_fail") for c in counts}),
-        "takeovers_per_episode": sum(int(c.get("takeovers") or 0) for c in counts)
-        / episodes,
-        "turns_per_episode": sum(int(c.get("turns") or 0) for c in counts) / episodes,
-        "episodes_with_takeover": sum(1 for c in counts if c.get("takeovers")),
-        "ends": tally("ends"),
-        "end_events": tally("end_events"),
-        "open_at_end": sum(1 for c in counts if c.get("open_at_end")),
-        "unreviewed_finishes": sum(int(c.get("finishes") or 0) for c in counts),
-        "finish_status": tally("finish_status"),
-    }
-
-
-def score(
-    records: list[Mapping[str, Any]],
-    arms: list[str],
-    pairs: list[tuple[str, str]],
-    *,
-    permutations: int,
-    bootstrap: int,
-    seed: int,
-    include_mismatch: bool = False,
-    invalid_as_failure: bool = False,
-) -> dict[str, Any]:
-    return {
-        "invalid_as_failure": invalid_as_failure,
-        "arms": {
-            arm: arm_summary(records, arm, include_mismatch, invalid_as_failure)
-            for arm in arms
-        },
-        "pairs": [
-            paired(
-                records,
-                a,
-                b,
-                permutations=permutations,
-                bootstrap=bootstrap,
-                seed=seed,
-                include_mismatch=include_mismatch,
-            )
-            for a, b in pairs
-        ],
-    }
-
-
-def _num(value: float | None, fmt: str = "{:.1f}") -> str:
-    return "-" if value is None else fmt.format(value)
-
-
-def format_score(doc: Mapping[str, Any]) -> str:
-    lines = [
-        "per arm: task-weighted success % (Target50: a split = mean of its tasks' rates; overall = mean over tasks; "
-        + (
-            "invalid episodes count as failures)"
-            if doc.get("invalid_as_failure")
-            else "scored episodes only)"
-        ),
-        f"  {'arm':<18} {'scored':>6} {'succ':>5} {'atomic':>7} {'seen':>6} {'unseen':>7} {'overall':>8} | "
-        f"{'GPT-6/ep':>8} {'Qwen/ep':>7} | {'$/ep':>6} {'$/succ':>7} {'$ all':>8} | invalid mismatch",
-    ]
-    for arm, s in doc["arms"].items():
-        tw = s["task_weighted_pct"]
-        lines.append(
-            f"  {arm:<18} {s['scored']:>6} {s['successes']:>5} {_num(tw['atomic']):>7} "
-            f"{_num(tw['composite_seen']):>6} {_num(tw['composite_unseen']):>7} {_num(tw['overall']):>8} | "
-            f"{_num(s['gpt6_calls_per_episode'], '{:.2f}'):>8} {_num(s['qwen_calls_per_episode']):>7} | "
-            f"{_num(s['usd_per_episode'], '{:.2f}'):>6} {_num(s['usd_per_success'], '{:.2f}'):>7} "
-            f"{s['usd_all_launches']:>8.2f} | {s['invalid']:>7} {s['evidence_mismatch']:>8}"
-        )
-    lines.append("GPT-6 calls per episode by reason; the N-error trigger")
-    for arm, s in doc["arms"].items():
-        reasons = (
-            ", ".join(
-                f"{k} {v:.2f}" for k, v in s["gpt6_calls_per_episode_by_reason"].items()
-            )
-            or "none"
-        )
-        e = s["errors_trigger"]
-        ge = e["episodes_with_errored_run_ge"]
-        lines.append(
-            f"  {arm:<18} {reasons}; errors turns {e['turns']} in {e['episodes']} episodes; "
-            f"episodes with >= 2/3/4 errored tool results in a row: {ge['2']}/{ge['3']}/{ge['4']} "
-            f"of {e['episodes_with_transcript']} with a transcript"
-        )
-        if s["flagged_file_access"]:
-            lines.append(
-                f"    file-tool access outside the task: {', '.join(s['flagged_file_access'][:8])}"
-            )
-        b = s.get("baseline")
-        if b:
-            shown = {k: round(v, 2) for k, v in b["per_episode"].items()}
-            lines.append(
-                f"    baseline {'/'.join(b['name'])} per episode: {json.dumps(shown, sort_keys=True)}"
-            )
-        t = s.get("vla_takeover")
-        if t:
-            lines.append(
-                f"    takeovers ({'/'.join(t['trigger'])}): {t['takeovers_per_episode']:.2f}/ep, "
-                f"{t['turns_per_episode']:.2f} GPT-6 turns/ep, {t['episodes_with_takeover']} episodes "
-                f"with one; ends {t['ends']} (events {t['end_events']}), open at the end "
-                f"{t['open_at_end']}; unreviewed finishes {t['unreviewed_finishes']} {t['finish_status']}"
-            )
-    for p in doc["pairs"]:
-        lines.append(f"{p['a']} vs {p['b']}: {p['cells']} cells scored in both")
-        for scope in (*C.SPLITS, "all"):
-            q = p[scope]
-            if not q["cells"]:
-                continue
-            perm, ci = q["permutation"], q["bootstrap_ci_pct"]
-            lines.append(
-                f"  {scope:<17} {q['cells']:>4} cells: solved {q['a_success']} vs {q['b_success']}; only "
-                f"{p['a']} {q['a_only']}, only {p['b']} {q['b_only']}, McNemar p = {q['mcnemar_p']:.4f}; tasks "
-                f"better {q['tasks_a_better']}/{q['tasks_b_better']}, sign p = {q['sign_test_p']:.4f}; "
-                f"task-weighted diff {_num(q['task_weighted_diff_pct'])} pts, permutation p = "
-                f"{_num(perm['p'], '{:.4f}')} ({perm['method']})"
-                + (f", 95% CI [{ci[0]:.1f}, {ci[1]:.1f}]" if ci else "")
-            )
-    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -3193,7 +2697,8 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
         f"  launcher {' '.join(cell_argv(run_cfg))} ({'exists' if script.is_file() else 'MISSING'})"
     )
     alone_arms = [a for a in arms if ft["arms"][a]["planner"] in ALONE_PLANNERS]
-    missing = unsupported_alone_arms(run_cfg, arms)
+    switches = launcher_switches(run_cfg)
+    missing = unsupported_alone_arms(run_cfg, arms, switches)
     if missing:
         print(
             f"  WARNING  arms {missing} run one planner alone, but the launcher lacks the "
@@ -3203,14 +2708,14 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
     if takeover_arms:
         print(
             f"  VLA takeover arms {takeover_arms}: launcher switch {VLA_TAKEOVER_SWITCH} "
-            f"{'present' if launcher_runs_vla_takeover(run_cfg) else 'MISSING (--go refuses)'}; "
+            f"{'present' if VLA_TAKEOVER_SWITCH in switches else 'MISSING (--go refuses)'}; "
             f"escalation wrapper {'has it' if vla_takeover_supported() else 'LACKS it (--go refuses)'}"
         )
     base_arms = baseline_arms(run_cfg, arms)
     if base_arms:
         print(
             f"  baseline arms {base_arms}: launcher switch {BE.SWITCH} "
-            f"{'present' if launcher_runs_baselines(run_cfg) else 'MISSING (--go refuses)'}; "
+            f"{'present' if BE.SWITCH in switches else 'MISSING (--go refuses)'}; "
             f"wrappers {'present' if BE.supported() else 'MISSING (--go refuses)'}"
         )
     if len(alone_arms) < len(arms) and ft["require_config_row"]:
@@ -3391,20 +2896,21 @@ def cmd_run(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
     alone_arms = [
         a for a in ft["run_arms"] if ft["arms"][a]["planner"] in ALONE_PLANNERS
     ]
-    missing = unsupported_alone_arms(run_cfg, ft["run_arms"])
+    switches = launcher_switches(run_cfg)
+    missing = unsupported_alone_arms(run_cfg, ft["run_arms"], switches)
     if missing:
         raise SystemExit(
             f"arms {missing} run one planner alone, but {launcher_script(run_cfg)} lacks the {QWEN_SWITCH} / "
             f"{ALONE_SWITCH} switch (it would run them as hybrid episodes)"
         )
     takeover_arms = vla_takeover_arms(run_cfg, ft["run_arms"])
-    if takeover_arms and not launcher_runs_vla_takeover(run_cfg):
+    if takeover_arms and VLA_TAKEOVER_SWITCH not in switches:
         raise SystemExit(
             f"arms {takeover_arms} take over after VLA calls, but {launcher_script(run_cfg)} lacks the "
             f"{VLA_TAKEOVER_SWITCH} switch"
         )
     base_arms = baseline_arms(run_cfg, ft["run_arms"])
-    if base_arms and not launcher_runs_baselines(run_cfg):
+    if base_arms and BE.SWITCH not in switches:
         raise SystemExit(
             f"arms {base_arms} run a published baseline, but {launcher_script(run_cfg)} lacks the "
             f"{BE.SWITCH} switch (it would run them as hybrid episodes)"

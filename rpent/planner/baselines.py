@@ -79,6 +79,7 @@ from rpent.planner.escalation import (
     _newest_images,
     _object_roots,
     _results,
+    plan_ready,
 )
 
 #: The methods ``RPENT_BASELINE`` selects (``hsp_plan_sens``: HSP-Plan's pre-registered sensitivity variant).
@@ -155,8 +156,7 @@ def plan_due(
     fallback: int = PLAN_FALLBACK_REQUEST,
 ) -> bool:
     """The escalation's ``plan`` rule: memory and the initial scene were read, or request ``fallback``."""
-    names = {name for name, _ in _results(messages)}
-    return {"read_text_file", "view_env_state"} <= names or requests + 1 >= fallback
+    return plan_ready(_results(messages), requests, fallback)
 
 
 def planner_params(params: ModelRequestParameters) -> ModelRequestParameters:

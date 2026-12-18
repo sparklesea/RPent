@@ -279,7 +279,8 @@ def test_ladder_stops_at_first_valid_success_and_retries_never_count(s2):
     ]
 
 
-def test_rung_one_of_every_task_runs_before_any_rung_two(s2):
+@pytest.mark.parametrize("strict", [False, True])
+def test_rung_one_of_every_task_runs_before_any_rung_two(s2, strict):
     s2.set_scenario(
         {task: {"default": {"kind": "fail", "requests": 3}} for task in TASKS[:4]}
     )
@@ -287,10 +288,11 @@ def test_rung_one_of_every_task_runs_before_any_rung_two(s2):
         tasks=TASKS[:4],
         max_slots=2,
         stage2={
+            "strict_rounds": strict,
             "ladder": [
                 {"plan": "qwen", "checkin": 12, "errors": 4},
                 {"plan": "gpt", "checkin": 6, "errors": 2},
-            ]
+            ],
         },
     )
     proc = s2.go()
@@ -298,6 +300,13 @@ def test_rung_one_of_every_task_runs_before_any_rung_two(s2):
     launches = [e["job"] for e in s2.progress() if e["event"] == "launch"]
     rungs = [int(job.rsplit("__r", 1)[1]) for job in launches]
     assert rungs == [1, 1, 1, 1, 2, 2, 2, 2], launches
+    if strict:
+        events = [
+            (e["event"], e["rung"])
+            for e in s2.events()
+            if e["event"] in ("start", "end")
+        ]
+        assert events[: events.index(("start", 2))].count(("end", 1)) == 4
     for task in TASKS[:4]:
         assert (
             s2.rule(task)["rule_source"] == "fallback_all_failed"

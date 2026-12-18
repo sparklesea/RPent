@@ -37,6 +37,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from scripts.ecc_robocasa.common import read_rows as read_rows
+
 #: ``checkin`` of a spec ``s2`` rule: GPT-6 comes in once the window holds k act calls
 #: (``rpent.planner.spec_verify.WINDOW``); also the reason of those turns.
 WINDOW = "window"
@@ -976,28 +978,6 @@ def _batch_problems(
             "(max(0, wall - max F))"
         )
     return problems
-
-
-def read_rows(path: Path) -> tuple[list[dict[str, Any]], int]:
-    """(rows, unparsable lines) of a JSON-lines file; no file -> ([], 0)."""
-    try:
-        lines = path.read_text(errors="replace").splitlines()
-    except OSError:
-        return [], 0
-    rows, bad = [], 0
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            bad += 1
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
-        else:
-            bad += 1
-    return rows, bad
 
 
 def _call_problems(

@@ -435,3 +435,15 @@ def test_effective_environment_matches_the_target50_base_arm(
     }.items():
         expected[expected.index(flag) + 1] = value
     assert ma[1:] == expected[1:]
+
+
+def test_search_launch_matches_routing_evidence(launch):
+    launch.cfg["senior"].update(
+        max_share=1.0, max_vetoes=0, stall="off", reasoning_effort="high"
+    )
+    proc, dump, _ = launch()
+    assert proc.returncode == 0, proc.stderr
+    expected = H.expected_routing(launch.cfg, H.Rule(False, 12, 4))
+    for key in ("max_share", "max_vetoes", "stall"):
+        assert dump["env"][f"RPENT_ESCALATION_{key.upper()}"] == str(expected[key])
+    assert dump["env"]["RPENT_ESCALATION_REASONING_EFFORT"] == "high"

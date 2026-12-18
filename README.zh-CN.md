@@ -204,6 +204,8 @@ rpent --robot libero --dashboard --dashboard-language zh-cn \
 
 更详细的文档请参见 [RPent 中文文档](https://rpent.readthedocs.io/zh-cn/latest/)。
 
+LIBERO-Pro、RoboCasa365 和 RoboTwin 的路由搜索及评测命令见 [APXInf-RACE 实验指南](scripts/README.md)。
+
 ## 参与贡献
 
 欢迎社区贡献。开发环境、必需检查、测试规范和集成检查清单请参见

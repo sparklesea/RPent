@@ -112,7 +112,7 @@ import json
 import math
 import os
 import time
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -272,6 +272,20 @@ def _results(messages: list[ModelMessage]) -> Iterator[tuple[str, dict]]:
                         parsed = value
                         break
             yield part.tool_name, parsed
+
+
+def plan_ready(
+    results: Iterable[tuple[str, dict]],
+    requests: int,
+    fallback: int = PLAN_FALLBACK_REQUEST,
+) -> bool:
+    """Plan after reading memory and the initial scene, or at the fallback request."""
+    if requests + 1 >= fallback:
+        return True
+    names = {name for name, result in results if "error" not in result}
+    return "view_env_state" in names and not names.isdisjoint(
+        {"read_text_file", "read_memory"}
+    )
 
 
 def _eef(result: dict) -> list[float] | None:
@@ -699,13 +713,7 @@ class EscalationModel(WrapperModel):
             return "control"
         results = list(_results(messages))
         if not self.planned:
-            names = {name for name, _ in results}
-            if {
-                "read_text_file",
-                "view_env_state",
-            } <= names or self.requests + 1 >= PLAN_FALLBACK_REQUEST:
-                return "plan"
-            return None
+            return "plan" if plan_ready(results, self.requests) else None
         if self.next_time_replan is not None:
             budget = _budget_clock() if self.replan_clock else None
             if self.replan_clock and budget is None:
