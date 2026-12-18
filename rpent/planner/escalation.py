@@ -112,13 +112,11 @@ import json
 import math
 import os
 import time
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 from pydantic_ai.messages import (
-    BinaryContent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -127,19 +125,25 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
-from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
 
 from rpent.planner import timing as timing_
 from rpent.planner.model_io import (
-    ReplayStream,
+    SENIOR_LABEL,
+    ReplayModel,
+    finish_args,
     is_act,
+    label_guidance,
+    merge_settings,
+    newest_images,
     object_roots,
     parse_result,
-    result_error,
+    reply_text,
     with_note,
 )
+from rpent.planner.model_io import read_memory as _read_corrections
+from rpent.planner.tool_results import tool_failed
 
 MOTION_TOOLS = frozenset(
     {
@@ -163,7 +167,6 @@ TIME_REPLAN = "time_replan"
 #: The timed replan's clock with the Qwen API-wait rule on: the budget's new-rule active time.
 TIME_REPLAN_CLOCK = "active_new"
 PLAN_FALLBACK_REQUEST = 6
-SENIOR_LABEL = "[senior planner guidance]"
 TAKE_CONTROL = "[TAKE CONTROL]"
 HAND_BACK = "[HAND BACK]"
 #: Senior turns that may hand control to the senior (not ``plan`` or ``control``).
@@ -266,13 +269,6 @@ def _results(messages: list[ModelMessage]) -> Iterator[tuple[str, dict]]:
             yield part.tool_name, parse_result(part)
 
 
-def tool_failed(name: str, result: dict) -> bool:
-    """A successful state read can contain an earlier action's error."""
-    if name == "view_env_state":
-        return bool(result.get("error"))
-    return bool(result_error(result))
-
-
 def plan_ready(
     results: Iterable[tuple[str, dict]],
     requests: int,
@@ -304,16 +300,6 @@ def _recorded_step(result: dict) -> tuple[int, dict, bool] | None:
         and isinstance(progress, dict)
     ):
         return step, progress, bool(result.get("success"))
-    return None
-
-
-def _finish_args(response: ModelResponse) -> dict | None:
-    for part in response.parts:
-        if isinstance(part, ToolCallPart) and part.tool_name == "finish":
-            try:
-                return part.args_as_dict()
-            except ValueError:
-                return {}
     return None
 
 
@@ -392,10 +378,6 @@ def _last_write_failed(messages: list[ModelMessage]) -> bool:
     return False
 
 
-def _reply_text(response: ModelResponse) -> str:
-    return "\n".join(p.content for p in response.parts if isinstance(p, TextPart))
-
-
 def _first_line(text: str) -> str:
     for line in text.splitlines():
         s = line.strip()
@@ -435,39 +417,7 @@ def _prepend_initial_note(
     return out
 
 
-def _newest_images(messages: list[ModelMessage], keep: int) -> list[ModelMessage]:
-    """Copy of ``messages`` with all but the ``keep`` newest images replaced by a note."""
-    located = [
-        (mi, pi, ii)
-        for mi, message in enumerate(messages)
-        if isinstance(message, ModelRequest)
-        for pi, part in enumerate(message.parts)
-        if isinstance(part, UserPromptPart) and isinstance(part.content, list)
-        for ii, item in enumerate(part.content)
-        if isinstance(item, BinaryContent) and item.media_type.startswith("image/")
-    ]
-    drop = set(located[: max(0, len(located) - keep)])
-    if not drop:
-        return messages
-    out = list(messages)
-    for mi in sorted({mi for mi, _, _ in drop}):
-        parts = list(out[mi].parts)
-        for pi, part in enumerate(parts):
-            if any((mi, pi, ii) in drop for ii in range(len(part.content or ()))):
-                parts[pi] = dataclasses.replace(
-                    part,
-                    content=[
-                        "[earlier camera image omitted for the senior]"
-                        if (mi, pi, ii) in drop
-                        else item
-                        for ii, item in enumerate(part.content)
-                    ],
-                )
-        out[mi] = dataclasses.replace(out[mi], parts=parts)
-    return out
-
-
-class EscalationModel(WrapperModel):
+class EscalationModel(ReplayModel):
     """Route each request to the worker, or to the senior on an escalation event."""
 
     def __init__(
@@ -917,36 +867,6 @@ class EscalationModel(WrapperModel):
             )
         return note
 
-    def _labeled(self, messages: list[ModelMessage]) -> list[ModelMessage]:
-        """Mark senior responses so both models can tell guidance from work."""
-        name = self.senior.model_name
-        out = []
-        for message in messages:
-            if isinstance(message, ModelResponse) and (
-                message.model_name or ""
-            ).startswith(name):
-                message = dataclasses.replace(
-                    message, parts=[TextPart(SENIOR_LABEL), *message.parts]
-                )
-            out.append(message)
-        return out
-
-    @staticmethod
-    def _merge_settings(
-        base: ModelSettings | None, extra: dict[str, Any], *, senior: bool
-    ) -> ModelSettings:
-        settings: dict[str, Any] = dict(base or {})
-        if senior:
-            # The unified thinking flag is the worker's; the senior uses its own effort.
-            settings.pop("thinking", None)
-            settings.pop("extra_body", None)
-        for key, value in extra.items():
-            if key == "extra_body":
-                settings["extra_body"] = {**(settings.get("extra_body") or {}), **value}
-            else:
-                settings[key] = value
-        return settings  # type: ignore[return-value]
-
     def _should_worker_think(self, messages: list[ModelMessage]) -> str | None:
         """Selectively trigger Qwen worker thinking only on critical/recovery turns."""
         if self.requests > 0 and self.since_senior == 0:
@@ -988,7 +908,7 @@ class EscalationModel(WrapperModel):
         if senior:
             params = object_roots(params)
             if self.senior_max_images is not None:
-                messages = _newest_images(messages, self.senior_max_images)
+                messages = newest_images(messages, self.senior_max_images)
         elif self.worker_corrections and self.corrections:
             messages = _prepend_initial_note(
                 messages,
@@ -1010,7 +930,7 @@ class EscalationModel(WrapperModel):
             record["corrections_chars"] = len(self.corrections)
         if senior and reason in ("stall", TIME_REPLAN) and self._seen is not None:
             record["seen"] = self._seen
-        merged = self._merge_settings(model_settings, extra, senior=senior)
+        merged = merge_settings(model_settings, extra, senior=senior)
         if (
             not senior
             and self.worker_adaptive_think
@@ -1031,7 +951,7 @@ class EscalationModel(WrapperModel):
                 record["worker_thinking"] = think_reason
         try:
             response = await model.request(
-                self._labeled(messages),
+                label_guidance(messages, self.senior.model_name),
                 merged,
                 params,
             )
@@ -1137,10 +1057,10 @@ class EscalationModel(WrapperModel):
                         "audit_written": senior_audit_write,
                     }
                 )
-        text = _reply_text(response)
+        text = reply_text(response)
         head = _first_line(text)
         if reason in (VLA_TAKEOVER, RANDOM_TAKEOVER):
-            finish = _finish_args(response)
+            finish = finish_args(response)
             if finish is not None:
                 # Not reviewed (as when GPT-6 runs alone); recorded for the analysis.
                 self._log(
@@ -1247,35 +1167,6 @@ class EscalationModel(WrapperModel):
             self.reviewed_results = sum(1 for _ in _results(messages))
         else:
             self.since_senior += 1
-
-    @asynccontextmanager
-    async def request_stream(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-        run_context: Any = None,
-    ) -> AsyncIterator[StreamedResponse]:
-        # Routing and vetoes need the complete reply, so stream a finished one.
-        response = await self.request(
-            messages, model_settings, model_request_parameters
-        )
-        yield ReplayStream(
-            model_request_parameters=model_request_parameters, _response=response
-        )
-
-    def _log(self, row: dict[str, Any]) -> None:
-        if self.log_path is None:
-            return
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.log_path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
-
-
-def _read_corrections(path: str | None) -> str:
-    if not path or not Path(path).is_file():
-        return ""
-    return Path(path).read_text(encoding="utf-8")
 
 
 def vla_takeover_from_env() -> VlaTakeover | None:

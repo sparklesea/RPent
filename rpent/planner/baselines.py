@@ -52,10 +52,9 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import math
 import os
-import time
-from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -70,19 +69,23 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 
 from rpent.planner.escalation import (
     PLAN_FALLBACK_REQUEST,
-    _newest_images,
     _results,
     plan_ready,
 )
-from rpent.planner.model_io import ReplayStream, object_roots, parse_result
-from rpent.planner.model_io import result_error as result_error
+from rpent.planner.model_io import (
+    LoggedModel,
+    parse_result,
+)
+from rpent.planner.model_io import finish_args as finish_args
+from rpent.planner.model_io import reply_text as reply_text
 from rpent.planner.model_io import with_note as with_note
+from rpent.planner.tool_results import result_error as result_error
 
 #: The methods ``RPENT_BASELINE`` selects (``hsp_plan_sens``: HSP-Plan's pre-registered sensitivity variant).
 BASELINES = ("hsp_plan", "brace", "hsp_plan_sens", "cope", "routellm")
@@ -96,6 +99,19 @@ PLANNER_LABEL = "[baseline planner: reading files]"
 READ_TEMPLATE_KEYS = ("reads", "no_reads")
 #: The largest BRACE SLO ``RPENT_BRACE_SLO_MS`` may set (one hour).
 MAX_SLO_MS = 3_600_000
+MOVE_M = 0.01
+FINGERS_M = 0.003
+
+
+def gripper_width(state: Mapping[str, Any]) -> float | None:
+    q = state.get("robot0_gripper_qpos")
+    if (
+        isinstance(q, list)
+        and len(q) == 2
+        and all(isinstance(x, (int, float)) for x in q)
+    ):
+        return abs(float(q[0])) + abs(float(q[1]))
+    return None
 
 
 def sha256_text(text: str) -> str:
@@ -140,21 +156,6 @@ def plan_due(
 ) -> bool:
     """The escalation's ``plan`` rule: memory and the initial scene were read, or request ``fallback``."""
     return plan_ready(_results(messages), requests, fallback)
-
-
-def planner_params(params: ModelRequestParameters) -> ModelRequestParameters:
-    """The agent's request parameters (its instructions included) with only the corpus file tools.
-
-    The object roots are restored as for the escalation senior (``object_roots``).
-    """
-    return object_roots(
-        dataclasses.replace(
-            params,
-            function_tools=[t for t in params.function_tools if t.name in READ_TOOLS],
-            output_tools=[],
-            allow_text_output=True,
-        )
-    )
 
 
 @dataclasses.dataclass
@@ -223,20 +224,6 @@ def latest_images(
     return []
 
 
-def finish_args(response: ModelResponse) -> dict | None:
-    for part in response.parts:
-        if isinstance(part, ToolCallPart) and part.tool_name == "finish":
-            try:
-                return part.args_as_dict()
-            except ValueError:
-                return {}
-    return None
-
-
-def reply_text(response: ModelResponse) -> str:
-    return "\n".join(p.content for p in response.parts if isinstance(p, TextPart))
-
-
 def _read_calls(response: ModelResponse) -> list[ToolCallPart]:
     return [
         p
@@ -250,7 +237,7 @@ def labeled(response: ModelResponse, label: str) -> ModelResponse:
     return dataclasses.replace(response, parts=[TextPart(label), *response.parts])
 
 
-class BaselineModel(WrapperModel):
+class BaselineModel(LoggedModel):
     """The worker as the executor; the senior for the method's planner calls; the shared log.
 
     Subclasses set ``self.t`` (their prompt templates, including ``reads`` and
@@ -258,6 +245,7 @@ class BaselineModel(WrapperModel):
     and returns the response the agent receives.
     """
 
+    label_senior_history = False
     #: The ``baseline`` value of the config row.
     name = ""
     #: The key of the method's event rows (``name`` when empty).
@@ -301,6 +289,13 @@ class BaselineModel(WrapperModel):
         #: Tool call ids of the planner's file reads (their results are not the executor's).
         self.planner_ids: set[str] = set()
         self.last_latency_s = 0.0
+        self.last_obs: Observation | None = None
+        self.success = False
+        self.task_language = ""
+        self._scanned = 0
+        self._pending = False
+        self._signature: tuple | None = None
+        self._steps_seen: set[int] = set()
         self._handoff = False
         self._log(
             {
@@ -346,39 +341,43 @@ class BaselineModel(WrapperModel):
     ) -> ModelResponse:
         raise NotImplementedError
 
-    @asynccontextmanager
-    async def request_stream(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-        run_context: Any = None,
-    ) -> AsyncIterator[StreamedResponse]:
-        # Routing needs the complete reply, so stream a finished one.
-        response = await self.request(
-            messages, model_settings, model_request_parameters
-        )
-        yield ReplayStream(
-            model_request_parameters=model_request_parameters, _response=response
-        )
-
     # -- model calls -------------------------------------------------------------
 
-    @staticmethod
-    def _merged_settings(
-        base: ModelSettings | None, extra: Mapping[str, Any], *, senior: bool
-    ) -> ModelSettings:
-        settings: dict[str, Any] = dict(base or {})
-        if senior:
-            # The unified thinking flag is the worker's; the senior uses its own effort.
-            settings.pop("thinking", None)
-            settings.pop("extra_body", None)
-        for key, value in extra.items():
-            if key == "extra_body":
-                settings["extra_body"] = {**(settings.get("extra_body") or {}), **value}
-            else:
-                settings[key] = value
-        return settings  # type: ignore[return-value]
+    def fresh_events(self, messages: list[ModelMessage]) -> list[Event]:
+        """Skip tool calls already scanned and reads issued by the planner."""
+        found = events(messages)
+        fresh = [e for e in found[self._scanned :] if e.call_id not in self.planner_ids]
+        self._scanned = len(found)
+        return fresh
+
+    def observe_change(self, obs: Observation) -> bool:
+        """Record the latest observation but count each environment step once."""
+        self.last_obs = obs
+        self.success = obs.success
+        if obs.language:
+            self.task_language = obs.language
+        if obs.step in self._steps_seen:
+            return False
+        self._steps_seen.add(obs.step)
+        before = self._signature
+        self._signature = (
+            tuple(obs.state.get("robot0_eef_pos") or ()),
+            tuple(obs.state.get("robot0_base_pos") or ()),
+            gripper_width(obs.state),
+            json.dumps(obs.progress, sort_keys=True, default=str),
+            obs.success,
+        )
+        after = self._signature
+        if before is None or before[3:] != after[3:]:
+            return True
+        for a, b in zip(before[:2], after[:2], strict=True):
+            if a and len(a) == len(b) and math.dist(a, b) >= MOVE_M:
+                return True
+        return (
+            before[2] is not None
+            and after[2] is not None
+            and abs(before[2] - after[2]) >= FINGERS_M
+        )
 
     async def call_worker(
         self,
@@ -391,13 +390,7 @@ class BaselineModel(WrapperModel):
     ) -> ModelResponse:
         """One executor call; ``classify(response)`` may replace ``reason`` once the reply is known."""
         return await self._call(
-            "worker",
-            self.wrapped,
-            messages,
-            self._merged_settings(model_settings, self.worker_settings, senior=False),
-            params,
-            reason=reason,
-            classify=classify,
+            "worker", reason, messages, model_settings, params, classify=classify
         )
 
     async def planner_turn(
@@ -429,16 +422,14 @@ class BaselineModel(WrapperModel):
             return {**call.extra, "planner_round": call.round, "reads": len(reads)}
 
         sent = with_note(messages, f"{call.text}\n\n{budget}")
-        if self.senior_max_images is not None:
-            sent = _newest_images(sent, self.senior_max_images)
+        reads_only = dataclasses.replace(
+            params,
+            function_tools=[t for t in params.function_tools if t.name in READ_TOOLS],
+            output_tools=[],
+            allow_text_output=True,
+        )
         response = await self._call(
-            "senior",
-            self.senior,
-            sent,
-            self._merged_settings(model_settings, self.senior_settings, senior=True),
-            planner_params(params),
-            reason=call.reason,
-            annotate=annotate,
+            "senior", call.reason, sent, model_settings, reads_only, annotate=annotate
         )
         call.latency_s += self.last_latency_s
         call.round += 1
@@ -452,80 +443,9 @@ class BaselineModel(WrapperModel):
             )
         return reply_text(response)
 
-    async def _call(
-        self,
-        role: str,
-        model: Model,
-        messages: list[ModelMessage],
-        settings: ModelSettings,
-        params: ModelRequestParameters,
-        *,
-        reason: Any,
-        classify: Any = None,
-        annotate: Callable[[ModelResponse], Mapping[str, Any]] | None = None,
-    ) -> ModelResponse:
-        started = time.monotonic()
-        record: dict[str, Any] = {
-            "request": self.requests + 1,
-            "role": role,
-            "reason": reason,
-            "model": model.model_name,
-        }
-        try:
-            response = await model.request(messages, settings, params)
-        except Exception as exc:
-            self._log(
-                record
-                | {
-                    "latency_s": round(time.monotonic() - started, 3),
-                    "error": f"{type(exc).__name__}: {exc}"[:2000],
-                }
-            )
-            raise
-        except BaseException:
-            # Cancelled (the planner timeout) or interrupted: the call never returned.
-            self._log(
-                record
-                | {
-                    "latency_s": round(time.monotonic() - started, 3),
-                    "cancelled": True,
-                }
-            )
-            raise
-        latency = round(time.monotonic() - started, 3)
-        self.last_latency_s = latency
-        if classify is not None:
-            record["reason"] = classify(response)
-        usage = response.usage
-        self._log(
-            record
-            | {
-                "latency_s": latency,
-                "input_tokens": usage.input_tokens,
-                "cached_input_tokens": usage.cache_read_tokens,
-                "output_tokens": usage.output_tokens,
-                "tools": [
-                    p.tool_name for p in response.parts if isinstance(p, ToolCallPart)
-                ],
-                **dict(annotate(response) if annotate is not None else {}),
-            }
-        )
-        return response
-
     def mark(self, kind: str, **fields: Any) -> None:
         """A method event (no ``request`` key: the call accounting skips it)."""
         self._log({self.mark_key or self.name: kind, "at": self.requests + 1, **fields})
-
-    def _log(self, row: dict[str, Any]) -> None:
-        if self.log_path is None:
-            return
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        # A lone surrogate (a model's "\ud800" escape, decoded) has no UTF-8 form: it
-        # is written as that escape, so the row stays JSON; other rows are unchanged.
-        with self.log_path.open(
-            "a", encoding="utf-8", errors="backslashreplace"
-        ) as stream:
-            stream.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
 
 
 def baseline_model(

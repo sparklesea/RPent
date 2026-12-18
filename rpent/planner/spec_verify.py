@@ -32,7 +32,6 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     RetryPromptPart,
-    TextPart,
     ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
@@ -42,6 +41,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 
 from rpent.planner.model_io import is_act, parse_result
+from rpent.planner.model_io import reply_text as reply_text
 
 QG4 = "qg4"
 GATE_RETRIES = ("wrapper", "none")
@@ -487,11 +487,6 @@ def choice_error(
 def reply_calls(response: ModelResponse) -> list[ToolCallPart]:
     """A reply's tool calls in order (a sample's whole call sequence)."""
     return [part for part in response.parts if isinstance(part, ToolCallPart)]
-
-
-def reply_text(response: ModelResponse) -> str:
-    """A reply's text parts, one per line."""
-    return "\n".join(p.content for p in response.parts if isinstance(p, TextPart))
 
 
 async def send_samples(

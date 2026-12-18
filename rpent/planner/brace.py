@@ -75,7 +75,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import math
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -90,8 +89,8 @@ from rpent.planner.baselines import (
     BaselineModel,
     Observation,
     PlannerCall,
-    events,
     finish_args,
+    gripper_width,
     labeled,
     plan_due,
     result_error,
@@ -102,8 +101,6 @@ from rpent.planner.baselines import (
 Mode = Literal["full_replan", "partial_replan", "reuse_subplan", "defer_replan"]
 #: Modes that call the planner, and the reason of their senior rows.
 PLANNER_MODES = {"full_replan": "brace_full", "partial_replan": "brace_partial"}
-MOVE_M = 0.01
-FINGERS_M = 0.003
 #: Replanning calls one request may make for give-ups (a bound on a worker that keeps giving up).
 MAX_GIVEUP_REPLANS = 2
 TEMPLATE_KEYS = (
@@ -525,17 +522,6 @@ def templates_sha256(templates: Mapping[str, Any]) -> str:
     return sha256_text(json.dumps(templates, sort_keys=True, ensure_ascii=False))
 
 
-def _width(state: Mapping[str, Any]) -> float | None:
-    q = state.get("robot0_gripper_qpos")
-    if (
-        isinstance(q, list)
-        and len(q) == 2
-        and all(isinstance(x, (int, float)) for x in q)
-    ):
-        return abs(float(q[0])) + abs(float(q[1]))
-    return None
-
-
 def _brief(value: Any, limit: int = 160) -> str:
     text = json.dumps(value, ensure_ascii=False, default=str, separators=(",", ":"))
     return text if len(text) <= limit else text[:limit] + "..."
@@ -586,13 +572,6 @@ class BraceModel(BaselineModel):
         self.history: list[str] = []
         self.replans: list[str] = []
         self.plans = 0
-        self.last_obs: Observation | None = None
-        self.success = False
-        self.task_language = ""
-        self._scanned = 0
-        self._pending = False
-        self._signature: tuple | None = None
-        self._steps_seen: set[int] = set()
         #: The controller step in progress: its t, the plan note and the give-up replans.
         self.turn: dict[str, Any] | None = None
         #: The replanning call waiting for the agent to execute its file reads.
@@ -601,9 +580,7 @@ class BraceModel(BaselineModel):
     # -- observations ----------------------------------------------------------
 
     def _scan(self, messages: list[ModelMessage]) -> None:
-        found = events(messages)
-        fresh = [e for e in found[self._scanned :] if e.call_id not in self.planner_ids]
-        self._scanned = len(found)
+        fresh = self.fresh_events(messages)
         changed = False
         for event in fresh:
             result = event.result
@@ -612,15 +589,7 @@ class BraceModel(BaselineModel):
                 self.errors_in_row = self.errors_in_row + 1 if failed else 0
             obs = self.observe(result)
             if obs is not None:
-                self.last_obs = obs
-                self.success = obs.success
-                if obs.language:
-                    self.task_language = obs.language
-                if obs.step not in self._steps_seen:
-                    self._steps_seen.add(obs.step)
-                    signature = self._sig(obs)
-                    changed = changed or self._moved(self._signature, signature)
-                    self._signature = signature
+                changed |= self.observe_change(obs)
             if self._pending:
                 self.history.append(self._history_line(event, obs))
         if self._pending:
@@ -629,30 +598,6 @@ class BraceModel(BaselineModel):
         keep = 2 * self.p.max_history
         if len(self.history) > keep:
             self.history = self.history[-keep:]
-
-    @staticmethod
-    def _sig(obs: Observation) -> tuple:
-        state = obs.state
-        return (
-            tuple(state.get("robot0_eef_pos") or ()),
-            tuple(state.get("robot0_base_pos") or ()),
-            _width(state),
-            json.dumps(obs.progress, sort_keys=True, default=str),
-            obs.success,
-        )
-
-    @staticmethod
-    def _moved(before: tuple | None, after: tuple) -> bool:
-        if before is None or before[3:] != after[3:]:
-            return True
-        for a, b in ((before[0], after[0]), (before[1], after[1])):
-            if len(a) == len(b) and a and math.dist(a, b) >= MOVE_M:
-                return True
-        return (
-            before[2] is not None
-            and after[2] is not None
-            and abs(before[2] - after[2]) >= FINGERS_M
-        )
 
     def _history_line(self, event: Any, obs: Observation | None) -> str:
         t = self.worker_steps - 1 - (self.clock or 0)
@@ -680,6 +625,7 @@ class BraceModel(BaselineModel):
     def _context(self, mode: str) -> str:
         obs = self.last_obs
         state = obs.state if obs is not None else {}
+        width = gripper_width(state)
         recent = self.history[-self.p.max_history :] if self.p.max_history > 0 else []
         return self.t["context"].format(
             task=self.task,
@@ -692,7 +638,7 @@ class BraceModel(BaselineModel):
             ),
             base=_brief([round(v, 3) for v in state.get("robot0_base_pos") or []]),
             eef=_brief([round(v, 3) for v in state.get("robot0_eef_pos") or []]),
-            gripper=None if _width(state) is None else round(_width(state), 4),
+            gripper=None if width is None else round(width, 4),
             history="\n".join(recent) or "none",
             replans="\n".join(self.replans) or "(none)",
             mode=self.t["modes"][mode],

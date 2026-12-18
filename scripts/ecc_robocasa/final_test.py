@@ -43,6 +43,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from rpent.planner.tool_results import (  # noqa: E402
+    result_object,
+    tool_failed,
+    transcript_value,
+)
 from scripts.ecc_robocasa import baseline_evidence as BE  # noqa: E402
 from scripts.ecc_robocasa import common as C  # noqa: E402
 from scripts.ecc_robocasa import cope_evidence as CE  # noqa: E402
@@ -1665,29 +1670,21 @@ def cell_env(
 # ---------------------------------------------------------------------------
 
 
-def tool_category(content: Any) -> str:
-    """How the escalation trigger sees one transcript tool message.
-
-    ``err``/``ok``: a tool return whose parsed object has / lacks a top-level
-    ``error``; ``retry``: pydantic-ai's argument-validation retry (a list of error
-    details), which the trigger skips; ``unknown``: plain text (a retry prompt
-    such as an unknown tool name, or a result the trigger reads as ``{}``).
-    """
-    value = content
-    if isinstance(content, str):
-        try:
-            value = json.loads(content)
-        except ValueError:
-            return "unknown"
-    if isinstance(value, dict):
-        return "err" if "error" in value else "ok"
-    if isinstance(value, list) and value:
-        if all(isinstance(v, dict) and {"type", "loc", "msg"} <= set(v) for v in value):
-            return "retry"
-        for item in value:
-            if isinstance(item, dict):
-                return "err" if "error" in item else "ok"
-    return "unknown"
+def tool_category(content: Any, name: str = "") -> str:
+    """Skip argument-validation retries and count errors as the live trigger does."""
+    value = transcript_value(content)
+    if (
+        isinstance(value, list)
+        and value
+        and all(
+            isinstance(v, dict) and {"type", "loc", "msg"} <= v.keys() for v in value
+        )
+    ):
+        return "retry"
+    result = result_object(value)
+    if result is None:
+        return "unknown"
+    return "err" if tool_failed(name, result) else "ok"
 
 
 def error_runs(try_dir: Path) -> dict[str, Any] | None:
@@ -1708,7 +1705,7 @@ def error_runs(try_dir: Path) -> dict[str, Any] | None:
         for message in messages:
             if not isinstance(message, Mapping) or message.get("role") != "tool":
                 continue
-            category = tool_category(message.get("content"))
+            category = tool_category(message.get("content"), message.get("name", ""))
             if category == "retry":
                 continue
             run = run + 1 if category == "err" else 0

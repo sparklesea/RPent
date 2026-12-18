@@ -189,7 +189,7 @@ def drive(out: Path, spec: dict, settings: dict) -> list[dict]:
 
 def main() -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from fake_cell import png, write_result
+    from fake_cell import png, write_outcome
 
     sys.path.insert(
         0, os.environ["ECC_RC_CODE_DIR"]
@@ -327,37 +327,15 @@ def main() -> int:
             }
         )
     )
-    elapsed = time.time() - started
-    if kind == "infra":
-        write_result(
-            out,
-            task,
-            seed,
-            valid=False,
-            success=False,
-            reason="infrastructure_error",
-            elapsed=elapsed,
-        )
-    elif timeout:
-        write_result(
-            out,
-            task,
-            seed,
-            valid=True,
-            success=False,
-            reason="planner_timeout",
-            elapsed=elapsed,
-        )
-    else:
-        write_result(
-            out,
-            task,
-            seed,
-            valid=True,
-            success=solved,
-            reason="completed",
-            elapsed=elapsed,
-        )
+    write_outcome(
+        out,
+        task,
+        seed,
+        infra=kind == "infra",
+        timeout=timeout,
+        solved=solved,
+        elapsed=time.time() - started,
+    )
     if kind == "hang":
         time.sleep(float(spec.get("hang_s", 3.0)))
     return 0

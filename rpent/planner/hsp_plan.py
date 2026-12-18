@@ -68,7 +68,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -85,14 +84,15 @@ from pydantic_ai.settings import ModelSettings
 
 from rpent.planner import pddl
 from rpent.planner.baselines import (
+    FINGERS_M,
     PLANNER_LABEL,
     READ_TEMPLATE_KEYS,
     READ_TOOLS,
     BaselineModel,
     Observation,
     PlannerCall,
-    events,
     finish_args,
+    gripper_width,
     labeled,
     plan_due,
     reply_text,
@@ -113,10 +113,6 @@ ENDINGS = (
     "giveup",
     "plan_exhausted",
 )
-#: A recorded step changed the state: the end effector (or a mobile base) moved at
-#: least this far (the escalation wrapper's stall span), or the fingers this much.
-MOVE_M = 0.01
-FINGERS_M = 0.003
 #: The sensitivity variant's switches (HspParams fields that are off for hsp_plan).
 SENSITIVITY_SWITCHES = ("keep_corpus_reads", "finish_as_report")
 #: The text that marks the executor's earlier corpus reads kept across sub-goal changes (the variant).
@@ -264,7 +260,7 @@ class SceneGraph:
                 step,
                 "observed",
             )
-        width = _width(state)
+        width = gripper_width(state)
         if width is not None:
             shape = "shut" if width < FINGERS_M else "apart"
             self.put(
@@ -339,45 +335,6 @@ class SceneGraph:
         ]
 
 
-def _width(state: Mapping[str, Any]) -> float | None:
-    q = state.get("robot0_gripper_qpos")
-    if (
-        isinstance(q, list)
-        and len(q) == 2
-        and all(isinstance(x, (int, float)) for x in q)
-    ):
-        return abs(float(q[0])) + abs(float(q[1]))
-    return None
-
-
-def _signature(obs: Observation) -> tuple:
-    state = obs.state
-    return (
-        tuple(state.get("robot0_eef_pos") or ()),
-        tuple(state.get("robot0_base_pos") or ()),
-        _width(state),
-        json.dumps(obs.progress, sort_keys=True, default=str),
-        obs.success,
-    )
-
-
-def _changed(before: tuple | None, after: tuple) -> bool:
-    if before is None:
-        return True
-    if before[3:] != after[3:]:
-        return True
-    for a, b in ((before[0], after[0]), (before[1], after[1])):
-        if len(a) == len(b) and a and math.dist(a, b) >= MOVE_M:
-            return True
-    if (
-        before[2] is not None
-        and after[2] is not None
-        and abs(before[2] - after[2]) >= FINGERS_M
-    ):
-        return True
-    return False
-
-
 def effects_text(action: pddl.GroundAction) -> str:
     parts = [pddl._atom_text(a) for a in sorted(action.add)]
     parts += [f"not {pddl._atom_text(a)}" for a in sorted(action.delete)]
@@ -429,20 +386,11 @@ class HspPlanModel(BaselineModel):
         self.replans = 0
         self.outcomes: list[str] = []
         self.started_label = False
-        self._scanned = 0
-        self._pending = False
-        self._signature: tuple | None = None
-        self._steps_seen: set[int] = set()
-        self.last_obs: Observation | None = None
-        self.success = False
-        self.task_language = ""
 
     # -- observations ----------------------------------------------------------
 
     def _scan(self, messages: list[ModelMessage]) -> None:
-        found = events(messages)
-        fresh = [e for e in found[self._scanned :] if e.call_id not in self.planner_ids]
-        self._scanned = len(found)
+        fresh = self.fresh_events(messages)
         changed = False
         invalid = None
         for event in fresh:
@@ -458,16 +406,8 @@ class HspPlanModel(BaselineModel):
             obs = self.observe(result)
             if obs is None:
                 continue
-            self.last_obs = obs
-            self.success = obs.success
-            if obs.language:
-                self.task_language = obs.language
+            changed |= self.observe_change(obs)
             self.graph.observe(event.tool, result, obs, step=self.worker_steps)
-            if obs.step not in self._steps_seen:
-                self._steps_seen.add(obs.step)
-                signature = _signature(obs)
-                changed = changed or _changed(self._signature, signature)
-                self._signature = signature
         if self._pending:
             self.unchanged = 0 if changed else self.unchanged + 1
             if invalid:
@@ -489,7 +429,7 @@ class HspPlanModel(BaselineModel):
         for key in ("robot0_base_pos", "robot0_eef_pos"):
             if state.get(key) is not None:
                 shown[key] = _rounded(state.get(key))
-        shown["gripper_width_m"] = _rounded(_width(state))
+        shown["gripper_width_m"] = _rounded(gripper_width(state))
         if obs.extra.get("objects"):
             shown["scene_objects"] = list(obs.extra["objects"])
         return json.dumps(shown, ensure_ascii=False)

@@ -445,6 +445,21 @@ def test_tool_categories_match_how_the_trigger_reads_results():
     assert FT.tool_category(json.dumps([{"error": "x"}])) == "err"
 
 
+def test_error_runs_count_nested_action_errors_once(tmp_path):
+    failure = {"log": {"result": {"error": "IK failed"}}}
+    messages = [{"role": "assistant", "content": []}]
+    for name, content in [
+        ("move_to", failure),
+        ("move_to", [json.dumps(failure)]),
+        ("view_env_state", failure),
+        ("move_to", {"error": None}),
+        ("move_to", {"success": False}),
+    ]:
+        messages.append({"role": "tool", "name": name, "content": json.dumps(content)})
+    (tmp_path / "transcript_1.json").write_text(json.dumps({"messages": messages}))
+    assert FT.error_runs(tmp_path) == {"errored_results": 2, "max_run": 2}
+
+
 def test_error_runs_skip_validation_retries_and_need_turns(tmp_path):
     def tool(content):
         return {

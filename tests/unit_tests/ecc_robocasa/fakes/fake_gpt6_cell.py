@@ -45,7 +45,7 @@ def main() -> int:
     if os.environ.get("ECC_RC_SENIOR_ALONE") != "1":
         os.execv(sys.executable, [sys.executable, str(FAKE_CELL), *sys.argv[1:]])
     sys.path.insert(0, str(HERE))
-    from fake_cell import png, write_result
+    from fake_cell import png, write_outcome
     from fake_final_cell import spec_for
 
     split, task, seed, out = (
@@ -166,27 +166,15 @@ def main() -> int:
             }
         )
     )
-    elapsed = time.time() - started
-    if kind == "infra":
-        write_result(
-            out,
-            task,
-            seed,
-            valid=False,
-            success=False,
-            reason="infrastructure_error",
-            elapsed=elapsed,
-        )
-    else:
-        write_result(
-            out,
-            task,
-            seed,
-            valid=True,
-            success=kind == "solve",
-            reason="planner_timeout" if timeout else "completed",
-            elapsed=elapsed,
-        )
+    write_outcome(
+        out,
+        task,
+        seed,
+        infra=kind == "infra",
+        timeout=timeout,
+        solved=kind == "solve",
+        elapsed=time.time() - started,
+    )
     result = json.loads((out / "result.json").read_text())
     result["planner"] = {
         "backend": "api",

@@ -84,7 +84,31 @@ def _knobs(planner: str, **extra) -> dict:
     return knobs
 
 
-def launcher_files(ecc, tmp_path):
+def arm_environment(ecc, arms, name, *, corrections=None):
+    """Resolve one OpenDrawer final-test arm through the real configuration path."""
+    cfg = C.load_config(ecc.config(tasks=["OpenDrawer"], final_test={"arms": arms}))
+    cfg["episode"]["env"].update(
+        ECC_RC_RLDX_LAZY_RENDER="1",
+        ECC_RC_EPISODE_VIDEO="0",
+        ECC_RC_HISTORY_IMAGE_BLOCK="20",
+    )
+    inputs = {"memory": {"s1": {"snapshot": str(ecc.root)}}}
+    if corrections:
+        inputs["corrections"] = {"OpenDrawer": corrections}
+    job = C.Job(
+        job_id=f"{name}__OpenDrawer_s1_r1",
+        task="OpenDrawer",
+        split="atomic",
+        seed=1,
+        order=0,
+        meta={"arm": name},
+    )
+    knobs = FT.resolve_knobs(cfg, inputs, job, H.TARGET50_TIMEOUT_S)
+    ep = C.endpoints_from_config(cfg)[0]
+    return cfg, knobs, FT.cell_env(cfg, job, 1, ep, knobs, parent={})
+
+
+def launcher_config(ecc, tmp_path):
     venv = _venv(tmp_path / "fakevenv")
     llvmpipe = tmp_path / "llvmpipe.sh"
     llvmpipe.write_text("echo 8\n")
@@ -93,10 +117,26 @@ def launcher_files(ecc, tmp_path):
     raw["paths"].update(venv=str(venv), llvmpipe_index_script=str(llvmpipe))
     raw["episode"]["env"] = {"HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "1"}
     config.write_text(json.dumps(raw))
-    cfg = C.load_config(config)
-    corpus = _frozen_corpus(tmp_path / "corpus")
+    return C.load_config(config), venv
 
-    return cfg, venv, corpus
+
+def launcher_files(ecc, tmp_path):
+    cfg, venv = launcher_config(ecc, tmp_path)
+    return cfg, venv, _frozen_corpus(tmp_path / "corpus")
+
+
+def record_launch(root, script, split, task, seed, corpus, env, overrides):
+    out, dump = root / "out", root / "dump.json"
+    dump.unlink(missing_ok=True)
+    env.update(FAKE_DUMP=str(dump), **(overrides or {}))
+    proc = subprocess.run(
+        ["bash", str(script), split, task, str(seed), str(out), str(corpus)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    return proc, json.loads(dump.read_text()) if proc.returncode == 0 else None, out
 
 
 @pytest.fixture
@@ -131,20 +171,8 @@ def launch(ecc, tmp_path):
                     knobs, corrections={"file": str(corrections), "sha256": ""}
                 )
             env = FT.cell_env(cfg, job, 1, endpoint, knobs, parent=parent)
-        env.update(FAKE_DUMP=str(tmp_path / "dump.json"), **(overrides or {}))
-        (tmp_path / "dump.json").unlink(missing_ok=True)
-        out = tmp_path / "out"
-        proc = subprocess.run(
-            ["bash", str(script), "atomic", "CloseFridge", "1", str(out), str(corpus)],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        dump = (
-            json.loads((tmp_path / "dump.json").read_text())
-            if proc.returncode == 0
-            else None
+        proc, dump, _ = record_launch(
+            tmp_path, script, "atomic", "CloseFridge", 1, corpus, env, overrides
         )
         return proc, dump
 

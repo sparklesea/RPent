@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import random
 import subprocess
 import sys
@@ -61,8 +60,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from twin_runtime import (  # noqa: E402
     load_tasks,
     log_rows,
-    routing_controls,
+    parse_search_args,
     search_episode,
+    search_settings,
     start_shared_vla,
     stop_shared_vla,
     utc_now,
@@ -524,40 +524,6 @@ def elapsed_since(started_at: str) -> float:
     return (datetime.now(timezone.utc) - start).total_seconds()
 
 
-def parse_args(default_model: str = WORKER_MODEL) -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("run_dir", type=Path)
-    parser.add_argument("rules_dir", type=Path)
-    parser.add_argument("memory_dir", type=Path)
-    parser.add_argument("--assets-path", required=True)
-    parser.add_argument("--model-path", required=True)
-    parser.add_argument("--gpus", default="0,1")
-    parser.add_argument("--workers-per-gpu", type=int, default=5)
-    parser.add_argument("--entry-index", type=int, default=1)
-    parser.add_argument("--random-seed", type=int, default=0)
-    parser.add_argument("--timeout-s", type=int, default=1200)
-    parser.add_argument("--subprocess-timeout-s", type=int, default=1200)
-    parser.add_argument("--max-turns", type=int, default=100)
-    parser.add_argument("--max-episode-steps", type=int, default=10000)
-    parser.add_argument("--worker-base-url", default="https://cloud.infini-ai.com/maas")
-    parser.add_argument("--senior-base-url", default="https://ai.soruxgpt.com")
-    parser.add_argument("--rpent", default=None)
-    parser.add_argument("--only", default=None, help="comma list of task names")
-    parser.add_argument(
-        "--model",
-        default=os.environ.get("RACE_WORKER_MODEL", default_model),
-        help="RPent model ID, including its provider prefix",
-    )
-    args = parser.parse_args()
-    if args.workers_per_gpu < 1:
-        parser.error("--workers-per-gpu must be positive")
-    if args.timeout_s < 1 or args.subprocess_timeout_s < 1:
-        parser.error("timeouts must be positive")
-    if args.max_turns < 1 or args.max_episode_steps < 1:
-        parser.error("--max-turns and --max-episode-steps must be positive")
-    return args
-
-
 def write_batch(
     run_dir: Path,
     args: argparse.Namespace,
@@ -593,45 +559,17 @@ def write_batch(
 
 
 def main(*, default_model: str = WORKER_MODEL) -> int:
-    args = parse_args(default_model)
-    if not RUNNER.is_file():
-        raise RuntimeError(f"stage-2 episode runner not found: {RUNNER}")
-    if not Path(args.assets_path).is_dir():
-        raise RuntimeError(f"RoboTwin assets not found: {args.assets_path}")
-    if not Path(args.model_path).is_dir():
-        raise RuntimeError(f"LingBot model not found: {args.model_path}")
-    if not os.environ.get("INFINI_API_KEY"):
-        raise RuntimeError("INFINI_API_KEY is required")
-    if not os.environ.get("RPENT_API_KEY"):
-        raise RuntimeError("RPENT_API_KEY is required")
-
+    args = parse_search_args(default_model, RUNNER, random_search=True)
     only = set(args.only.split(",")) if args.only else None
     tasks = load_tasks(args.entry_index, only)
     validate_memory(args.memory_dir, tasks)
     args.run_dir.mkdir(parents=True, exist_ok=True)
     args.rules_dir.mkdir(parents=True, exist_ok=True)
 
-    gpus = [gpu.strip() for gpu in args.gpus.split(",") if gpu.strip()]
-    if not gpus or len(set(gpus)) != len(gpus):
-        raise ValueError("--gpus requires distinct GPU ids")
-    settings: dict[str, Any] = {
-        "model": args.model,
-        "routing": routing_controls(),
-        "seeds": {t["task_name"]: t["seed"] for t in tasks},
-        "assets_path": str(Path(args.assets_path).resolve()),
-        "model_path": str(Path(args.model_path).resolve()),
-        "worker_base_url": args.worker_base_url,
-        "senior_base_url": args.senior_base_url,
-        "timeout_s": args.timeout_s,
-        "subprocess_timeout_s": args.subprocess_timeout_s,
-        "max_turns": args.max_turns,
-        "max_episode_steps": args.max_episode_steps,
-        "rpent": args.rpent,
-        "gpu_list": gpus,
-        "workers_per_gpu": args.workers_per_gpu,
-        "random_seed": args.random_seed,
-        "vla_endpoints": {},
-    }
+    settings = search_settings(args)
+    settings["random_seed"] = args.random_seed
+    settings["seeds"] = {t["task_name"]: t["seed"] for t in tasks}
+    gpus = settings["gpu_list"]
     for task in tasks:
         path = args.rules_dir / f"{task['task_name']}.json"
         if path.is_file() and not rule_matches(json.loads(path.read_text()), settings):

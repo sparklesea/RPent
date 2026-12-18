@@ -38,27 +38,29 @@ in ``qwen_router.jsonl`` under the run output directory.
 from __future__ import annotations
 
 import dataclasses
-import json
 import os
-import re
 import time
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
-    TextPart,
     ToolCallPart,
 )
-from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
-from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage
 
-from rpent.planner.model_io import ReplayStream, object_roots, with_note
+from rpent.planner.model_io import (
+    ReplayModel,
+    decision_object,
+    merge_settings,
+    object_roots,
+    read_memory,
+    reply_text,
+    with_note,
+)
 from rpent.planner.usage import merge_request_usage, usage_log_fields
 
 ROUTER_LABEL = "[Qwen router]"
@@ -72,26 +74,10 @@ Do not solve the task, propose an action, or call a tool. Return exactly one JSO
 {{"route": "qwen" or "gpt", "reason": "<short reason>"}}"""
 
 
-def _response_text(response: ModelResponse) -> str:
-    """Return all text emitted by a router or planner response."""
-    return "\n".join(
-        part.content for part in response.parts if isinstance(part, TextPart)
-    ).strip()
-
-
 def _parse_route(text: str) -> tuple[str | None, str]:
     """Parse ``(route, reason)`` from a router response."""
-    if not text:
-        return None, ""
-    cleaned = text.strip()
-    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", cleaned, re.DOTALL)
-    if fenced:
-        cleaned = fenced.group(1).strip()
-    try:
-        value = json.loads(cleaned)
-    except ValueError:
-        return None, ""
-    if not isinstance(value, dict):
+    value = decision_object(text)
+    if value is None:
         return None, ""
     raw = value.get("route", value.get("model", value.get("decision")))
     reason = str(value.get("reason", value.get("explanation", ""))).strip()
@@ -107,7 +93,7 @@ def _parse_route(text: str) -> tuple[str | None, str]:
     return aliases.get(route), reason
 
 
-class QwenRouterModel(WrapperModel):
+class QwenRouterModel(ReplayModel):
     """Route each request to Qwen or GPT, then generate one response."""
 
     def __init__(
@@ -136,54 +122,24 @@ class QwenRouterModel(WrapperModel):
         self.qwen_calls = 0
         self.gpt_calls = 0
 
-    @staticmethod
-    def _merge_settings(
-        base: ModelSettings | None,
-        extra: dict[str, Any],
-        *,
-        senior: bool = False,
-    ) -> ModelSettings:
-        settings: dict[str, Any] = dict(base or {})
-        if senior:
-            # Unified thinking and Qwen provider fields do not apply to GPT.
-            settings.pop("thinking", None)
-            settings.pop("extra_body", None)
-        for key, value in extra.items():
-            if key == "extra_body":
-                settings["extra_body"] = {
-                    **(settings.get("extra_body") or {}),
-                    **value,
-                }
-            else:
-                settings[key] = value
-        return settings  # type: ignore[return-value]
-
-    def _log(self, row: dict[str, Any]) -> None:
-        if self.log_path is None:
-            return
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.log_path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
-
     async def _route(
         self,
         messages: list[ModelMessage],
         model_settings: ModelSettings | None,
-    ) -> tuple[str, str, dict[str, Any], RequestUsage | None]:
+    ) -> tuple[str, dict[str, Any], RequestUsage | None]:
         """Ask Qwen for a route and return the decision plus its log fields."""
         started = time.monotonic()
         self.router_calls += 1
         try:
             response = await self.wrapped.request(
                 with_note(messages, ROUTER_INSTRUCTIONS),
-                self._merge_settings(model_settings, self.router_settings),
+                merge_settings(model_settings, self.router_settings),
                 ModelRequestParameters(),
             )
         except Exception as exc:
             self.route_errors += 1
             return (
                 "qwen",
-                "",
                 {
                     "route": "qwen",
                     "route_error": f"{type(exc).__name__}: {exc}"[:2000],
@@ -195,7 +151,7 @@ class QwenRouterModel(WrapperModel):
             )
 
         router_usage = response.usage
-        text = _response_text(response)
+        text = reply_text(response).strip()
         route, reason = _parse_route(text)
         record: dict[str, Any] = {
             "route": route or "qwen",
@@ -208,8 +164,8 @@ class QwenRouterModel(WrapperModel):
             self.route_errors += 1
             record["route_error"] = "invalid router response"
             record["route_fallback"] = True
-            return "qwen", reason, record, router_usage
-        return route, reason, record, router_usage
+            return "qwen", record, router_usage
+        return route, record, router_usage
 
     async def request(
         self,
@@ -219,7 +175,7 @@ class QwenRouterModel(WrapperModel):
     ) -> ModelResponse:
         self.requests += 1
         started = time.monotonic()
-        route, _, record, router_usage = await self._route(messages, model_settings)
+        route, record, router_usage = await self._route(messages, model_settings)
         record = {"request": self.requests, **record}
 
         if route == "gpt":
@@ -231,103 +187,42 @@ class QwenRouterModel(WrapperModel):
                     "\nUse the following task memory only when its stated situation "
                     "matches the current observation:\n" + self.memory
                 )
-            gpt_started = time.monotonic()
-            try:
-                response = await self.senior.request(
-                    with_note(messages, note),
-                    self._merge_settings(
-                        model_settings, self.senior_settings, senior=True
-                    ),
-                    object_roots(model_request_parameters),
-                )
-            except Exception as exc:
-                self._log(
-                    record
-                    | {
-                        "selected": "gpt",
-                        "gpt_error": f"{type(exc).__name__}: {exc}"[:2000],
-                        "gpt_latency_s": round(time.monotonic() - gpt_started, 3),
-                        "latency_s": round(time.monotonic() - started, 3),
-                    }
-                )
-                raise
-            total_usage = merge_request_usage([router_usage, response.usage])
-            self._log(
-                record
-                | usage_log_fields("action", response.usage)
-                | usage_log_fields("total", total_usage)
-                | {
-                    "selected": "gpt",
-                    "gpt_latency_s": round(time.monotonic() - gpt_started, 3),
-                    "tools": [
-                        part.tool_name
-                        for part in response.parts
-                        if isinstance(part, ToolCallPart)
-                    ],
-                    "latency_s": round(time.monotonic() - started, 3),
-                }
-            )
-            return dataclasses.replace(response, usage=total_usage)
+            target, extra = self.senior, self.senior_settings
+        else:
+            self.qwen_routes += 1
+            self.qwen_calls += 1
+            target, extra = self.wrapped, self.worker_settings
 
-        self.qwen_routes += 1
-        self.qwen_calls += 1
-        qwen_started = time.monotonic()
+        record["selected"] = route
+        action_started = time.monotonic()
+
+        def log_action() -> None:
+            now = time.monotonic()
+            record[f"{route}_latency_s"] = round(now - action_started, 3)
+            record["latency_s"] = round(now - started, 3)
+            self._log(record)
+
         try:
-            response = await self.wrapped.request(
+            if route == "gpt":
+                messages = with_note(messages, note)
+                model_request_parameters = object_roots(model_request_parameters)
+            response = await target.request(
                 messages,
-                self._merge_settings(model_settings, self.worker_settings),
+                merge_settings(model_settings, extra, senior=route == "gpt"),
                 model_request_parameters,
             )
         except Exception as exc:
-            self._log(
-                record
-                | {
-                    "selected": "qwen",
-                    "qwen_error": f"{type(exc).__name__}: {exc}"[:2000],
-                    "qwen_latency_s": round(time.monotonic() - qwen_started, 3),
-                    "latency_s": round(time.monotonic() - started, 3),
-                }
-            )
+            record[f"{route}_error"] = f"{type(exc).__name__}: {exc}"[:2000]
+            log_action()
             raise
-        total_usage = merge_request_usage([router_usage, response.usage])
-        self._log(
-            record
-            | usage_log_fields("action", response.usage)
-            | usage_log_fields("total", total_usage)
-            | {
-                "selected": "qwen",
-                "qwen_latency_s": round(time.monotonic() - qwen_started, 3),
-                "tools": [
-                    part.tool_name
-                    for part in response.parts
-                    if isinstance(part, ToolCallPart)
-                ],
-                "latency_s": round(time.monotonic() - started, 3),
-            }
-        )
-        return dataclasses.replace(response, usage=total_usage)
-
-    @asynccontextmanager
-    async def request_stream(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-        run_context: Any = None,
-    ) -> AsyncIterator[StreamedResponse]:
-        response = await self.request(
-            messages, model_settings, model_request_parameters
-        )
-        yield ReplayStream(
-            model_request_parameters=model_request_parameters, _response=response
-        )
-
-
-def _read_memory(path: str | None) -> str:
-    """Read optional task memory used only for GPT-routed requests."""
-    if not path or not Path(path).is_file():
-        return ""
-    return Path(path).read_text(encoding="utf-8")
+        total = merge_request_usage([router_usage, response.usage])
+        record.update(usage_log_fields("action", response.usage))
+        record.update(usage_log_fields("total", total))
+        record["tools"] = [
+            p.tool_name for p in response.parts if isinstance(p, ToolCallPart)
+        ]
+        log_action()
+        return dataclasses.replace(response, usage=total)
 
 
 def qwen_router_from_env(
@@ -386,6 +281,6 @@ def qwen_router_from_env(
         router_settings=router_settings,
         worker_settings=worker_settings,
         senior_settings=senior_settings,
-        memory=_read_memory(os.environ.get("RPENT_QWEN_ROUTER_GPT_MEMORY")),
+        memory=read_memory(os.environ.get("RPENT_QWEN_ROUTER_GPT_MEMORY")),
         log_path=Path(output_dir) / "qwen_router.jsonl",
     )

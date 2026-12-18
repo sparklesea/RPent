@@ -141,27 +141,28 @@ def test_stop_verdict_mismatch_between_expected_and_log_is_flagged(tmp_path):
     )
 
 
+STOP_CONFIG = {
+    "worker": "worker",
+    "senior": "senior",
+    "plan": False,
+    "checkin": 2,
+    "errors": 2,
+    "max_share": 0.5,
+    "max_vetoes": 3,
+    "corrections_chars": 0,
+    "corrections_sha256": None,
+    "senior_max_images": None,
+    "plan_memory_chars": 0,
+    "takeover": 0,
+    "max_takeovers": 4,
+}
+
+
 def test_worker_turn_after_audit_written_is_flagged(tmp_path):
     """Converse check: if request R wrote a stop-verdict audit, request R+1 must not be a worker turn."""
     log = tmp_path / "escalation.jsonl"
     rows = [
-        {
-            "config": {
-                "worker": "worker",
-                "senior": "senior",
-                "plan": False,
-                "checkin": 2,
-                "errors": 2,
-                "max_share": 0.5,
-                "max_vetoes": 3,
-                "corrections_chars": 0,
-                "corrections_sha256": None,
-                "senior_max_images": None,
-                "plan_memory_chars": 0,
-                "takeover": 0,
-                "max_takeovers": 4,
-            }
-        },
+        {"config": STOP_CONFIG},
         {"stop_verdict_from_checkin": 1},
         {"request": 1, "role": "worker", "reason": None, "model": "worker"},
         {"request": 2, "role": "worker", "reason": None, "model": "worker"},
@@ -181,23 +182,7 @@ def test_worker_turn_after_audit_written_is_flagged(tmp_path):
 def test_spurious_stop_finish_without_preceding_audit_is_rejected(tmp_path):
     log = tmp_path / "escalation.jsonl"
     rows = [
-        {
-            "config": {
-                "worker": "worker",
-                "senior": "senior",
-                "plan": False,
-                "checkin": 2,
-                "errors": 2,
-                "max_share": 0.5,
-                "max_vetoes": 3,
-                "corrections_chars": 0,
-                "corrections_sha256": None,
-                "senior_max_images": None,
-                "plan_memory_chars": 0,
-                "takeover": 0,
-                "max_takeovers": 4,
-            }
-        },
+        {"config": STOP_CONFIG},
         {"request": 1, "role": "senior", "reason": "stop_finish", "model": "senior"},
     ]
     log.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
@@ -207,12 +192,12 @@ def test_spurious_stop_finish_without_preceding_audit_is_rejected(tmp_path):
     assert not chk["ok"] and any("stop_finish" in p for p in chk["problems"])
 
 
-def test_final_test_arm_stop_verdict_validation_and_plumbing(tmp_path):
+def test_final_test_arm_stop_verdict_validation_and_plumbing(ecc):
     """Per-arm stop_verdict validates strictly and flows to env + expected_routing only when > 0."""
     import pytest
 
-    from scripts.ecc_robocasa import common as C
     from scripts.ecc_robocasa import final_test as FT
+    from tests.unit_tests.ecc_robocasa.launch_support import arm_environment
 
     base_arm = {
         "planner": "hybrid",
@@ -234,58 +219,9 @@ def test_final_test_arm_stop_verdict_validation_and_plumbing(tmp_path):
             "bad_alone", {"planner": "gpt6", "memory": "cloud", "stop_verdict": 2}
         )
 
-    cfg = {
-        "paths": {
-            "llvmpipe_index_script": "/bin/echo",
-            "mesa_egl_vendor_json": "/tmp/mesa.json",
-            "cuda_lib": "/usr/local/cuda/lib64",
-        },
-        "gpus": {"allowed": [0, 1, 2]},
-        "credentials": {
-            "file": "/tmp/cred",
-            "worker_key_var": "WK",
-            "senior_base_url_var": "SU",
-            "senior_key_var": "SK",
-        },
-        "worker": {
-            "model": "openai-chat:qwen3.6-35b-a3b-nvfp4",
-            "base_url": "http://127.0.0.1:18890/v1",
-            "reasoning_effort": "none",
-        },
-        "senior": {
-            "model": "openai:gpt-6-astra",
-            "reasoning_effort": "high",
-            "max_share": 0.34,
-            "checkin": 12,
-        },
-        "episode": {
-            "max_turns": 100,
-            "lp_threads": 8,
-            "torch_cuda_arch_list": "9.0",
-            "env": {"ECC_RC_RLDX_LAZY_RENDER": "1", "ECC_RC_HISTORY_IMAGE_BLOCK": "20"},
-        },
-        "final_test": {
-            "arms": {"ctrl": base_arm, "treat": {**base_arm, "stop_verdict": 2}}
-        },
-    }
-    inputs = {"memory": {"s1": {"snapshot": str(tmp_path)}}}
-    ep = C.Endpoint(gpu=0, port=29971, slots=6, name="gpu0_29971")
+    arms = {"ctrl": base_arm, "treat": {**base_arm, "stop_verdict": 2}}
     for arm_name, want_sv in (("ctrl", 0), ("treat", 2)):
-        job = C.Job(
-            job_id=f"{arm_name}__OpenDrawer_s1_r1",
-            task="OpenDrawer",
-            split="atomic",
-            seed=1,
-            order=0,
-            meta={"arm": arm_name},
-        )
-        knobs = FT.resolve_knobs(
-            cfg,
-            inputs,
-            job,
-            {"atomic": 1800, "composite_seen": 3600, "composite_unseen": 3600},
-        )
-        env = FT.cell_env(cfg, job, 1, ep, knobs, parent={})
+        cfg, knobs, env = arm_environment(ecc, arms, arm_name)
         exp = HE.expected_routing(
             cfg, FT.knobs_rule(knobs), stop_verdict=int(knobs.get("stop_verdict") or 0)
         )

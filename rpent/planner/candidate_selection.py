@@ -55,8 +55,6 @@ import json
 import os
 import re
 import time
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -66,12 +64,18 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
 )
-from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
-from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage
 
-from rpent.planner.model_io import ReplayStream, with_note
+from rpent.planner.model_io import (
+    ReplayModel,
+    decision_object,
+    merge_settings,
+    read_memory,
+    reply_text,
+    with_note,
+)
 from rpent.planner.usage import merge_request_usage, usage_log_fields, usage_values
 
 SELECTOR_LABEL = "[candidate verifier]"
@@ -162,66 +166,26 @@ def _render_candidates(
     return "\n".join(lines)
 
 
-def _response_text(response: ModelResponse) -> str:
-    """Return all text emitted by a verifier response."""
-    return "\n".join(
-        part.content for part in response.parts if isinstance(part, TextPart)
-    ).strip()
-
-
 def _parse_selection(text: str, count: int) -> tuple[int | None, str]:
     """Parse a one-based verifier selection, returning ``(index, reason)``."""
-    if not text:
-        return None, ""
-    cleaned = text.strip()
-    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", cleaned, re.DOTALL)
-    if fenced:
-        cleaned = fenced.group(1).strip()
-    try:
-        value = json.loads(cleaned)
-    except ValueError:
-        value = None
-    if isinstance(value, dict):
-        raw = value.get("selection", value.get("choice", value.get("candidate")))
-        reason = str(value.get("reason", value.get("explanation", ""))).strip()
-        try:
-            selection = int(raw)
-        except (TypeError, ValueError):
-            selection = None
-        if selection is not None and 1 <= selection <= count:
-            return selection, reason
-
-    match = re.search(r"(?i)\b(?:selection|choice|candidate)\s*[:=#-]?\s*(\d+)\b", text)
-    if match is None:
-        match = re.search(r"(?<![-\w])(\d+)(?![-\w])", text)
-    if match is None:
-        return None, ""
-    selection = int(match.group(1))
-    return (selection, "") if 1 <= selection <= count else (None, "")
+    selection, _, reason = _selection(text, count, gate=False)
+    return selection, reason
 
 
 def _parse_gate_selection(text: str, count: int) -> tuple[int | None, bool, str]:
-    """Parse a gate decision and distinguish a rejection from malformed output."""
-    if not text:
-        return None, False, ""
-    cleaned = text.strip()
-    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", cleaned, re.DOTALL)
-    if fenced:
-        cleaned = fenced.group(1).strip()
-    try:
-        value = json.loads(cleaned)
-    except ValueError:
-        value = None
-    if isinstance(value, dict):
+    """Distinguish a gate rejection from malformed output."""
+    return _selection(text, count, gate=True)
+
+
+def _selection(text: str, count: int, *, gate: bool) -> tuple[int | None, bool, str]:
+    value = decision_object(text)
+    if value is not None:
         raw = value.get("selection", value.get("choice", value.get("candidate")))
         reason = str(value.get("reason", value.get("explanation", ""))).strip()
-        if raw is None or str(raw).strip().lower() in {
-            "0",
-            "none",
-            "no",
-            "reject",
-            "reject_all",
-        }:
+        if gate and (
+            raw is None
+            or str(raw).strip().lower() in {"0", "none", "no", "reject", "reject_all"}
+        ):
             return None, True, reason
         try:
             selection = int(raw)
@@ -229,13 +193,16 @@ def _parse_gate_selection(text: str, count: int) -> tuple[int | None, bool, str]
             selection = None
         if selection is not None and 1 <= selection <= count:
             return selection, False, reason
-    if re.search(r"(?i)\b(?:none|no acceptable|reject all)\b", text):
+    if gate and re.search(r"(?i)\b(?:none|no acceptable|reject all)\b", text):
         return None, True, ""
-    selection, reason = _parse_selection(text, count)
-    return selection, False, reason
+    match = re.search(r"(?i)\b(?:selection|choice|candidate)\s*[:=#-]?\s*(\d+)\b", text)
+    if match is None:
+        match = re.search(r"(?<![-\w])(\d+)(?![-\w])", text)
+    selection = int(match.group(1)) if match else 0
+    return (selection if 1 <= selection <= count else None), False, ""
 
 
-class CandidateSelectionModel(WrapperModel):
+class CandidateSelectionModel(ReplayModel):
     """Sample several worker responses and return the verifier's choice."""
 
     def __init__(
@@ -281,38 +248,13 @@ class CandidateSelectionModel(WrapperModel):
         self.gpt_escalations = 0
         self.fallbacks = 0
 
-    @staticmethod
-    def _merge_settings(
-        base: ModelSettings | None,
-        extra: dict[str, Any],
-        *,
-        selector: bool,
-    ) -> ModelSettings:
-        settings: dict[str, Any] = dict(base or {})
-        if selector:
-            settings.pop("thinking", None)
-            settings.pop("extra_body", None)
-            settings.pop("tool_choice", None)
-            settings.pop("parallel_tool_calls", None)
-        for key, value in extra.items():
-            if key == "extra_body":
-                settings["extra_body"] = {
-                    **(settings.get("extra_body") or {}),
-                    **value,
-                }
-            else:
-                settings[key] = value
-        return settings  # type: ignore[return-value]
-
     async def _generate_candidates(
         self,
         messages: list[ModelMessage],
         model_settings: ModelSettings | None,
         params: ModelRequestParameters,
     ) -> list[ModelResponse]:
-        settings = self._merge_settings(
-            model_settings, self.worker_settings, selector=False
-        )
+        settings = merge_settings(model_settings, self.worker_settings)
 
         async def sample() -> ModelResponse:
             return await self.wrapped.request(messages, settings, params)
@@ -330,13 +272,6 @@ class CandidateSelectionModel(WrapperModel):
                 *(limited_sample() for _ in range(self.candidate_count))
             )
         )
-
-    def _log(self, row: dict[str, Any]) -> None:
-        if self.log_path is None:
-            return
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.log_path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
 
     async def request(
         self,
@@ -398,18 +333,17 @@ class CandidateSelectionModel(WrapperModel):
             try:
                 gate_choice = await self.gate_selector.request(
                     with_note(messages, gate_note),
-                    self._merge_settings(
-                        model_settings, self.gate_settings, selector=False
-                    ),
+                    merge_settings(model_settings, self.gate_settings),
                     ModelRequestParameters(),
                 )
                 gate_usage = gate_choice.usage
                 self.gate_calls += 1
+                gate_text = reply_text(gate_choice).strip()
                 gate_selection, gate_none, gate_reason = _parse_gate_selection(
-                    _response_text(gate_choice), len(valid)
+                    gate_text, len(valid)
                 )
                 gate_record = {
-                    "gate_text": _response_text(gate_choice)[:2000],
+                    "gate_text": gate_text[:2000],
                     "gate_latency_s": round(time.monotonic() - gate_started, 3),
                     "gate_selection": gate_selection,
                     "gate_reason": gate_reason,
@@ -474,9 +408,7 @@ class CandidateSelectionModel(WrapperModel):
         try:
             choice = await self.selector.request(
                 with_note(messages, note),
-                self._merge_settings(
-                    model_settings, self.selector_settings, selector=True
-                ),
+                merge_settings(model_settings, self.selector_settings, selector=True),
                 ModelRequestParameters(),
             )
             self.selector_calls += 1
@@ -502,7 +434,8 @@ class CandidateSelectionModel(WrapperModel):
                 usage=total_usage,
             )
 
-        selection, reason = _parse_selection(_response_text(choice), len(valid))
+        selector_text = reply_text(choice).strip()
+        selection, reason = _parse_selection(selector_text, len(valid))
         invalid = selection is None
         if selection is None:
             selection = 1
@@ -520,34 +453,12 @@ class CandidateSelectionModel(WrapperModel):
                 "selected_candidate": valid[selection - 1] + 1,
                 "invalid_selection": invalid,
                 "selection_reason": reason,
-                "selector_text": _response_text(choice)[:2000],
+                "selector_text": selector_text[:2000],
                 "selector_latency_s": round(time.monotonic() - selector_started, 3),
                 "latency_s": round(time.monotonic() - started, 3),
             }
         )
         return dataclasses.replace(selected_response, usage=total_usage)
-
-    @asynccontextmanager
-    async def request_stream(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-        run_context: Any = None,
-    ) -> AsyncIterator[StreamedResponse]:
-        response = await self.request(
-            messages, model_settings, model_request_parameters
-        )
-        yield ReplayStream(
-            model_request_parameters=model_request_parameters, _response=response
-        )
-
-
-def _read_memory(path: str | None) -> str:
-    """Read optional task memory used only in the verifier note."""
-    if not path or not Path(path).is_file():
-        return ""
-    return Path(path).read_text(encoding="utf-8")
 
 
 def candidate_selection_from_env(
@@ -616,6 +527,6 @@ def candidate_selection_from_env(
         worker_settings=worker_settings,
         gate_settings=gate_settings,
         selector_settings=selector_settings,
-        memory=_read_memory(os.environ.get("RPENT_CANDIDATE_SELECTOR_MEMORY")),
+        memory=read_memory(os.environ.get("RPENT_CANDIDATE_SELECTOR_MEMORY")),
         log_path=Path(output_dir) / "candidate_selection.jsonl",
     )

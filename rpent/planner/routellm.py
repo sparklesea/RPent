@@ -43,9 +43,7 @@ import hashlib
 import json
 import os
 import re
-import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -59,15 +57,10 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
-from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
 
-from rpent.planner.escalation import (
-    SENIOR_LABEL,
-    _newest_images,
-)
-from rpent.planner.model_io import ReplayStream, object_roots, with_note
+from rpent.planner.model_io import SENIOR_LABEL, LoggedModel, with_note
 
 #: The ``baseline`` value of the config row and the ``RPENT_BASELINE`` name.
 NAME = "routellm"
@@ -146,7 +139,6 @@ class RouterContext:
             messages,
             settings,
             params or ModelRequestParameters(allow_text_output=True),
-            model="worker",
             annotate=annotate,
         )
 
@@ -414,7 +406,7 @@ def decision_for(spec: Mapping[str, Any]) -> DecisionFn:
     return DECISIONS[name](spec)
 
 
-class RouterModel(WrapperModel):
+class RouterModel(LoggedModel):
     """Answers each agent request with the worker or the senior, as the decision function routes it."""
 
     def __init__(
@@ -506,7 +498,6 @@ class RouterModel(WrapperModel):
             sent,
             model_settings,
             model_request_parameters,
-            model=decision.route,
         )
         if decision.route == "senior" and not any(
             isinstance(p, ToolCallPart) for p in response.parts
@@ -519,131 +510,12 @@ class RouterModel(WrapperModel):
                 with_note(messages, f"{SENIOR_LABEL} {guidance}"),
                 model_settings,
                 model_request_parameters,
-                model="worker",
             )
             response = dataclasses.replace(
                 worker, parts=[TextPart(f"{SENIOR_LABEL} {guidance}"), *worker.parts]
             )
         self.requests += 1
         return response
-
-    @asynccontextmanager
-    async def request_stream(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-        run_context: Any = None,
-    ) -> AsyncIterator[StreamedResponse]:
-        # Routing needs the complete reply, so stream a finished one.
-        response = await self.request(
-            messages, model_settings, model_request_parameters
-        )
-        yield ReplayStream(
-            model_request_parameters=model_request_parameters, _response=response
-        )
-
-    def _labeled(self, messages: list[ModelMessage]) -> list[ModelMessage]:
-        """Mark senior responses so both models can tell guidance from work (as the escalation's)."""
-        name = self.senior.model_name
-        out = []
-        for message in messages:
-            if isinstance(message, ModelResponse) and (
-                message.model_name or ""
-            ).startswith(name):
-                message = dataclasses.replace(
-                    message, parts=[TextPart(SENIOR_LABEL), *message.parts]
-                )
-            out.append(message)
-        return out
-
-    @staticmethod
-    def _merge_settings(
-        base: ModelSettings | None, extra: Mapping[str, Any], *, senior: bool
-    ) -> ModelSettings:
-        settings: dict[str, Any] = dict(base or {})
-        if senior:
-            # The unified thinking flag is the worker's; the senior uses its own effort.
-            settings.pop("thinking", None)
-            settings.pop("extra_body", None)
-        for key, value in extra.items():
-            if key == "extra_body":
-                settings["extra_body"] = {**(settings.get("extra_body") or {}), **value}
-            else:
-                settings[key] = value
-        return settings  # type: ignore[return-value]
-
-    async def _call(
-        self,
-        role: str,
-        reason: str,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        params: ModelRequestParameters,
-        *,
-        model: str,
-        annotate: Callable[[ModelResponse], Mapping[str, Any]] | None = None,
-    ) -> ModelResponse:
-        """One request to ``model`` (``worker`` or ``senior``) and its row of ``role``."""
-        senior = model == "senior"
-        target = self.senior if senior else self.wrapped
-        extra = self.senior_settings if senior else self.worker_settings
-        if senior:
-            params = object_roots(params)
-            if self.senior_max_images is not None:
-                messages = _newest_images(messages, self.senior_max_images)
-        record: dict[str, Any] = {
-            "request": self.requests + 1,
-            "role": role,
-            "reason": reason,
-            "model": target.model_name,
-        }
-        started = time.monotonic()
-        try:
-            response = await target.request(
-                self._labeled(messages),
-                self._merge_settings(model_settings, extra, senior=senior),
-                params,
-            )
-        except Exception as exc:
-            self._log(
-                record
-                | {
-                    "latency_s": round(time.monotonic() - started, 3),
-                    "error": f"{type(exc).__name__}: {exc}"[:2000],
-                }
-            )
-            raise
-        except BaseException:
-            self._log(
-                record
-                | {"latency_s": round(time.monotonic() - started, 3), "cancelled": True}
-            )
-            raise
-        usage = response.usage
-        self._log(
-            record
-            | {
-                "latency_s": round(time.monotonic() - started, 3),
-                "input_tokens": usage.input_tokens,
-                "cached_input_tokens": usage.cache_read_tokens,
-                "output_tokens": usage.output_tokens,
-                "tools": [
-                    p.tool_name for p in response.parts if isinstance(p, ToolCallPart)
-                ],
-                **(dict(annotate(response)) if annotate is not None else {}),
-            }
-        )
-        return response
-
-    def _log(self, row: dict[str, Any]) -> None:
-        if self.log_path is None:
-            return
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.log_path.open(
-            "a", encoding="utf-8", errors="backslashreplace"
-        ) as stream:
-            stream.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
 
 
 def router_model(

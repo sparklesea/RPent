@@ -54,7 +54,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 if os.environ.get("ECC_RC_CODE_DIR"):
     sys.path.insert(1, os.environ["ECC_RC_CODE_DIR"])
 
-from fake_cell import png, write_result  # noqa: E402
+from fake_cell import png, write_outcome  # noqa: E402
 
 
 def spec_for(
@@ -249,37 +249,15 @@ def main() -> int:
             }
         )
     )
-    elapsed = time.time() - started
-    if kind == "infra":
-        write_result(
-            out,
-            task,
-            seed,
-            valid=False,
-            success=False,
-            reason="infrastructure_error",
-            elapsed=elapsed,
-        )
-    elif kind == "timeout":
-        write_result(
-            out,
-            task,
-            seed,
-            valid=True,
-            success=False,
-            reason="planner_timeout",
-            elapsed=elapsed,
-        )
-    else:
-        write_result(
-            out,
-            task,
-            seed,
-            valid=True,
-            success=solved,
-            reason="completed",
-            elapsed=elapsed,
-        )
+    write_outcome(
+        out,
+        task,
+        seed,
+        infra=kind == "infra",
+        timeout=kind == "timeout",
+        solved=solved,
+        elapsed=time.time() - started,
+    )
     if kind == "hang":
         time.sleep(float(spec.get("hang_s", 3.0)))
     event("end", kind=kind, rpent=_rpent_origin())

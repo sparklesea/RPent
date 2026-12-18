@@ -32,7 +32,6 @@ import copy
 import fcntl
 import hashlib
 import json
-import math
 import os
 import re
 import signal
@@ -2076,10 +2075,6 @@ def format_status(
     lines.append(f"  cost so far (list price, all launches): ${cost_usd:.2f}")
     lines.extend(f"  {line}" for line in extra_lines)
     return "\n".join(lines)
-
-
-def ceil_div(a: int, b: int) -> int:
-    return int(math.ceil(a / b)) if b else 0
 
 
 def python_for(cfg: Mapping[str, Any]) -> str:

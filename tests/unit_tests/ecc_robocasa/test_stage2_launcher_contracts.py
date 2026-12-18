@@ -38,6 +38,7 @@ from tests.unit_tests.ecc_robocasa.launch_support import (
     _dumper,
     _frozen_corpus,
     launcher_files,
+    record_launch,
 )
 
 
@@ -67,22 +68,7 @@ def launch(ecc, tmp_path):
             corrections_sha256=sha,
             parent={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
         )
-        env.update(FAKE_DUMP=str(tmp_path / "dump.json"), **(overrides or {}))
-        (tmp_path / "dump.json").unlink(missing_ok=True)
-        out = tmp_path / "out"
-        proc = subprocess.run(
-            ["bash", str(HYBRID), split, task, "11", str(out), str(corpus)],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        dump = (
-            json.loads((tmp_path / "dump.json").read_text())
-            if proc.returncode == 0
-            else None
-        )
-        return proc, dump, out
+        return record_launch(tmp_path, HYBRID, split, task, 11, corpus, env, overrides)
 
     run.cfg, run.venv, run.corpus = cfg, venv, corpus
     yield run

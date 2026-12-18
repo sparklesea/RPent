@@ -120,17 +120,6 @@ def retry_stats(model: Model) -> tuple[int, float]:
     return retries, wait_s
 
 
-def merge_settings(base: ModelSettings | None, extra: dict[str, Any]) -> ModelSettings:
-    """``base`` with a model's own settings on top; ``extra_body`` is merged, not replaced."""
-    settings: dict[str, Any] = dict(base or {})
-    for key, value in extra.items():
-        if key == "extra_body":
-            settings["extra_body"] = {**(settings.get("extra_body") or {}), **value}
-        else:
-            settings[key] = value
-    return settings  # type: ignore[return-value]
-
-
 def select_params(
     params: ModelRequestParameters, codes: Sequence[str]
 ) -> ModelRequestParameters:

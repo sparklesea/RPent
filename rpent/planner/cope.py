@@ -58,12 +58,8 @@ requests under the per-request rule. With the rule off nothing changes.
 from __future__ import annotations
 
 import contextlib
-import dataclasses
-import json
 import os
 import time
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -71,21 +67,20 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
-    TextPart,
     ToolCallPart,
 )
-from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
-from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
 
 from rpent.planner import spec_steps as steps_
 from rpent.planner import spec_verify as spec_
 from rpent.planner import timing as timing_
-from rpent.planner.escalation import (
-    SENIOR_LABEL,
-    _newest_images,
+from rpent.planner.model_io import (
+    LoggedModel,
+    label_guidance,
+    merge_settings,
+    with_note,
 )
-from rpent.planner.model_io import ReplayStream, object_roots, with_note
 
 #: The ``baseline`` value of the config row and the ``RPENT_BASELINE`` name.
 NAME = "cope"
@@ -112,7 +107,7 @@ def _safe_note(messages: list[ModelMessage], note: str) -> list[ModelMessage]:
     return with_note(messages, note.encode("utf-8", "backslashreplace").decode("utf-8"))
 
 
-class CopeModel(WrapperModel):
+class CopeModel(LoggedModel):
     """qg4's sampled steps around the worker, with the senior's selection as the fallback."""
 
     def __init__(
@@ -161,96 +156,6 @@ class CopeModel(WrapperModel):
             config["qwen_wait_batch"] = BATCH_RULE
         self._log({"config": config})
 
-    # -- message & request helpers ---------------------------------------------------
-
-    def _labeled(self, messages: list[ModelMessage]) -> list[ModelMessage]:
-        """Mark senior responses so both models can tell guidance from work."""
-        name = self.senior.model_name
-        out = []
-        for message in messages:
-            if isinstance(message, ModelResponse) and (
-                message.model_name or ""
-            ).startswith(name):
-                message = dataclasses.replace(
-                    message, parts=[TextPart(SENIOR_LABEL), *message.parts]
-                )
-            out.append(message)
-        return out
-
-    @staticmethod
-    def _merge_settings(
-        base: ModelSettings | None, extra: dict[str, Any], *, senior: bool
-    ) -> ModelSettings:
-        settings: dict[str, Any] = dict(base or {})
-        if senior:
-            # The unified thinking flag is the worker's; the senior uses its own effort.
-            settings.pop("thinking", None)
-            settings.pop("extra_body", None)
-        return steps_.merge_settings(settings, extra)  # type: ignore[arg-type]
-
-    async def _call(
-        self,
-        role: str,
-        reason: str | None,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        params: ModelRequestParameters,
-        attempt: int | None = None,
-    ) -> ModelResponse:
-        """One model request and its row; ``attempt`` numbers a step's later senior requests."""
-        senior = role == "senior"
-        model = self.senior if senior else self.wrapped
-        extra = self.senior_settings if senior else self.worker_settings
-        if senior:
-            params = object_roots(params)
-            if self.senior_max_images is not None:
-                messages = _newest_images(messages, self.senior_max_images)
-        started = time.monotonic()
-        record: dict[str, Any] = {
-            "request": self.requests + 1,
-            "role": role,
-            "reason": reason,
-            "model": model.model_name,
-        }
-        if attempt is not None:
-            record["attempt"] = attempt
-        try:
-            response = await model.request(
-                self._labeled(messages),
-                self._merge_settings(model_settings, extra, senior=senior),
-                params,
-            )
-        except Exception as exc:
-            self._log(
-                record
-                | {
-                    "latency_s": round(time.monotonic() - started, 3),
-                    "error": f"{type(exc).__name__}: {exc}"[:2000],
-                }
-            )
-            raise
-        except BaseException:
-            # Cancelled (the planner timeout) or interrupted: the call never returned.
-            self._log(
-                record
-                | {"latency_s": round(time.monotonic() - started, 3), "cancelled": True}
-            )
-            raise
-        usage = response.usage
-        self._log(
-            record
-            | {
-                "latency_s": round(time.monotonic() - started, 3),
-                "input_tokens": usage.input_tokens,
-                "cached_input_tokens": usage.cache_read_tokens,
-                "output_tokens": usage.output_tokens,
-                "tools": [
-                    p.tool_name for p in response.parts if isinstance(p, ToolCallPart)
-                ],
-            }
-        )
-        return response
-
     def _sampler(self) -> Model:
         """The worker without its retry wrapper (no backoff: parallel waits would pile up)."""
         return steps_.without_retry(self.wrapped)
@@ -263,38 +168,11 @@ class CopeModel(WrapperModel):
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
-        return await self._sampled_step(
-            messages, model_settings, model_request_parameters
-        )
-
-    @asynccontextmanager
-    async def request_stream(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-        run_context: Any = None,
-    ) -> AsyncIterator[StreamedResponse]:
-        # The step needs complete replies, so stream a finished one.
-        response = await self.request(
-            messages, model_settings, model_request_parameters
-        )
-        yield ReplayStream(
-            model_request_parameters=model_request_parameters, _response=response
-        )
-
-    # -- sampled worker step ---------------------------------------------------------
-
-    async def _sampled_step(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        params: ModelRequestParameters,
-    ) -> ModelResponse:
         """One worker step: sample it, let the gate pick, else the senior select; return the reply.
 
         Logs one step row per step, also when a request fails (verdict ``ERROR``).
         """
+        params = model_request_parameters
         spec = self.spec
         request = self.requests + 1
         row = steps_.new_row(spec_.QG4)
@@ -317,10 +195,8 @@ class CopeModel(WrapperModel):
             with batch:
                 entries, latency = await spec_.send_samples(
                     self._sampler(),
-                    self._labeled(messages),
-                    self._merge_settings(
-                        model_settings, self.worker_settings, senior=False
-                    ),
+                    label_guidance(messages, self.senior.model_name),
+                    merge_settings(model_settings, self.worker_settings),
                     params,
                     spec.samples,
                     spec.sample_timeout_s,
@@ -458,7 +334,7 @@ class CopeModel(WrapperModel):
         row["candidates"] = candidates
         gate_params, settings = steps_.gate_request(
             params,
-            self._merge_settings(model_settings, self.worker_settings, senior=False),
+            merge_settings(model_settings, self.worker_settings),
         )
         message, cuts = steps_.gate_message([replies[i] for i in candidates])
         gate: dict[str, Any] = dict.fromkeys(
@@ -486,7 +362,9 @@ class CopeModel(WrapperModel):
         cancelled = False
         try:
             response = await model.request(
-                _safe_note(self._labeled(messages), message), settings, gate_params
+                _safe_note(label_guidance(messages, self.senior.model_name), message),
+                settings,
+                gate_params,
             )
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"[:2000]
@@ -656,17 +534,6 @@ class CopeModel(WrapperModel):
             ]
         row.update(verdict="FALLBACK", code=offered[0], fallback="most_frequent")
         return offered[0]
-
-    def _log(self, row: dict[str, Any]) -> None:
-        if self.log_path is None:
-            return
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        # A lone surrogate (a model's "\ud800" escape, decoded) has no UTF-8 form: it
-        # is written as that escape, so the row stays JSON; other rows are unchanged.
-        with self.log_path.open(
-            "a", encoding="utf-8", errors="backslashreplace"
-        ) as stream:
-            stream.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
 
 
 def cope_model(

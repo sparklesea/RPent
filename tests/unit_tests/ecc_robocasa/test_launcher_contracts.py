@@ -32,7 +32,12 @@ import pytest
 from scripts.ecc_robocasa import common as C
 from scripts.ecc_robocasa import runner, stage1
 from tests.unit_tests.ecc_robocasa.conftest import REPO
-from tests.unit_tests.ecc_robocasa.launch_support import _dumper, _venv
+from tests.unit_tests.ecc_robocasa.launch_support import (
+    _dumper,
+    _venv,
+    launcher_config,
+    record_launch,
+)
 
 EXPLORE = REPO / "scripts" / "ecc_robocasa" / "explore_cell.sh"
 SERVER = REPO / "scripts" / "ecc_robocasa" / "vla_server.sh"
@@ -47,15 +52,7 @@ def _staging(root: Path) -> Path:
 @pytest.fixture
 def launch(ecc, tmp_path):
     """Build a cell's environment with the runner's own code, as stage1.py launches it."""
-    venv = _venv(tmp_path / "fakevenv", python_dumps=False)
-    llvmpipe = tmp_path / "llvmpipe.sh"
-    llvmpipe.write_text("echo 8\n")
-    config = ecc.config(tasks=["CloseFridge"], endpoints=((4, 2),))
-    raw = json.loads(config.read_text())
-    raw["paths"].update(venv=str(venv), llvmpipe_index_script=str(llvmpipe))
-    raw["episode"]["env"] = {"HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "1"}
-    config.write_text(json.dumps(raw))
-    cfg = C.load_config(config)
+    cfg, venv = launcher_config(ecc, tmp_path)
 
     def run(
         split="atomic", task="CloseFridge", *, cfg=cfg, overrides=None, script=EXPLORE
@@ -69,24 +66,11 @@ def launch(ecc, tmp_path):
             endpoint,
             parent={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
         )
-        env.update(FAKE_DUMP=str(tmp_path / "dump.json"), **(overrides or {}))
-        out, staging = (
-            tmp_path / "out",
-            _staging(tmp_path / "staging")
-            if not (tmp_path / "staging").exists()
-            else tmp_path / "staging",
-        )
-        proc = subprocess.run(
-            ["bash", str(script), split, task, "0", str(out), str(staging)],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        dump = (
-            json.loads((tmp_path / "dump.json").read_text())
-            if proc.returncode == 0
-            else None
+        staging = tmp_path / "staging"
+        if not staging.exists():
+            _staging(staging)
+        proc, dump, out = record_launch(
+            tmp_path, script, split, task, 0, staging, env, overrides
         )
         return proc, dump, out, staging
 

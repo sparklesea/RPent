@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import json
 import os
@@ -326,6 +327,82 @@ def launch_episode(
         "elapsed_s": round(time.monotonic() - started, 1),
         "finished_at": utc_now(),
         **parse_episode(output_dir),
+    }
+
+
+def parse_search_args(
+    default_model: str, runner: Path, *, random_search: bool = False
+) -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("run_dir", type=Path)
+    parser.add_argument("rules_dir", type=Path)
+    parser.add_argument("memory_dir", type=Path)
+    parser.add_argument("--assets-path", required=True)
+    parser.add_argument("--model-path", required=True)
+    parser.add_argument("--gpus", default="0,1")
+    parser.add_argument("--workers-per-gpu", type=int, default=5)
+    parser.add_argument("--entry-index", type=int, default=1)
+    if random_search:
+        parser.add_argument("--random-seed", type=int, default=0)
+    else:
+        parser.add_argument("--success-threshold", type=int, default=1)
+    parser.add_argument("--timeout-s", type=int, default=1200)
+    parser.add_argument("--subprocess-timeout-s", type=int, default=1200)
+    parser.add_argument("--max-turns", type=int, default=100)
+    parser.add_argument("--max-episode-steps", type=int, default=10000)
+    parser.add_argument("--worker-base-url", default="https://cloud.infini-ai.com/maas")
+    parser.add_argument("--senior-base-url", default="https://ai.soruxgpt.com")
+    parser.add_argument("--rpent", default=None)
+    if random_search:
+        parser.add_argument("--only", default=None, help="comma list of task names")
+    parser.add_argument(
+        "--model",
+        default=os.environ.get("RACE_WORKER_MODEL", default_model),
+        help="RPent model ID, including its provider prefix",
+    )
+    args = parser.parse_args()
+    if args.workers_per_gpu < 1:
+        parser.error("--workers-per-gpu must be positive")
+    if args.timeout_s < 1 or args.subprocess_timeout_s < 1:
+        parser.error("timeouts must be positive")
+    if args.max_turns < 1 or args.max_episode_steps < 1:
+        parser.error("--max-turns and --max-episode-steps must be positive")
+    if not random_search and args.success_threshold < 1:
+        parser.error("--success-threshold must be positive")
+    if not runner.is_file():
+        raise RuntimeError(f"stage-2 episode runner not found: {runner}")
+    if not Path(args.assets_path).is_dir():
+        raise RuntimeError(f"RoboTwin assets not found: {args.assets_path}")
+    if not Path(args.model_path).is_dir():
+        raise RuntimeError(f"LingBot model not found: {args.model_path}")
+    if not os.environ.get("INFINI_API_KEY"):
+        raise RuntimeError("INFINI_API_KEY is required")
+    if not os.environ.get("RPENT_API_KEY"):
+        raise RuntimeError("RPENT_API_KEY is required")
+
+    return args
+
+
+def search_settings(args: argparse.Namespace) -> dict[str, Any]:
+    """Episode settings shared by both stage-2 search schedules."""
+    gpus = [gpu.strip() for gpu in args.gpus.split(",") if gpu.strip()]
+    if not gpus or len(set(gpus)) != len(gpus):
+        raise ValueError("--gpus requires distinct GPU ids")
+    return {
+        "model": args.model,
+        "routing": routing_controls(),
+        "assets_path": str(Path(args.assets_path).resolve()),
+        "model_path": str(Path(args.model_path).resolve()),
+        "worker_base_url": args.worker_base_url,
+        "senior_base_url": args.senior_base_url,
+        "timeout_s": args.timeout_s,
+        "subprocess_timeout_s": args.subprocess_timeout_s,
+        "max_turns": args.max_turns,
+        "max_episode_steps": args.max_episode_steps,
+        "rpent": args.rpent,
+        "workers_per_gpu": args.workers_per_gpu,
+        "gpu_list": gpus,
+        "vla_endpoints": {},
     }
 
 

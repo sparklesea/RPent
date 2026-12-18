@@ -68,6 +68,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from rpent.planner.tool_results import result_object, transcript_value
 from scripts.ecc_robocasa.common import read_rows as read_rows
 
 #: The final test's planner names of the baseline arms.
@@ -281,35 +282,14 @@ def env_done_requests(try_dir: Path) -> set[int]:
             if done:
                 out.add(request)
         elif message.get("role") == "tool":
-            obs = rc.observe(_tool_result(message.get("content")))
+            value = transcript_value(message.get("content"))
+            obs = rc.observe(result_object(value) or {})
             if obs is not None:
                 done = obs.success
     # The request after the last assistant turn (the one a timeout or the turn cap cut off).
     if done:
         out.add(request + 1)
     return out
-
-
-def _tool_result(content: Any) -> dict[str, Any]:
-    """A transcript tool result's JSON object, parsed as the wrappers parse a tool return.
-
-    The transcript stores the return as JSON text (``api_loop._serialize_tool_result``);
-    decoded, it is the object itself or a list whose first object (or first
-    JSON-object string) the wrappers read (``rpent.planner.baselines._parsed``).
-    """
-    try:
-        value = json.loads(content) if isinstance(content, str) else content
-    except ValueError:
-        return {}
-    for item in value if isinstance(value, list) else [value]:
-        if isinstance(item, str):
-            try:
-                item = json.loads(item)
-            except ValueError:
-                continue
-        if isinstance(item, dict):
-            return item
-    return {}
 
 
 def config_problems(config: Mapping[str, Any], want: Mapping[str, Any]) -> list[str]:

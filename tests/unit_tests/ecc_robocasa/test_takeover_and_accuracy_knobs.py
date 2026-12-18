@@ -32,9 +32,9 @@ from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.usage import RequestUsage
 
 from rpent.planner.escalation import EscalationModel
-from scripts.ecc_robocasa import common as C
 from scripts.ecc_robocasa import final_test as FT
 from scripts.ecc_robocasa import hybrid_episode as HE
+from tests.unit_tests.ecc_robocasa.launch_support import arm_environment
 
 
 class _FakeModel(Model):
@@ -254,7 +254,7 @@ def test_check_escalation_accepts_expected_takeover_and_handback(tmp_path):
     assert not chk_off["ok"]
 
 
-def test_final_test_validation_and_env_plumbing_for_new_knobs(tmp_path):
+def test_final_test_validation_and_env_plumbing_for_new_knobs(tmp_path, ecc):
     base = {
         "planner": "hybrid",
         "memory": "s1",
@@ -275,81 +275,26 @@ def test_final_test_validation_and_env_plumbing_for_new_knobs(tmp_path):
 
     s3_file = tmp_path / "OpenDrawer.md"
     s3_file.write_text("- keep gripper level\n")
-    cfg = {
-        "paths": {
-            "llvmpipe_index_script": "/bin/echo",
-            "mesa_egl_vendor_json": "/tmp/mesa.json",
-            "cuda_lib": "/usr/local/cuda/lib64",
-        },
-        "gpus": {"allowed": [0, 1, 2]},
-        "credentials": {
-            "file": "/tmp/cred",
-            "worker_key_var": "WK",
-            "senior_base_url_var": "SU",
-            "senior_key_var": "SK",
-        },
-        "worker": {
-            "model": "openai-chat:qwen3.6-35b-a3b-nvfp4",
-            "base_url": "http://127.0.0.1:18890/v1",
-            "reasoning_effort": "none",
-        },
-        "senior": {
-            "model": "openai:gpt-6-astra",
-            "reasoning_effort": "high",
-            "max_share": 0.34,
-            "checkin": 12,
-        },
-        "episode": {
-            "max_turns": 100,
-            "lp_threads": 8,
-            "torch_cuda_arch_list": "9.0",
-            "env": {
-                "ECC_RC_RLDX_LAZY_RENDER": "1",
-                "ECC_RC_EPISODE_VIDEO": "0",
-                "ECC_RC_HISTORY_IMAGE_BLOCK": "20",
-            },
-        },
-        "final_test": {
-            "arms": {
-                "combo": {
-                    **base,
-                    "takeover": 8,
-                    "max_takeovers": 2,
-                    "corrections": "s3",
-                    "worker_corrections": True,
-                    "adaptive_think": True,
-                }
-            }
-        },
-    }
-    inputs = {
-        "memory": {"s1": {"snapshot": str(tmp_path)}},
-        "corrections": {
-            "OpenDrawer": {
-                "sha256": "abc",
-                "bytes": 21,
-                "chars": 20,
-                "text_sha256": "def",
-                "snapshot": str(s3_file),
-            }
-        },
-    }
-    ep = C.Endpoint(gpu=0, port=29961, slots=8, name="gpu0_29961")
-    job = C.Job(
-        job_id="combo__OpenDrawer_s1_r1",
-        task="OpenDrawer",
-        split="atomic",
-        seed=1,
-        order=0,
-        meta={"arm": "combo"},
+    combo = dict(
+        base,
+        takeover=8,
+        max_takeovers=2,
+        corrections="s3",
+        worker_corrections=True,
+        adaptive_think=True,
     )
-    knobs = FT.resolve_knobs(
-        cfg,
-        inputs,
-        job,
-        {"atomic": 1800, "composite_seen": 3600, "composite_unseen": 3600},
+    _, _, env = arm_environment(
+        ecc,
+        {"combo": combo},
+        "combo",
+        corrections={
+            "sha256": "abc",
+            "bytes": 21,
+            "chars": 20,
+            "text_sha256": "def",
+            "snapshot": str(s3_file),
+        },
     )
-    env = FT.cell_env(cfg, job, 1, ep, knobs, parent={})
     assert env["ECC_RC_TAKEOVER"] == "8"
     assert env["ECC_RC_MAX_TAKEOVERS"] == "2"
     assert env["ECC_RC_WORKER_CORRECTIONS"] == "1"

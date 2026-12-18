@@ -153,6 +153,19 @@ def write_result(
     )
 
 
+def write_outcome(out, task, seed, *, infra, timeout, solved, elapsed):
+    reason = "planner_timeout" if timeout else "completed"
+    write_result(
+        out,
+        task,
+        seed,
+        valid=not infra,
+        success=solved and not (infra or timeout),
+        reason="infrastructure_error" if infra else reason,
+        elapsed=elapsed,
+    )
+
+
 def draft(
     scope: str, tag: str, task: str, name: str, family_scope: str = "task-family"
 ) -> str:
@@ -386,37 +399,15 @@ def main() -> int:
             indent=2,
         )
     )
-    elapsed = time.time() - started
-    if kind == "infra":
-        write_result(
-            out,
-            task,
-            seed,
-            valid=False,
-            success=False,
-            reason="infrastructure_error",
-            elapsed=elapsed,
-        )
-    elif kind == "fail" and spec.get("timeout", True):
-        write_result(
-            out,
-            task,
-            seed,
-            valid=True,
-            success=False,
-            reason="planner_timeout",
-            elapsed=elapsed,
-        )
-    else:
-        write_result(
-            out,
-            task,
-            seed,
-            valid=True,
-            success=solved,
-            reason="completed",
-            elapsed=elapsed,
-        )
+    write_outcome(
+        out,
+        task,
+        seed,
+        infra=kind == "infra",
+        timeout=kind == "fail" and spec.get("timeout", True),
+        solved=solved,
+        elapsed=time.time() - started,
+    )
     if kind == "hang":
         time.sleep(float(spec.get("hang_s", 3.0)))
     event("end", kind=kind)

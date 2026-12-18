@@ -148,16 +148,6 @@ def api_retries(env: Mapping[str, str]) -> int:
     return max(0, int(env.get("RPENT_API_RETRIES", str(API_RETRIES))))
 
 
-def draft_kind(tools: Sequence[Any]) -> str:
-    """A draft's step type from its calls' tools: ``act`` (any state-changing primitive),
-    else ``finish``, else ``look``; ``none`` without a call."""
-    if not tools:
-        return "none"
-    if any(tool in ACT_TOOLS for tool in tools):
-        return "act"
-    return "finish" if "finish" in tools else "look"
-
-
 def _sequence(entry: Mapping[str, Any]) -> list[tuple[Any, Any]]:
     """A logged sample's, draft's or step's calls in order, as (tool, compact args) pairs."""
     return [(c.get("tool"), c.get("args")) for c in entry.get("sequence") or []]
@@ -177,45 +167,14 @@ def _has_call(sample: Mapping[str, Any]) -> bool:
     return not sample.get("error") and sample.get("tool") is not None
 
 
-def draft_problems(
-    where: str, row: Mapping[str, Any], samples: int, *, giveup: bool = False
-) -> list[str]:
-    """Where a row's samples, drafts, frequencies and codes disagree with each other.
-
-    A give-up row has no samples and offers the worker's finish alone (A, 1/1).
-    Any other row has one entry per sample sent (``i`` = 0, 1, ...; a turn cut
-    off before its samples returned, verdict ERROR, may have none and then no
-    drafts). A sample is its reply's calls in order (``sequence``; ``tool``,
-    ``args`` and ``calls`` are its first call and their number). Every sample
-    with a call carries the code of the draft that lists it, and every other
-    sample none; each draft lists its samples in order, its frequency is their
-    number, its calls are its first sample's, every member made the same tools
-    in the same order, and the drafts are coded A, B, ... most frequent first
-    (ties: the lower first sample), so the frequencies sum to the samples with
-    a call.
-    """
+def draft_problems(where: str, row: Mapping[str, Any], samples: int) -> list[str]:
+    """Check that drafts group the sampled calls in descending frequency order."""
     entries = list(row.get("samples") or [])
     drafts = list(row.get("drafts") or [])
-    if giveup:
-        shape = [
-            (d.get("code"), d.get("source"), d.get("freq"), d.get("samples"))
-            for d in drafts
-        ]
-        if (
-            entries
-            or shape != [("A", "giveup", 1, [])]
-            or _sequence(drafts[0]) != [("finish", drafts[0].get("args"))]
-        ):
-            return [
-                f"{where}: a give-up row has no samples and the finish alone as A 1/1"
-            ]
-        return []
     if not entries:
         if row.get("verdict") == "ERROR" and not drafts:
             return []
-        return [
-            f"{where}: no samples, but {samples} were sent at every turn but a give-up"
-        ]
+        return [f"{where}: no samples, but {samples} were expected"]
     problems = []
     if [s.get("i") for s in entries] != list(range(samples)):
         problems.append(
