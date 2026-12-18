@@ -25,8 +25,8 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
-import stat
 import sys
+from collections import Counter
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
@@ -43,7 +43,6 @@ from scripts.ecc_robocasa import stage1 as S1  # noqa: E402
 
 PRODUCT_SCHEMA = "rc-ecc-s2-product/1"
 RULE_SCHEMA = "rc-ecc-s2-rule/1"
-S1_PRODUCT_SCHEMA = S1.PRODUCT_SCHEMA
 SPLIT = H.SPLIT
 #: ``rule_source`` of a rung the search accepted: one valid success, or N in a row.
 ACCEPTED_SOURCES = ("first_success", "consecutive_successes")
@@ -68,9 +67,7 @@ STAGE2_DEFAULTS: dict[str, Any] = {
 NON_EXPERIMENT_KEYS = ("s1_product", "tasks", "launcher")
 
 
-# ---------------------------------------------------------------------------
 # configuration
-# ---------------------------------------------------------------------------
 
 
 def stage2_config(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -133,9 +130,7 @@ def experiment_hash(cfg: Mapping[str, Any], s1_corpus_sha256: str) -> str:
     )
 
 
-# ---------------------------------------------------------------------------
 # the stage-1 product (read-only input)
-# ---------------------------------------------------------------------------
 
 
 def s1_product(
@@ -147,8 +142,6 @@ def s1_product(
     if not check.get("ok"):
         raise SystemExit(f"the stage-1 product at {path} does not verify: {check}")
     doc = C.read_json(path / "PRODUCT.json") or {}
-    if doc.get("schema") != S1_PRODUCT_SCHEMA:
-        raise SystemExit(f"{path}/PRODUCT.json is not a stage-1 product")
     corpus = path / doc["corpus"]
     info = {
         "path": str(path),
@@ -158,7 +151,7 @@ def s1_product(
         "files": check["files"],
         "run_id": doc.get("run_id"),
         "code_commit": (doc.get("code") or {}).get("commit"),
-        "statuses": _count(t.get("status") for t in (doc.get("tasks") or {}).values()),
+        "statuses": Counter(t.get("status") for t in (doc.get("tasks") or {}).values()),
     }
     if all_tasks is not None:
         validation = S1.validate_corpus(corpus, all_tasks)
@@ -168,13 +161,6 @@ def s1_product(
             )
         info["tasks_loaded"] = validation["tasks_loaded"]
     return info
-
-
-def _count(values) -> dict[str, int]:
-    out: dict[str, int] = {}
-    for value in values:
-        out[str(value)] = out.get(str(value), 0) + 1
-    return out
 
 
 def config_row_supported() -> bool:
@@ -197,9 +183,7 @@ def config_row_supported() -> bool:
     return any(isinstance(r.get("config"), dict) for r in rows)
 
 
-# ---------------------------------------------------------------------------
 # the stage
-# ---------------------------------------------------------------------------
 
 
 def job_id(task: str, rung: int) -> str:
@@ -293,16 +277,12 @@ class Stage2(C.Stage):
         return len(self.tasks) * len(self.ladder)
 
     def on_final(self, job: C.Job, state: dict[str, Any]) -> None:
-        """Record the job's episode, then decide the task if this job settles it.
-
-        Errors are logged, not raised: running cells must not lose their runner;
-        ``settle`` repeats the decision on every poll.
-        """
+        """Write the episode before deciding which rungs to skip."""
         try:
-            if (state.get("final") or {}).get("class") not in ("skipped", "blocked"):
-                self.write_record(job, state)
+            self.write_record(job, state)
             self.settle_task(job.task)
-        except Exception as exc:  # noqa: BLE001 - logged; settle retries it
+        except Exception as exc:  # noqa: BLE001 - resume retries missing records
+            C.write_stop(self.layout, "record error", job=job.job_id)
             C.append_jsonl(
                 self.layout.progress,
                 {
@@ -341,19 +321,9 @@ class Stage2(C.Stage):
                 return "first_success", rung
         return "fallback_all_failed", self.fallback
 
-    def settle(self, states: Mapping[str, Mapping[str, Any]] | None = None) -> None:
+    def settle(self) -> None:
         for _, task in self.tasks:
-            try:
-                self.settle_task(task, states)
-            except Exception as exc:  # noqa: BLE001 - logged, tried again on the next poll
-                C.append_jsonl(
-                    self.layout.progress,
-                    {
-                        "event": "settle_error",
-                        "task": task,
-                        "error": f"{type(exc).__name__}: {exc}",
-                    },
-                )
+            self.settle_task(task)
 
     def mark_unrun(
         self,
@@ -385,13 +355,17 @@ class Stage2(C.Stage):
             }
             C.atomic_write_json(self.layout.job_state(jid), state)
 
-    def settle_task(
-        self, task: str, states: Mapping[str, Mapping[str, Any]] | None = None
-    ) -> None:
-        decided = self.decision(task, states)
+    def settle_task(self, task: str) -> None:
+        decided = self.decision(task)
         if decided is None:
             return
         source, rung = decided
+        last = len(self.ladder) if source == "fallback_all_failed" else rung
+        for k in range(1, last + 1):
+            if not self.record_path(task, k).is_file():
+                raise ValueError(
+                    f"missing episode for {task} rung {k}; resume to rebuild records"
+                )
         if source != "fallback_all_failed":
             self.mark_unrun(
                 task,
@@ -401,21 +375,18 @@ class Stage2(C.Stage):
         if source == "blocked":
             marker = self.layout.task_dir(task) / "blocked.json"
             if not marker.exists():
-                where = {
-                    "rung": rung,
-                }
                 C.atomic_write_json(
                     marker,
                     {
                         "task": task,
-                        **where,
+                        "rung": rung,
                         "class": self.state(job_id(task, rung))["final"]["class"],
                         "at": C.now_iso(),
                     },
                 )
                 C.append_jsonl(
                     self.layout.progress,
-                    {"event": "blocked", "task": task, **where},
+                    {"event": "blocked", "task": task, "rung": rung},
                 )
             return
         path = self.rule_path(task)
@@ -451,11 +422,15 @@ class Stage2(C.Stage):
         return self.job_dir(task, rung) / "episode.json"
 
     def records(self, task: str) -> list[dict[str, Any]]:
-        return [
-            rec
-            for k in self.rungs()
-            if (rec := C.read_json(self.record_path(task, k))) is not None
-        ]
+        records = []
+        for k in self.rungs():
+            rec = C.read_json(self.record_path(task, k))
+            if rec is not None:
+                # Older records copied the simulator verdict even for exhausted retries.
+                if rec.get("final_class") != "valid":
+                    rec.update(valid=False, success=None)
+                records.append(rec)
+        return records
 
     def rule_path(self, task: str) -> Path:
         return self.layout.task_dir(task) / "rule.json"
@@ -469,8 +444,11 @@ class Stage2(C.Stage):
             return None
         return H.config_row_problems(config, self.expected(job.meta["rung"]))
 
-    def check_episode(self, job: C.Job, try_dir: Path) -> dict[str, Any]:
+    def evidence(
+        self, job: C.Job, n: int, usage: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
         """Escalation evidence and stage-1 corpus integrity of one finished launch."""
+        try_dir = self.try_dir(job, n)
         outcome = C.read_outcome(try_dir)
         check = H.check_escalation(
             try_dir / "escalation.jsonl",
@@ -491,7 +469,7 @@ class Stage2(C.Stage):
         tries = state["tries"]
         last = tries[final["try"] - 1]
         try_dir = Path(last["dir"])
-        check = self.check_episode(job, try_dir)
+        check = last.get("evidence") or self.evidence(job, final["try"])
         launched = _epoch(last.get("launched_at"))
         record = {
             "task": job.task,
@@ -513,11 +491,16 @@ class Stage2(C.Stage):
             "wall_s": round(float(last["ended_ts"]) - launched, 1)
             if launched and last.get("ended_ts")
             else None,
-            **H.episode_record(try_dir, self.cfg["pricing"], check),
+            **H.episode_record(
+                try_dir,
+                check,
+                final=final,
+                usage=last.get("usage") or self.usage(job.job_id, try_dir),
+            ),
             "usd_all_launches": round(
                 sum(float((t.get("usage") or {}).get("usd") or 0.0) for t in tries), 4
             ),
-            "file_tool_audit": H.file_tool_audit(
+            "file_tool_audit": S1.file_tool_audit(
                 try_dir,
                 own=try_dir,
                 memory=self.corpus,
@@ -630,9 +613,7 @@ def _epoch(iso: str | None) -> float | None:
         return None
 
 
-# ---------------------------------------------------------------------------
 # the ladder scheduler
-# ---------------------------------------------------------------------------
 
 
 class LadderScheduler(H.RoutingScheduler):
@@ -655,13 +636,8 @@ class LadderScheduler(H.RoutingScheduler):
                 "blocked",
             ):
                 if not self.stage.record_path(job.task, job.meta["rung"]).exists():
-                    self.stage.on_final(job, state)
+                    self.stage.write_record(job, state)
         self.stage.settle()
-
-    @staticmethod
-    def class_count(state: Mapping[str, Any], name: str) -> int:
-        start = int(state.get("count_from") or 0)
-        return sum(1 for t in state["tries"][start:] if t.get("class") == name)
 
     def launch_ceiling(self) -> int:
         return C.launch_ceiling(
@@ -687,45 +663,7 @@ class LadderScheduler(H.RoutingScheduler):
             rung = min(job.meta["rung"] for job in running + candidates)
             candidates = [job for job in candidates if job.meta["rung"] == rung]
 
-        def key(job: C.Job) -> tuple[int, int]:
-            tries = states[job.job_id]["tries"]
-            last_cls = tries[-1].get("class") if tries else None
-            return (
-                2 if last_cls == "render" else 0 if last_cls == "infra" else 1,
-                job.order,
-            )
-
-        candidates.sort(key=key)
-        return candidates[0].job_id if candidates else None
-
-    def poll(self) -> None:
-        super().poll()
-        self.stage.settle(self.all_states())
-
-    def finish_try(
-        self, job_id: str, state: dict[str, Any], exit_code: int | None
-    ) -> None:
-        last = state["tries"][-1]
-        try_dir = Path(last["dir"])
-        if not C.killed_marker(try_dir).exists():
-            check = self.stage.check_episode(self.jobs[job_id], try_dir)
-            last["evidence"] = {
-                "ok": check["ok"],
-                "problems": check["problems"][:20],
-                "counts": check["counts"],
-            }
-            if not check["ok"]:
-                self._mismatch(job_id, last, check["problems"], "finished launch")
-        super().finish_try(job_id, state, exit_code)
-
-
-# ---------------------------------------------------------------------------
-# freeze, verify, read
-# ---------------------------------------------------------------------------
-
-
-def _make_read_only(root: Path) -> None:
-    S1._make_read_only(root)
+        return self.pick_job(candidates, states)
 
 
 def freeze(
@@ -759,11 +697,6 @@ def freeze(
             f"({', '.join(blocked)}); run `unblock` and resume, or freeze --fallback-blocked "
             f"to give them the fallback rung {stage.fallback} (recorded)"
         )
-    for task in blocked:
-        C.atomic_write_json(
-            stage.rule_path(task),
-            stage.build_rule(task, "fallback_infra_blocked", stage.fallback),
-        )
     records: dict[str, list[dict[str, Any]]] = {}
     writers: dict[str, Any] = {}
     for _, task in stage.tasks:
@@ -792,8 +725,12 @@ def freeze(
     (product / "rules").mkdir(parents=True)
     rules = {}
     for _, task in stage.tasks:
-        shutil.copy2(stage.rule_path(task), product / "rules" / f"{task}.json")
-        rules[task] = C.read_json(stage.rule_path(task))
+        rules[task] = (
+            stage.build_rule(task, "fallback_infra_blocked", stage.fallback)
+            if task in blocked
+            else C.read_json(stage.rule_path(task))
+        )
+        C.atomic_write_json(product / "rules" / f"{task}.json", rules[task])
     C.atomic_write_json(product / "episodes.json", records)
     files = C.tree_files(product / "rules")
     rules_hash = C.tree_hash(files)
@@ -864,7 +801,7 @@ def freeze(
         "cross_writes_accepted": writers,
     }
     C.atomic_write_json(product / "RULES.json", doc)
-    _make_read_only(product / "rules")
+    S1._make_read_only(product / "rules")
     C.atomic_write_text(product / "FROZEN", rules_hash + "\n")
     for name in ("RULES.json", "episodes.json", "FROZEN"):
         (product / name).chmod(0o444)
@@ -880,44 +817,9 @@ def freeze(
 
 
 def verify(product: Path) -> dict[str, Any]:
-    """Recompute the stage-2 product's hashes."""
-    doc = C.read_json(product / "RULES.json")
-    if not doc or doc.get("schema") != PRODUCT_SCHEMA:
-        return {"ok": False, "problems": ["no RULES.json with the stage-2 schema"]}
-    files = C.tree_files(product / doc["rules"])
-    problems = []
-    if C.tree_hash(files) != doc["rules_tree_sha256"]:
-        changed = sorted(set(files.items()) ^ set(doc["files"].items()))
-        problems.append(
-            f"rules hash mismatch ({len(changed)} differing entries, e.g. {changed[:3]})"
-        )
-    frozen = (
-        (product / "FROZEN").read_text().strip()
-        if (product / "FROZEN").exists()
-        else None
+    return runner.verify_product(
+        product, PRODUCT_SCHEMA, tree="rules", index="RULES.json", records="episodes"
     )
-    if frozen != doc["rules_tree_sha256"]:
-        problems.append("FROZEN marker missing or different")
-    if C.sha256_file(product / "episodes.json") != doc["episodes_json_sha256"]:
-        problems.append("episodes.json changed")
-    if sorted(f"{t}.json" for t in doc["tasks"]) != sorted(files):
-        problems.append("rules/ does not hold exactly one file per task")
-    writable = [
-        p
-        for p in (product / doc["rules"]).rglob("*")
-        if p.stat().st_mode & stat.S_IWUSR
-    ]
-    if writable:
-        problems.append(f"{len(writable)} rules entries are writable")
-    return {
-        "ok": not problems,
-        "problems": problems,
-        "rules_tree_sha256": doc["rules_tree_sha256"],
-        "tasks": len(doc["tasks"]),
-        "s1_corpus_tree_sha256": (doc.get("s1_product") or {}).get(
-            "corpus_tree_sha256"
-        ),
-    }
 
 
 def load_rules(product: Path | str) -> dict[str, H.Rule]:
@@ -936,9 +838,7 @@ def load_rules(product: Path | str) -> dict[str, H.Rule]:
     return rules
 
 
-# ---------------------------------------------------------------------------
 # CLI
-# ---------------------------------------------------------------------------
 
 
 def ladder_rows(stage_or_cfg: Any) -> list[dict[str, Any]]:
@@ -973,16 +873,10 @@ def make_manifest(
     tasks: list[tuple[str, str]],
     product: Mapping[str, Any],
 ) -> dict[str, Any]:
-    code = C.code_identity(cfg["paths"]["code_dir"])
     return {
-        "schema": "rc-ecc-run/1",
-        "stage": "s2",
-        "run_id": run_id,
-        "created_at": C.now_iso(),
-        "config_path": cfg["_path"],
-        "config_sha256": C.config_hash(cfg),
-        "experiment_sha256": experiment_hash(cfg, product["corpus_tree_sha256"]),
-        "code": code,
+        **runner.new_manifest(
+            cfg, run_id, "s2", experiment_hash(cfg, product["corpus_tree_sha256"])
+        ),
         "s1_product": {
             k: product.get(k)
             for k in (
@@ -995,22 +889,12 @@ def make_manifest(
             )
         },
         "seed": cfg["stage2"]["seed"],
-        "split": SPLIT,
         "ladder": ladder_rows(cfg),
         "budget": budget(cfg),
         "tasks": [{"split": s, "task": t} for s, t in tasks],
         "worker": cfg["worker"],
         "senior": {k: v for k, v in cfg["senior"].items() if k != "checkin"},
         "episode": cfg["episode"],
-        "endpoints": cfg["endpoints"],
-        "scheduler": cfg["scheduler"],
-        "history": [
-            {
-                "at": C.now_iso(),
-                "event": "created",
-                "code_tree_sha256": code["tree_sha256"],
-            }
-        ],
     }
 
 
@@ -1019,14 +903,6 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
     C.require(cfg, "paths.code_dir", "paths.runs_dir", "stage2.s1_product")
     tasks, all_tasks = runner.select_tasks(cfg, args, "stage2")
     s2 = cfg["stage2"]
-    print(
-        f"RC-ECC stage 2 plan (dry run; add --go to launch)\n  config   {cfg['_path']}"
-    )
-    code = C.code_identity(cfg["paths"]["code_dir"])
-    print(
-        f"  code     {cfg['paths']['code_dir']}  commit {code['commit']} ({code['commit_source']})  "
-        f"tree {code['tree_sha256'][:16]} ({code['files']} files)"
-    )
     try:
         product = s1_product(s2["s1_product"], all_tasks)
         print(
@@ -1042,16 +918,8 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
             "product_json_sha256": "<not frozen>",
         }
         print(f"  stage-1 product NOT READY (--go refuses until it verifies): {exc}")
-    print(
-        f"  config sha256 {C.config_hash(cfg)[:16]}  experiment sha256 "
-        f"{experiment_hash(cfg, product['corpus_tree_sha256'])[:16]}"
-    )
-    by_split: dict[str, int] = {}
-    for split, _ in tasks:
-        by_split[split] = by_split.get(split, 0) + 1
-    print(
-        f"  tasks    {len(tasks)} ({', '.join(f'{k} {v}' for k, v in by_split.items())}); seed {s2['seed']}, "
-        f"split {SPLIT}"
+    runner.print_plan_header(
+        cfg, "stage 2", experiment_hash(cfg, product["corpus_tree_sha256"])
     )
     ladder = ladder_rows(cfg)
     print("  ladder   " + "  ".join(f"{r['rung']}:{r['config']}" for r in ladder))
@@ -1068,37 +936,8 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
         f"  evidence escalation.jsonl config row {'required' if s2['require_config_row'] else 'optional'}; "
         f"this code writes it: {_config_row_note()}"
     )
-    layout = (
-        runner.run_layout(cfg, args)
-        if (args.run_id or getattr(args, "run_root", None))
-        else None
-    )
-    if layout:
-        state = (
-            "exists: --go resumes it"
-            if layout.manifest.exists()
-            else "new: --go creates it"
-        )
-        print(f"  run root {layout.root} ({state})")
-    sched = cfg["scheduler"]
-    ceiling = C.launch_ceiling(
-        sched,
-        len(tasks) * len(ladder),
-        len(tasks),
-        s2["infra_retries"],
-        s2["render_retries"],
-    )
-    runner.print_resources(cfg, args, ceiling)
-    if tasks:
-        split, task = tasks[0]
-        stage = Stage2(
-            cfg,
-            layout or C.RunLayout(Path(cfg["paths"]["runs_dir"]) / "<run-id>"),
-            tasks,
-            product,
-        )
-        job = stage.by_id[job_id(task, 1)]
-        runner.print_launch(cfg, stage, job)
+    stage = Stage2(cfg, runner.preview_layout(cfg, args), tasks, product)
+    runner.print_search_plan(stage, args, s2)
     return 0
 
 
@@ -1125,7 +964,7 @@ def cmd_run(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     lock = C.acquire_lock(layout)  # noqa: F841 - held for the process lifetime
     stage = Stage2(cfg, layout, tasks, product)
     if layout.manifest.exists():
-        manifest = runner.resume_search(layout, fresh, args.allow_code_change)
+        manifest = runner.resume_search(cfg, layout, fresh, args.allow_code_change)
     else:
         fresh.update(runner.checked_origins(cfg))
         runner.save_new(cfg, layout, fresh)
@@ -1141,7 +980,7 @@ def cmd_run(cfg: dict[str, Any], args: argparse.Namespace) -> int:
                 flush=True,
             )
             return 1
-        print(json.dumps(freeze(stage, manifest), indent=2), flush=True)
+        return runner.report_product(freeze(stage, manifest))
     return 0 if result in ("done", "stopped") else 1
 
 
@@ -1149,14 +988,18 @@ def load_stage(
     cfg: dict[str, Any], args: argparse.Namespace
 ) -> tuple[C.RunLayout, dict[str, Any], Stage2]:
     layout = runner.run_layout(cfg, args)
-    manifest = C.read_json(layout.manifest)
-    if manifest is None or manifest.get("stage") != "s2":
-        raise SystemExit(f"no stage-2 run at {layout.root}")
+    manifest = runner.read_manifest(layout, "s2")
     made = int((manifest.get("budget") or {}).get("successes_to_accept", 1))
     if made != 1:
         raise SystemExit("Use revision 0780c23 to resume a multi-success run")
     tasks = [(t["split"], t["task"]) for t in manifest["tasks"]]
     product = dict(manifest["s1_product"])
+    if (
+        args.cmd in ("unblock", "freeze")
+        and experiment_hash(cfg, product["corpus_tree_sha256"])
+        != manifest["experiment_sha256"]
+    ):
+        raise SystemExit("experiment settings differ from the run's manifest")
     doc = C.read_json(Path(product["path"]) / "PRODUCT.json") or {}
     product["corpus"] = str(Path(product["path"]) / doc.get("corpus", "corpus"))
     return layout, manifest, Stage2(cfg, layout, tasks, product)
@@ -1274,7 +1117,7 @@ def status_text(
             "  running by rung: "
             + ", ".join(f"r{k} {n}" for k, n in sorted(running_by_rung.items()))
         )
-    cost = C.total_cost(states, cfg["pricing"])
+    cost = stage.total_cost(states)
     worker_usd = sum(
         float((t.get("usage") or {}).get("worker_usd") or 0.0) for t in tries_all
     )
@@ -1361,8 +1204,9 @@ def cmd_unblock(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     """Give a blocked task's rung a fresh infrastructure budget (the runner
     must not be running)."""
     layout, _, stage = load_stage(cfg, args)
-    if C.lock_holder(layout) is not None:
-        raise SystemExit("a runner holds the run; stop it first")
+    lock = C.acquire_lock(layout)  # noqa: F841 - hold through the state updates
+    if (layout.product / "FROZEN").exists():
+        raise SystemExit("cannot unblock tasks in a frozen run")
     done = []
     for task in args.task:
         if task not in stage.split_of:
@@ -1392,29 +1236,24 @@ def cmd_unblock(cfg: dict[str, Any], args: argparse.Namespace) -> int:
                 C.atomic_write_json(layout.job_state(later_id), later)
         (layout.task_dir(task) / "blocked.json").unlink(missing_ok=True)
         stage.record_path(task, rung).unlink(missing_ok=True)
-        where = {"rung": rung}
-        C.append_jsonl(layout.progress, {"event": "unblocked", "task": task, **where})
+        C.append_jsonl(
+            layout.progress, {"event": "unblocked", "task": task, "rung": rung}
+        )
         done.append(f"{task} r{rung}")
     print(f"unblocked: {', '.join(done)}; resume with run --go")
     return 0
 
 
 def cmd_freeze(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-    _, manifest, stage = load_stage(cfg, args)
-    result = freeze(
-        stage,
-        manifest,
-        fallback_blocked=args.fallback_blocked,
-        allow_cross_writes=args.allow_cross_writes,
-    )
-    print(json.dumps(result, indent=2))
-    return 0
-
-
-def cmd_verify(args: argparse.Namespace) -> int:
-    result = verify(Path(args.product).resolve())
-    print(json.dumps(result, indent=2))
-    return 0 if result["ok"] else 1
+    layout, manifest, stage = load_stage(cfg, args)
+    with C.acquire_lock(layout):
+        result = freeze(
+            stage,
+            manifest,
+            fallback_blocked=args.fallback_blocked,
+            allow_cross_writes=args.allow_cross_writes,
+        )
+    return runner.report_product(result)
 
 
 def cmd_rules(args: argparse.Namespace) -> int:
@@ -1457,7 +1296,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("product")
     args = runner.parse_args(ap, argv)
     if args.cmd == "verify":
-        return cmd_verify(args)
+        return runner.report_product(verify(Path(args.product).resolve()))
     if args.cmd == "rules":
         return cmd_rules(args)
     cfg = stage2_config(C.load_config(C.config_path(args.config)))

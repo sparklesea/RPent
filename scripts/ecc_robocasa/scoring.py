@@ -101,7 +101,7 @@ def bootstrap_ci(diffs: list[float], *, draws: int, seed: int) -> list[float] | 
 def scored(record: Mapping[str, Any], include_mismatch: bool = False) -> bool:
     """A record counts when its final launch was valid and its escalation log matched the arm."""
     return bool(record.get("valid")) and (
-        include_mismatch or record.get("evidence_ok") is not False
+        include_mismatch or record.get("evidence_ok") is True
     )
 
 
@@ -203,7 +203,7 @@ def arm_summary(
         "successes": successes,
         "invalid": sum(1 for r in mine if not r.get("valid")),
         "evidence_mismatch": sum(
-            1 for r in mine if r.get("valid") and r.get("evidence_ok") is False
+            1 for r in mine if r.get("valid") and r.get("evidence_ok") is not True
         ),
         "task_weighted_pct": task_weighted(outcomes),
         "gpt6_calls_per_episode": senior / n if n else None,

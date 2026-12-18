@@ -53,9 +53,7 @@ RENDER_MARK = "render_corrupt"
 RENDER_GRADIENT_LIMIT = 40.0
 STOP_FILE = "STOP"
 
-# ---------------------------------------------------------------------------
 # small helpers
-# ---------------------------------------------------------------------------
 
 
 def now_iso() -> str:
@@ -167,9 +165,7 @@ def safe_name(text: str) -> str:
     return text
 
 
-# ---------------------------------------------------------------------------
 # configuration
-# ---------------------------------------------------------------------------
 
 DEFAULTS: dict[str, Any] = {
     "paths": {
@@ -410,9 +406,7 @@ def config_hash(cfg: Mapping[str, Any]) -> str:
     return canonical_hash({k: v for k, v in cfg.items() if not k.startswith("_")})
 
 
-# ---------------------------------------------------------------------------
 # tasks, code identity
-# ---------------------------------------------------------------------------
 
 
 def load_target50(code_dir: Path | str) -> list[tuple[str, str]]:
@@ -507,9 +501,7 @@ def import_origin(
     return {"ok": ok, **found}
 
 
-# ---------------------------------------------------------------------------
 # processes, ports, memory
-# ---------------------------------------------------------------------------
 
 
 def _cmdline(pid: int) -> list[str] | None:
@@ -624,9 +616,7 @@ def available_mb() -> int:
     return 1 << 30
 
 
-# ---------------------------------------------------------------------------
 # GPUs
-# ---------------------------------------------------------------------------
 
 
 def gpu_usage(cfg: Mapping[str, Any]) -> dict[int, dict[str, Any]]:
@@ -723,9 +713,7 @@ def gpu_fits(
     return True, f"GPU {gpu} held by this run; {room} MiB free >= {need_mb} MiB"
 
 
-# ---------------------------------------------------------------------------
 # run layout
-# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -782,9 +770,7 @@ def write_stop(layout: RunLayout, reason: str, **extra: Any) -> None:
         atomic_write_json(layout.stop, {"reason": reason, "at": now_iso(), **extra})
 
 
-# ---------------------------------------------------------------------------
 # episode outcome, render check
-# ---------------------------------------------------------------------------
 
 
 def _frame_key(path: Path) -> tuple[int, str]:
@@ -851,9 +837,7 @@ def infra_marker(try_dir: Path | str) -> Path:
     return Path(f"{try_dir}.infra")
 
 
-# ---------------------------------------------------------------------------
 # usage and cost
-# ---------------------------------------------------------------------------
 
 _USAGE = re.compile(
     r"\[usage\] in=(\d+) out=(\d+) cache_read=(\d+) cache_write=(\d+) requests=(\d+)"
@@ -895,7 +879,7 @@ def usage_from_run_log(path: Path) -> dict[str, Any]:
 
 
 #: Roles of escalation.jsonl rows that are the worker's model (a baseline's gate and
-#: router calls are Qwen calls); every other role with tokens is the senior's.
+#: router calls are Qwen calls).
 WORKER_ROLES = ("worker", "gate", "router")
 
 
@@ -913,22 +897,15 @@ def usage_from_escalation(path: Path) -> dict[str, int]:
         "senior_out": 0,
         "senior_calls": 0,
     }
-    try:
-        lines = path.read_text(errors="replace").splitlines()
-    except OSError:
-        return totals
-    for line in lines:
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
+    rows, _ = read_rows(path)
+    for row in rows:
         if "input_tokens" not in row or "error" in row:
             continue
         if row.get("role") in WORKER_ROLES:
             totals["worker_calls"] += 1
             totals["worker_in"] += row["input_tokens"] or 0
             totals["worker_out"] += row.get("output_tokens") or 0
-        else:
+        elif row.get("role") == "senior":
             totals["senior_calls"] += 1
             totals["senior_in"] += row["input_tokens"] or 0
             totals["senior_cached"] += row.get("cached_input_tokens") or 0
@@ -974,9 +951,7 @@ def episode_usage(try_dir: Path, pricing: Mapping[str, float]) -> dict[str, Any]
     }
 
 
-# ---------------------------------------------------------------------------
 # shared RLDX servers
-# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -1352,9 +1327,7 @@ class ServerPool:
                 atomic_write_json(state_path, {**state, "stopped_at": now_iso()})
 
 
-# ---------------------------------------------------------------------------
 # scheduler
-# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -1408,6 +1381,23 @@ class Stage:
 
     def on_final(self, job: Job, state: dict[str, Any]) -> None:
         """Called once when a job's last try is scored."""
+
+    def usage(self, job_id: str, try_dir: Path) -> dict[str, Any]:
+        return episode_usage(try_dir, self.cfg["pricing"])
+
+    def total_cost(self, states: Mapping[str, Mapping[str, Any]]) -> float:
+        """Use recorded costs for finished launches and current logs for live ones."""
+        usd = 0.0
+        for job_id, state in states.items():
+            for entry in state["tries"]:
+                usage = entry.get("usage")
+                if (
+                    entry.get("status") in ("launching", "running")
+                    and Path(entry["dir"]).exists()
+                ):
+                    usage = self.usage(job_id, Path(entry["dir"]))
+                usd += float((usage or {}).get("usd") or 0)
+        return usd
 
     def budget_launches(self) -> int:
         """Launches the stage's budget allows before any infrastructure retry."""
@@ -1498,7 +1488,8 @@ class Scheduler:
 
     @staticmethod
     def class_count(state: Mapping[str, Any], name: str) -> int:
-        return sum(1 for t in state["tries"] if t.get("class") == name)
+        start = int(state.get("count_from") or 0)
+        return sum(1 for t in state["tries"][start:] if t.get("class") == name)
 
     def launches_so_far(self, states: Mapping[str, Mapping[str, Any]]) -> int:
         return counted_launches(states)
@@ -1622,6 +1613,9 @@ class Scheduler:
             self.log({"event": "render_corrupt", "job": job_id, "try": last["n"]})
             kill_group(int(last["pid"]), grace_s=float(self.sched["kill_grace_s"]))
 
+    def check_launch(self, job: Job, last: dict[str, Any]) -> None:
+        """Check stage-specific evidence before classifying the launch."""
+
     def finish_try(
         self, job_id: str, state: dict[str, Any], exit_code: int | None
     ) -> None:
@@ -1633,18 +1627,19 @@ class Scheduler:
                 check_render(try_dir, self.render_checked.pop(key, 0))
             except ImportError:
                 pass
+        last["usage"] = self.stage.usage(job_id, try_dir) if try_dir.exists() else None
+        killed = killed_marker(try_dir).exists()
+        if not killed:
+            self.check_launch(self.jobs[job_id], last)
         outcome = read_outcome(try_dir)
         forced = infra_marker(try_dir)
         cls = classify(
             outcome,
-            killed=killed_marker(try_dir).exists(),
+            killed=killed,
             forced_infra=forced.exists(),
         )
         if forced.exists():
             last["cause"] = forced.read_text().strip()[:200]
-        usage = (
-            episode_usage(try_dir, self.cfg["pricing"]) if try_dir.exists() else None
-        )
         last.update(
             status="done",
             ended_at=now_iso(),
@@ -1654,7 +1649,6 @@ class Scheduler:
                 k: outcome.get(k)
                 for k in ("valid", "success", "termination_reason", "elapsed_s")
             },
-            usage=usage,
         )
         last["class"] = cls
         self.log(
@@ -1720,7 +1714,7 @@ class Scheduler:
         ceiling = float(self.sched.get("cost_ceiling_usd") or 0)
         if ceiling > 0:
             if time.time() - self.last_cost_check >= float(self.sched["cost_check_s"]):
-                self.cost_usd = total_cost(states, self.cfg["pricing"])
+                self.cost_usd = self.stage.total_cost(states)
                 self.last_cost_check = time.time()
             if self.cost_usd >= ceiling:
                 write_stop(
@@ -1746,7 +1740,12 @@ class Scheduler:
         candidates = [
             self.jobs[j] for j, s in states.items() if not s["final"] and j not in busy
         ]
+        return self.pick_job(candidates, states)
 
+    @staticmethod
+    def pick_job(
+        candidates: list[Job], states: Mapping[str, Mapping[str, Any]]
+    ) -> str | None:
         # Infrastructure retries first (they keep their place), render retries last.
         def key(job: Job) -> tuple[int, int]:
             tries = states[job.job_id]["tries"]
@@ -1756,8 +1755,8 @@ class Scheduler:
                 job.order,
             )
 
-        candidates.sort(key=key)
-        return candidates[0].job_id if candidates else None
+        best = min(candidates, key=key, default=None)
+        return best.job_id if best else None
 
     def pick_endpoint(self, states: Mapping[str, Mapping[str, Any]]) -> Endpoint | None:
         load: dict[str, int] = {}
@@ -1958,24 +1957,6 @@ def launch_ceiling(
     return budget_launches + jobs * infra_retries + (jobs if render_retries > 0 else 0)
 
 
-def total_cost(
-    states: Mapping[str, Mapping[str, Any]], pricing: Mapping[str, float]
-) -> float:
-    """List-price USD over every try (finished tries use their recorded usage)."""
-    usd = 0.0
-    for state in states.values():
-        for t in state["tries"]:
-            usage = t.get("usage")
-            if (
-                usage is None
-                and t.get("status") in ("launching", "running")
-                and Path(t["dir"]).exists()
-            ):
-                usage = episode_usage(Path(t["dir"]), pricing)
-            usd += float((usage or {}).get("usd") or 0.0)
-    return usd
-
-
 def acquire_lock(layout: RunLayout):
     """Hold ``runner.lock`` for the process lifetime; exits if another runner holds it."""
     layout.root.mkdir(parents=True, exist_ok=True)
@@ -2006,9 +1987,7 @@ def lock_holder(layout: RunLayout) -> int | None:
     return None
 
 
-# ---------------------------------------------------------------------------
 # status
-# ---------------------------------------------------------------------------
 
 
 def progress_bar(done: int, total: int, width: int = 20) -> str:

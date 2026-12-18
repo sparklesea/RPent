@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
+from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -236,6 +238,53 @@ def print_resources(
     )
 
 
+def print_plan_header(
+    cfg: Mapping[str, Any], name: str, experiment_sha256: str
+) -> None:
+    code = C.code_identity(cfg["paths"]["code_dir"])
+    print(
+        f"RC-ECC {name} plan (dry run; add --go to launch)\n  config   {cfg['_path']}"
+    )
+    print(
+        f"  config sha256 {C.config_hash(cfg)[:16]}  experiment sha256 {experiment_sha256[:16]}"
+    )
+    print(
+        f"  code     {cfg['paths']['code_dir']}  commit {code['commit']} ({code['commit_source']})  "
+        f"tree {code['tree_sha256'][:16]} ({code['files']} files)"
+    )
+
+
+def preview_layout(cfg: Mapping[str, Any], args: argparse.Namespace) -> C.RunLayout:
+    if not args.run_id and not getattr(args, "run_root", None):
+        return C.RunLayout(Path(cfg["paths"]["runs_dir"]) / "<run-id>")
+    layout = run_layout(cfg, args)
+    state = (
+        "exists: --go resumes it"
+        if layout.manifest.exists()
+        else "new: --go creates it"
+    )
+    print(f"  run root {layout.root} ({state})")
+    return layout
+
+
+def print_search_plan(
+    stage: C.Stage, args: argparse.Namespace, settings: Mapping[str, Any]
+) -> None:
+    splits = Counter(split for split, _ in stage.tasks)
+    counts = ", ".join(f"{split} {n}" for split, n in splits.items())
+    print(f"  tasks    {len(stage.tasks)} ({counts}); seed {stage.seed}, split target")
+    ceiling = C.launch_ceiling(
+        stage.cfg["scheduler"],
+        stage.budget_launches(),
+        len(stage.tasks),
+        settings["infra_retries"],
+        settings["render_retries"],
+    )
+    print_resources(stage.cfg, args, ceiling)
+    if stage.tasks:
+        print_launch(stage.cfg, stage, stage.jobs()[0])
+
+
 def preview_endpoint(cfg: Mapping[str, Any]) -> C.Endpoint:
     return next(iter(C.endpoints_from_config(cfg)), C.Endpoint("gpuN", -1, 0, 0))
 
@@ -246,6 +295,82 @@ def print_launch(cfg: Mapping[str, Any], stage: C.Stage, job: C.Job) -> None:
     for k in sorted(env):
         if k.startswith(("ECC_RC_", "RC_", "VLA_")) or k in cfg["episode"]["env"]:
             print(f"    {k}={env[k]}")
+
+
+def new_manifest(
+    cfg: Mapping[str, Any], run_id: str, stage: str, experiment_sha256: str
+) -> dict[str, Any]:
+    code = C.code_identity(cfg["paths"]["code_dir"])
+    now = C.now_iso()
+    return {
+        "schema": "rc-ecc-run/1",
+        "stage": stage,
+        "run_id": run_id,
+        "created_at": now,
+        "config_path": cfg["_path"],
+        "config_sha256": C.config_hash(cfg),
+        "experiment_sha256": experiment_sha256,
+        "code": code,
+        "split": "target",
+        "endpoints": cfg["endpoints"],
+        "scheduler": cfg["scheduler"],
+        "history": [
+            {"at": now, "event": "created", "code_tree_sha256": code["tree_sha256"]}
+        ],
+    }
+
+
+def read_manifest(layout: C.RunLayout, stage: str) -> dict[str, Any]:
+    manifest = C.read_json(layout.manifest)
+    if not manifest or manifest.get("stage") != stage:
+        raise SystemExit(f"{layout.root} is not a {stage} run")
+    return manifest
+
+
+def verify_product(
+    product: Path, schema: str, *, tree: str, index: str, records: str
+) -> dict[str, Any]:
+    """Validate frozen files, permissions and the accompanying task or episode records."""
+    doc = C.read_json(product / index)
+    if not isinstance(doc, dict) or doc.get("schema") != schema:
+        return {"ok": False, "problems": [f"missing or invalid {index}"]}
+    problems = []
+    key = f"{tree}_tree_sha256"
+    try:
+        folder = product / tree
+        if doc[tree] != tree or folder.is_symlink() or not folder.is_dir():
+            raise ValueError(f"missing or invalid {tree} directory")
+        files = C.tree_files(folder)
+        if C.tree_hash(files) != doc[key] or files != doc["files"]:
+            problems.append(f"{tree} hash mismatch")
+        marker = product / "FROZEN"
+        if not marker.is_file() or marker.read_text().strip() != doc[key]:
+            problems.append("FROZEN marker missing or different")
+        path = product / f"{records}.json"
+        if not path.is_file() or C.sha256_file(path) != doc[f"{records}_json_sha256"]:
+            problems.append(f"{path.name} changed")
+        if any(p.stat().st_mode & 0o222 for p in (folder, *folder.rglob("*"))):
+            problems.append(f"{tree} entries are writable")
+        result = {key: doc[key]}
+        if tree == "rules":
+            if sorted(f"{t}.json" for t in doc["tasks"]) != sorted(files):
+                problems.append("rules/ does not hold exactly one file per task")
+            result.update(
+                tasks=len(doc["tasks"]),
+                s1_corpus_tree_sha256=(doc.get("s1_product") or {}).get(
+                    "corpus_tree_sha256"
+                ),
+            )
+        else:
+            result["files"] = len(files)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return {"ok": False, "problems": [str(exc)]}
+    return {"ok": not problems, "problems": problems, **result}
+
+
+def report_product(result: Mapping[str, Any]) -> int:
+    print(json.dumps(result, indent=2), flush=True)
+    return 0 if result["ok"] else 1
 
 
 def save_new(
@@ -259,12 +384,16 @@ def save_new(
 
 
 def resume(
+    cfg: Mapping[str, Any],
     layout: C.RunLayout,
     manifest: dict[str, Any],
     code: Mapping[str, Any],
     allow_code_change: bool,
     problems: list[str],
 ) -> None:
+    snapshot = C.read_json(layout.root / "config.snapshot.json") or {}
+    if snapshot.get("pricing") != cfg["pricing"]:
+        problems.append("pricing differs from the original run")
     changed = code["tree_sha256"] != manifest["code"]["tree_sha256"]
     if changed and not allow_code_change:
         problems.append(
@@ -283,11 +412,12 @@ def resume(
 
 
 def resume_search(
-    layout: C.RunLayout, fresh: Mapping[str, Any], allow_code_change: bool
+    cfg: Mapping[str, Any],
+    layout: C.RunLayout,
+    fresh: Mapping[str, Any],
+    allow_code_change: bool,
 ) -> dict[str, Any]:
-    manifest = C.read_json(layout.manifest)
-    if manifest.get("stage") != fresh["stage"]:
-        raise SystemExit(f"{layout.root} is not a {fresh['stage']} run")
+    manifest = read_manifest(layout, fresh["stage"])
     problems = []
     if manifest["experiment_sha256"] != fresh["experiment_sha256"]:
         problems.append("experiment settings differ from the run's manifest")
@@ -304,7 +434,7 @@ def resume_search(
         != fresh["s1_product"]["corpus_tree_sha256"]
     ):
         problems.append("stage-1 corpus differs from the run's manifest")
-    resume(layout, manifest, fresh["code"], allow_code_change, problems)
+    resume(cfg, layout, manifest, fresh["code"], allow_code_change, problems)
     return manifest
 
 
@@ -351,16 +481,19 @@ def run(
     pending = any(not state["final"] for state in states.values())
     result = "no_endpoint" if pending else "done"
     try:
-        up = servers.ensure(force_gpus=args.force_gpu or ()) if pending else []
-        print(
-            f"endpoints up: {[(ep.name, ep.url, ep.slots) for ep in up]}; "
-            f"down: {[(ep.name, ep.note) for ep in servers.endpoints if not ep.up]}",
-            flush=True,
-        )
-        if up or scheduler.running(states):
-            # A running episode must not be able to list its siblings.
-            folder.chmod(0o311)
-            result = scheduler.run()
+        if pending and layout.stop.exists() and not scheduler.running(states):
+            result = "stopped"
+        elif pending:
+            up = servers.ensure(force_gpus=args.force_gpu or ())
+            print(
+                f"endpoints up: {[(ep.name, ep.url, ep.slots) for ep in up]}; "
+                f"down: {[(ep.name, ep.note) for ep in servers.endpoints if not ep.up]}",
+                flush=True,
+            )
+            if up or servers.restart_after or scheduler.running(states):
+                # A running episode must not be able to list its siblings.
+                folder.chmod(0o311)
+                result = scheduler.run()
     finally:
         still = scheduler.running(scheduler.all_states())
         if not still:
@@ -370,6 +503,9 @@ def run(
         C.append_jsonl(
             layout.progress, {"event": "end", "result": result, "running": len(still)}
         )
+    if result == "stopped" and layout.stop.exists():
+        reason = (C.read_json(layout.stop) or {}).get("reason", "stop requested")
+        print(f"{reason}. Resolve the issue and remove {layout.stop} before resuming.")
     print(f"runner finished: {result}", flush=True)
     return result
 

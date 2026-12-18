@@ -21,7 +21,9 @@ import statistics
 
 import pytest
 
+from scripts.ecc_robocasa import common as C
 from scripts.ecc_robocasa import final_test as FT
+from scripts.ecc_robocasa import scoring
 
 TASKS = [
     ("atomic", "CloseFridge"),
@@ -233,3 +235,19 @@ def test_the_example_config_section_is_valid():
     }
     assert set(section["products"]) <= set(FT.FT_DEFAULTS["products"])
     assert set(section["scheduler"]) <= set(FT.C.DEFAULTS["scheduler"])
+
+
+def test_qwen_only_checks_model_and_counts_requests(tmp_path):
+    worker = {"model": "openai-chat:qwen", "reasoning_effort": "none"}
+    usage = {"worker_calls": 7, "source": "run.log"}
+    C.atomic_write_json(
+        tmp_path / "result.json",
+        {"valid": True, "planner": {"backend": "api", **worker}},
+    )
+    check = FT.alone_evidence(tmp_path, worker, usage, senior=False)
+    assert check["ok"] and check["counts"]["requests"] == 7
+    wrong = FT.alone_evidence(
+        tmp_path, {**worker, "model": "other"}, usage, senior=False
+    )
+    assert not wrong["ok"]
+    assert not scoring.scored({"valid": True})

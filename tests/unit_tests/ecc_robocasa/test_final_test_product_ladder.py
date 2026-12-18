@@ -21,8 +21,10 @@ from pathlib import Path
 
 import pytest
 
+from scripts.ecc_robocasa import common as C
 from scripts.ecc_robocasa import final_test as FT
 from scripts.ecc_robocasa import hybrid_episode as HE
+from scripts.ecc_robocasa import stage2 as S2
 
 #: K=6 also appears at a different position on the default ladder.
 K63 = (
@@ -139,18 +141,23 @@ def test_search_seed_metadata_must_agree(tmp_path):
         FT.read_rules(source, tasks, allow_off_ladder=False)
 
 
-def test_first_valid_success_and_held_out_seed(tmp_path):
-    from scripts.ecc_robocasa import common as C
-    from scripts.ecc_robocasa import hybrid_episode as H
-    from scripts.ecc_robocasa import stage2 as S2
-
-    task = "CloseFridge"
+@pytest.fixture
+def stage(tmp_path):
     cfg = S2.stage2_config(
         C.load_config(Path(S2.__file__).with_name("config.example.toml"))
     )
-    stage = S2.Stage2(
-        cfg, C.RunLayout(tmp_path), [("atomic", task)], {"corpus": str(tmp_path)}
-    )
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    product = {
+        "corpus": str(corpus),
+        "corpus_tree_sha256": C.tree_hash({}),
+        "product_json_sha256": "hash",
+    }
+    return S2.Stage2(cfg, C.RunLayout(tmp_path), [("atomic", "CloseFridge")], product)
+
+
+def test_first_valid_success_and_held_out_seed(stage):
+    task = stage.jobs()[0].task
     assert [(r.plan, r.checkin, r.errors) for r in stage.ladder] == [
         (False, 12, 4),
         (True, 12, 4),
@@ -172,9 +179,30 @@ def test_first_valid_success_and_held_out_seed(tmp_path):
     first["final"]["success"] = True
     assert stage.decision(task, states) == ("first_success", 1)
     assert not stage.eligible(jobs[1], states)
-    expected = H.expected_routing(cfg, stage.ladder[0])
-    assert H.config_row_problems({**expected, "time_replan_s": 5}, expected)
+    expected = HE.expected_routing(stage.cfg, stage.ladder[0])
+    assert HE.config_row_problems({**expected, "time_replan_s": 5}, expected)
     ft = {"arms": {"race": {"rule": "s2"}}}
     job = C.Job("eval", task, "atomic", 11, 0, meta={"arm": "race"})
     with pytest.raises(SystemExit, match="reuse search seed 11"):
         FT.check_search_seeds(ft, {"rules": {task: {"search_seed": 11}}}, [job])
+
+
+def test_invalid_routing_cannot_count_as_a_ladder_success(stage):
+    cfg, layout = stage.cfg, stage.layout
+    pool = C.ServerPool(cfg, layout, {}, lambda e: None)
+    scheduler = S2.LadderScheduler(
+        cfg, layout, stage, pool, infra_retries=0, render_retries=0
+    )
+    job = stage.jobs()[0]
+    out = stage.try_dir(job, 1)
+    # The simulator succeeded, but the routing log is missing.
+    C.atomic_write_json(out / "result.json", {"valid": True, "success": True})
+    state = scheduler.state(job.job_id)
+    state["tries"].append({"dir": str(out), "n": 1})
+    scheduler.finish_try(job.job_id, state, 0)
+
+    record = C.read_json(stage.record_path(job.task, 1))
+    assert record["final_class"] == "infra_exhausted"
+    assert record["valid"] is False and record["success"] is None
+    rule = stage.build_rule(job.task, "fallback_infra_blocked", stage.fallback)
+    assert rule["episodes"] == 0 and rule["launches"] == 1

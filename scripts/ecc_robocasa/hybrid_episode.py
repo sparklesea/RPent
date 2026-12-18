@@ -26,7 +26,6 @@
 from __future__ import annotations
 
 import math
-import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -117,9 +116,7 @@ def model_name(model_id: str) -> str:
     return model_id.split(":", 1)[1] if ":" in model_id else model_id
 
 
-# ---------------------------------------------------------------------------
 # the launcher's environment
-# ---------------------------------------------------------------------------
 
 
 def hybrid_env(
@@ -274,8 +271,9 @@ def check_escalation(
     configs = [r["config"] for r in rows if isinstance(r.get("config"), dict)]
     if configs:
         evidence["config_row"] = configs[0]
-        for config in configs:
-            problems.extend(config_row_problems(config, expected))
+        if len(configs) != 1:
+            problems.append(f"{len(configs)} config rows (one wrapper per episode)")
+        problems.extend(config_row_problems(configs[0], expected))
     elif require_config_row:
         problems.append(
             "escalation.jsonl has no config row (core without the config log?)"
@@ -298,7 +296,10 @@ def check_escalation(
                 )
             continue
         role, request = row.get("role"), row.get("request")
-        if role not in ("worker", "senior") or not isinstance(request, int):
+        if role is None and ("config" in row or "plan_memory_chars" in row):
+            continue
+        if role not in ("worker", "senior") or type(request) is not int or request < 1:
+            problems.append(f"unexpected role {role!r} or request {request!r}")
             continue
         entry = by_request.setdefault(request, {"worker": [], "senior": []})
         entry[role].append(row)
@@ -356,6 +357,14 @@ def check_escalation(
         after_senior = int(any(w.get("counts_toward_checkin") for w in entry["worker"]))
         capped = seniors >= max_share * request
         plain = [w for w in entry["worker"] if not w.get("reason")]
+        after = [w["reason"] for w in entry["worker"] if w.get("reason")]
+        if len(plain) > 1 or len(entry["senior"]) > 1 or len(after) > 1:
+            problems.append(f"duplicate calls at request {request}")
+        if after and (
+            not entry["senior"]
+            or after[0] != f"after_{entry['senior'][0].get('reason')}"
+        ):
+            problems.append(f"unexpected worker handoff at request {request}")
         if entry["senior"]:
             senior = entry["senior"][0]
             reason = senior.get("reason")
@@ -415,9 +424,7 @@ def check_escalation(
     }
 
 
-# ---------------------------------------------------------------------------
 # the episode record
-# ---------------------------------------------------------------------------
 
 
 def transcript_summary(try_dir: Path) -> dict[str, Any]:
@@ -441,23 +448,17 @@ def transcript_summary(try_dir: Path) -> dict[str, Any]:
 
 def episode_record(
     try_dir: Path,
-    pricing: Mapping[str, float],
     check: Mapping[str, Any],
     *,
-    usage: Mapping[str, Any] | None = None,
+    final: Mapping[str, Any],
+    usage: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Outcome, GPT-6 use and cost of one finished launch.
-
-    ``usage`` replaces ``common.episode_usage`` (the final test's GPT-6-alone arms,
-    which write no escalation log, pass their usage priced as the senior's).
-    """
+    """Apply the scheduler's verdict even if the simulator reported success."""
     outcome = C.read_outcome(try_dir)
-    if usage is None:
-        usage = C.episode_usage(try_dir, pricing) if try_dir.exists() else {}
     counts = check.get("counts") or {}
     return {
-        "valid": bool(outcome.get("valid")),
-        "success": bool(outcome.get("success")) if outcome.get("valid") else None,
+        "valid": final["class"] == "valid",
+        "success": bool(final.get("success")) if final["class"] == "valid" else None,
         "termination_reason": outcome.get("termination_reason"),
         "elapsed_s": outcome.get("elapsed_s"),
         **transcript_summary(try_dir),
@@ -492,52 +493,6 @@ def episode_record(
     }
 
 
-def file_tool_audit(
-    try_dir: Path, *, own: Path, memory: Path, code_dir: Path, shared: Sequence[Path]
-) -> dict[str, Any]:
-    """File-tool paths outside the episode's own folder and the memory corpus it reads.
-
-    Reads of the memory corpus go through RoboCasa's evaluation memory manager,
-    which allows only this task's selected files; any other path in ``shared``
-    (other tasks' or rungs' folders, other runs, the cloud corpus) is flagged.
-    """
-    from scripts.ecc_robocasa.stage1 import file_tool_paths
-
-    own_r, memory_r, code_r = (os.path.realpath(p) for p in (own, memory, code_dir))
-    shared_r = [os.path.realpath(p) for p in shared]
-
-    def under(real: str, base: str) -> bool:
-        return real == base or real.startswith(base + os.sep)
-
-    calls = file_tool_paths(try_dir)
-    found: dict[str, set[str]] = {
-        "memory_reads": set(),
-        "cross_reads": set(),
-        "cross_writes": set(),
-        "memory_writes": set(),
-        "code_dir_writes": set(),
-        "outside": set(),
-    }
-    for tool, path in calls:
-        if not path:
-            continue
-        full = path if os.path.isabs(path) else os.path.join(code_r, path)
-        real = os.path.realpath(full)
-        write = tool == "write_text_file"
-        if under(real, own_r):
-            continue
-        if under(real, memory_r):
-            found["memory_writes" if write else "memory_reads"].add(real)
-        elif any(under(real, base) for base in shared_r):
-            found["cross_writes" if write else "cross_reads"].add(real)
-        elif under(real, code_r):
-            if write:
-                found["code_dir_writes"].add(real)
-        else:
-            found["outside"].add(real)
-    return {"calls": len(calls), **{k: sorted(v)[:100] for k, v in found.items()}}
-
-
 def read_config_row(try_dir: Path) -> dict[str, Any] | None:
     rows, _ = read_rows(try_dir / "escalation.jsonl")
     return next((r["config"] for r in rows if isinstance(r.get("config"), dict)), None)
@@ -547,6 +502,25 @@ class RoutingScheduler(C.Scheduler):
     """Check each active routing configuration as soon as the log is available."""
 
     stop_on_mismatch = True
+
+    def check_launch(self, job: C.Job, last: dict[str, Any]) -> None:
+        try:
+            check = self.stage.evidence(job, last["n"], last["usage"])
+        except Exception as exc:  # noqa: BLE001 - unreadable evidence fails the check
+            check = {
+                "ok": False,
+                "problems": [f"evidence check failed: {type(exc).__name__}: {exc}"],
+                "counts": {},
+            }
+        last["evidence"] = check
+        if not check["ok"]:
+            self._mismatch(
+                job.job_id,
+                last,
+                check["problems"],
+                "finished launch",
+                stop=self.stop_on_mismatch,
+            )
 
     def __init__(self, *args: Any, **kwargs: Any):
         super().__init__(*args, **kwargs)

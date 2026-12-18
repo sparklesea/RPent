@@ -32,7 +32,6 @@ import re
 import shutil
 import stat
 import sys
-import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -199,9 +198,7 @@ errors = 4
 """
 
 
-# ---------------------------------------------------------------------------
 # configuration
-# ---------------------------------------------------------------------------
 
 
 def load_config(path: Path | str) -> dict[str, Any]:
@@ -515,9 +512,7 @@ def apply_cli(cfg: Mapping[str, Any], args: argparse.Namespace) -> dict[str, Any
     return cfg
 
 
-# ---------------------------------------------------------------------------
 # inputs: products, rules and read-only snapshots
-# ---------------------------------------------------------------------------
 
 
 #: A stage-2 rung name (``Rule.config_name``), e.g. ``c4_gptplan_K3_N4``.
@@ -871,9 +866,7 @@ def verify_snapshot(layout: C.RunLayout, inputs: Mapping[str, Any]) -> list[str]
     return problems
 
 
-# ---------------------------------------------------------------------------
 # cells, jobs, knobs
-# ---------------------------------------------------------------------------
 
 
 def cell_name(task: str, seed: int, rep: int) -> str:
@@ -1091,9 +1084,7 @@ def cell_env(
     return env
 
 
-# ---------------------------------------------------------------------------
 # evidence and error runs
-# ---------------------------------------------------------------------------
 
 
 def tool_category(content: Any, name: str = "") -> str:
@@ -1139,29 +1130,6 @@ def error_runs(try_dir: Path) -> dict[str, Any] | None:
             best = max(best, run)
         return {"errored_results": errored, "max_run": best}
     return None
-
-
-def qwen_alone_evidence(try_dir: Path) -> dict[str, Any]:
-    """A Qwen-alone launch must not build the escalation wrapper (no escalation.jsonl)."""
-    problems = []
-    if (try_dir / "escalation.jsonl").exists():
-        problems.append(
-            "escalation.jsonl exists, but this arm runs Qwen alone (the launcher kept the senior)"
-        )
-    return {
-        "ok": not problems,
-        "problems": problems,
-        "evidence": {
-            "log": (try_dir / "escalation.jsonl").exists(),
-            "config_row": None,
-        },
-        "counts": {
-            "requests": 0,
-            "senior_calls": 0,
-            "senior_by_reason": dict.fromkeys(HE.SENIOR_REASONS, 0),
-            "errors_trigger": 0,
-        },
-    }
 
 
 def senior_alone_usage(try_dir: Path, pricing: Mapping[str, float]) -> dict[str, Any]:
@@ -1215,74 +1183,60 @@ def senior_alone_usage(try_dir: Path, pricing: Mapping[str, float]) -> dict[str,
     }
 
 
-def senior_alone_evidence(
-    try_dir: Path, knobs: Mapping[str, Any], pricing: Mapping[str, float]
+def alone_evidence(
+    try_dir: Path, model: Mapping[str, Any], usage: Mapping[str, Any], *, senior: bool
 ) -> dict[str, Any]:
-    """A GPT-6-alone launch: no escalation wrapper, RPent ran the senior's model with the image cap.
-
-    With a valid result, ``result.json`` must name the api planner with the
-    senior's model and effort, and ``run.log`` must show the image cap (and, with
-    ``reasoning_ids`` off, the reasoning-id switch) RPent logs when it builds the
-    planner. Every returned request counts as a GPT-6 call (reason ``planner``).
-    """
-    log = try_dir / "escalation.jsonl"
-    problems = []
-    if log.exists():
-        problems.append(
-            "escalation.jsonl exists, but this arm runs GPT-6 alone (the launcher kept the escalation wrapper)"
-        )
-    planner: Mapping[str, Any] = {}
-    if C.read_outcome(try_dir).get("valid"):
-        result = C.read_json(try_dir / "result.json", {}) or {}
-        if isinstance(result.get("planner"), Mapping):
-            planner = result["planner"]
+    """Check the planner identity even when no escalation log is expected."""
+    logged = (try_dir / "escalation.jsonl").exists()
+    label = "GPT-6" if senior else "Qwen"
+    problems = (
+        [f"escalation.jsonl exists, but this arm runs {label} alone"] if logged else []
+    )
+    result = C.read_outcome(try_dir)
+    planner = result.get("planner") or {}
+    if result.get("valid"):
         for key, want in (
             ("backend", "api"),
-            ("model", knobs["model"]),
-            ("reasoning_effort", knobs["reasoning_effort"]),
+            ("model", model["model"]),
+            ("reasoning_effort", model["reasoning_effort"]),
         ):
             if planner.get(key) != want:
                 problems.append(
                     f"result.json planner {key}={planner.get(key)!r}, expected {want!r}"
                 )
+    if senior and result.get("valid"):
         try:
             text = (try_dir / "run.log").read_text(errors="replace")
         except OSError:
             text = ""
-        if IMAGE_CAP_LOG.format(n=knobs["max_images"]) not in text:
+        if IMAGE_CAP_LOG.format(n=model["max_images"]) not in text:
             problems.append(
-                f"run.log does not show the {knobs['max_images']}-image cap (RPENT_MAX_HISTORY_IMAGES)"
+                f"run.log does not show the {model['max_images']}-image cap (RPENT_MAX_HISTORY_IMAGES)"
             )
-        if not knobs["reasoning_ids"] and NO_IDS_LOG not in text:
+        if not model["reasoning_ids"] and NO_IDS_LOG not in text:
             problems.append(
                 "run.log does not show that response item ids are off (RPENT_SEND_REASONING_IDS)"
             )
-    usage = senior_alone_usage(try_dir, pricing)
-    calls = int(usage["senior_calls"])
+    calls = usage.get("senior_calls" if senior else "worker_calls", 0)
+    reasons = dict.fromkeys(HE.SENIOR_REASONS, 0)
+    if senior:
+        reasons["planner"] = calls
     return {
         "ok": not problems,
         "problems": problems,
         "evidence": {
-            "log": log.exists(),
+            "log": logged,
             "config_row": None,
-            "planner": dict(planner),
+            "planner": planner,
             "usage_source": usage["source"],
         },
         "counts": {
             "requests": calls,
-            "senior_calls": calls,
-            "senior_by_reason": {
-                **dict.fromkeys(HE.SENIOR_REASONS, 0),
-                "planner": calls,
-            },
+            "senior_calls": calls if senior else 0,
+            "senior_by_reason": reasons,
             "errors_trigger": 0,
         },
     }
-
-
-def is_alone_usage(usage: Any) -> bool:
-    """Whether a launch's recorded usage was priced as a GPT-6-alone launch."""
-    return isinstance(usage, Mapping) and usage.get("planner") == "gpt6"
 
 
 class FinalTest(C.Stage):
@@ -1329,33 +1283,10 @@ class FinalTest(C.Stage):
         """Whether the job runs GPT-6 alone (its usage is priced as the senior's)."""
         return self.knobs[job_id]["planner"] == "gpt6"
 
-    def try_usage(self, job_id: str, entry: Mapping[str, Any]) -> dict[str, Any] | None:
-        """Usage of one launch: as recorded, except GPT-6-alone launches, priced from their files.
-
-        ``common.Scheduler`` records every launch with ``common.episode_usage``,
-        which prices a launch without an escalation log at the worker's price.
-        """
-        usage = entry.get("usage")
-        if not self.alone(job_id) or is_alone_usage(usage):
-            return usage
-        if not Path(entry["dir"]).exists():
-            return usage
-        return senior_alone_usage(Path(entry["dir"]), self.cfg["pricing"])
-
-    def total_cost(self, states: Mapping[str, Mapping[str, Any]]) -> float:
-        """``common.total_cost`` with GPT-6-alone launches priced as the senior's."""
-        usd = 0.0
-        for job_id, state in states.items():
-            for entry in state["tries"]:
-                usage = self.try_usage(job_id, entry)
-                if (
-                    usage is None
-                    and entry.get("status") in ("launching", "running")
-                    and Path(entry["dir"]).exists()
-                ):
-                    usage = C.episode_usage(Path(entry["dir"]), self.cfg["pricing"])
-                usd += float((usage or {}).get("usd") or 0.0)
-        return usd
+    def usage(self, job_id: str, try_dir: Path) -> dict[str, Any]:
+        if self.alone(job_id):
+            return senior_alone_usage(try_dir, self.cfg["pricing"])
+        return super().usage(job_id, try_dir)
 
     def expected(self, job: C.Job) -> dict[str, Any] | None:
         """What the escalation log must show (``hybrid_episode.expected_routing``); None for Qwen alone."""
@@ -1403,7 +1334,9 @@ class FinalTest(C.Stage):
         ]
         return argv, cell_env(self.cfg, job, n, endpoint, knobs)
 
-    def evidence(self, job: C.Job, n: int) -> dict[str, Any]:
+    def evidence(
+        self, job: C.Job, n: int, usage: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
         """Check launch ``n`` of ``job`` against its arm; the result is kept next to the launch.
 
         As in stage 2: the escalation log (``hybrid_episode.check_escalation``; a
@@ -1412,12 +1345,12 @@ class FinalTest(C.Stage):
         """
         try_dir = self.try_dir(job, n)
         expected = self.expected(job)
-        if self.alone(job.job_id):
-            result = senior_alone_evidence(
-                try_dir, self.knobs[job.job_id], self.cfg["pricing"]
+        if expected is None:
+            senior = self.alone(job.job_id)
+            model = self.knobs[job.job_id] if senior else self.cfg["worker"]
+            result = alone_evidence(
+                try_dir, model, usage or self.usage(job.job_id, try_dir), senior=senior
             )
-        elif expected is None:
-            result = qwen_alone_evidence(try_dir)
         elif self.knobs[job.job_id].get("baseline"):
             outcome = C.read_outcome(try_dir)
             result = BE.check(
@@ -1492,16 +1425,21 @@ class FinalTest(C.Stage):
         valid = final["class"] == "valid"
         check: dict[str, Any] = {}
         if valid:
-            check = C.read_json(
-                self.job_dir(job) / f"try{final['try']}.evidence.json"
-            ) or self.evidence(job, final["try"])
-        usages = [self.try_usage(job.job_id, t) for t in state["tries"]]
+            check = last.get("evidence") or {}
+            if "counts" not in check:
+                check = C.read_json(
+                    self.job_dir(job) / f"try{final['try']}.evidence.json"
+                ) or self.evidence(job, final["try"])
+        usages = [
+            t.get("usage") or self.usage(job.job_id, Path(t["dir"]))
+            for t in state["tries"]
+        ]
         episode = (
             HE.episode_record(
                 try_dir,
-                self.cfg["pricing"],
                 check,
-                usage=usages[final["try"] - 1] if self.alone(job.job_id) else None,
+                final=final,
+                usage=usages[final["try"] - 1],
             )
             if try_dir.exists()
             else {}
@@ -1554,7 +1492,7 @@ class FinalTest(C.Stage):
                 k: memory.get(k)
                 for k in ("audit_status", "selected_files", "read_files")
             },
-            "file_tool_audit": HE.file_tool_audit(
+            "file_tool_audit": S1.file_tool_audit(
                 try_dir,
                 own=self.job_dir(job),
                 memory=Path(knobs["memory_dir"]),
@@ -1569,104 +1507,11 @@ class FinalTest(C.Stage):
 
 
 class FinalScheduler(HE.RoutingScheduler):
-    """``common.Scheduler`` with the routing check of stage 2.
-
-    A running launch's config row is checked as soon as it appears (a wrongly
-    configured launch is stopped at once); every finished launch the runner did
-    not stop is checked in full. A mismatch makes the launch an infrastructure
-    error and writes STOP (``final_test.evidence_policy = "stop"``), so it is
-    relaunched, after the cause is fixed and STOP removed, and never scored.
-    """
-
-    stage: FinalTest
+    """Allow the final test to flag mismatches without stopping the run."""
 
     def __init__(self, *args: Any, **kwargs: Any):
         super().__init__(*args, **kwargs)
         self.stop_on_mismatch = self.cfg["final_test"]["evidence_policy"] == "stop"
-        self._usage_priced = 0.0
-
-    def save(self, state: dict[str, Any]) -> None:
-        """Save a job's state; finished GPT-6-alone launches keep their usage priced as the senior's.
-
-        ``common.Scheduler.finish_try`` records ``common.episode_usage`` (the
-        worker's price for a launch without an escalation log) and saves before it
-        calls ``on_final``, so the state, the record and the cost guard all get the
-        senior's price.
-        """
-        if self.stage.alone(state["job_id"]):
-            for entry in state["tries"]:
-                if entry.get("status") == "done" and not is_alone_usage(
-                    entry.get("usage")
-                ):
-                    usage = self.stage.try_usage(state["job_id"], entry)
-                    if usage is not None:
-                        entry["usage"] = usage
-        super().save(state)
-
-    def _price_running_alone(self) -> None:
-        """Give running GPT-6-alone launches a usage snapshot priced as the senior's.
-
-        The cost guard (``common.total_cost``) prices a running launch from its
-        files at the worker's price unless the launch carries a usage, which it then
-        takes as it is; ``finish_try`` replaces the snapshot when the launch ends.
-        """
-        if time.time() - self._usage_priced < float(self.sched["cost_check_s"]):
-            return
-        self._usage_priced = time.time()
-        for job_id in self.jobs:
-            if not self.stage.alone(job_id):
-                continue
-            state = self.state(job_id)
-            last = state["tries"][-1] if state["tries"] else None
-            if not last or last.get("status") != "running":
-                continue
-            if Path(last["dir"]).exists():
-                last["usage"] = {
-                    **senior_alone_usage(Path(last["dir"]), self.cfg["pricing"]),
-                    "partial": True,
-                }
-                self.save(state)
-
-    def poll(self) -> None:
-        super().poll()
-        self._price_running_alone()
-
-    def finish_try(
-        self, job_id: str, state: dict[str, Any], exit_code: int | None
-    ) -> None:
-        last = state["tries"][-1]
-        try_dir = Path(last["dir"])
-        if try_dir.exists() and not C.killed_marker(try_dir).exists():
-            key = f"{job_id}#{last['n']}"
-            try:  # noise frames first: the base class goes on from this count
-                _, self.render_checked[key] = C.check_render(
-                    try_dir, self.render_checked.get(key, 0)
-                )
-            except ImportError:
-                pass
-            try:
-                check = self.stage.evidence(self.jobs[job_id], last["n"])
-            except Exception as exc:  # noqa: BLE001 - an unreadable log is a mismatch, not a crash
-                check = {
-                    "ok": False,
-                    "problems": [f"evidence check failed: {type(exc).__name__}: {exc}"],
-                    "counts": {},
-                }
-            last["evidence"] = {"ok": check["ok"], "problems": check["problems"][:20]}
-            if not check["ok"]:
-                self._mismatch(
-                    job_id,
-                    last,
-                    check["problems"],
-                    "finished launch",
-                    stop=self.stop_on_mismatch,
-                )
-        super().finish_try(job_id, state, exit_code)
-
-
-# ---------------------------------------------------------------------------
-# reading a run
-# ---------------------------------------------------------------------------
 
 
 def make_manifest(
@@ -1677,21 +1522,13 @@ def make_manifest(
     inputs: Mapping[str, Any],
     knobs: Mapping[str, Any],
 ) -> dict[str, Any]:
-    code = C.code_identity(cfg["paths"]["code_dir"])
     ft = cfg["final_test"]
+    settings = experiment(cfg)
     return {
-        "schema": "rc-ecc-run/1",
-        "stage": STAGE,
-        "run_id": run_id,
-        "created_at": C.now_iso(),
-        "config_path": cfg["_path"],
-        "config_sha256": C.config_hash(cfg),
-        "experiment": experiment(cfg),
-        "experiment_sha256": C.canonical_hash(experiment(cfg)),
+        **runner.new_manifest(cfg, run_id, STAGE, C.canonical_hash(settings)),
+        "experiment": settings,
         "knobs_sha256": C.canonical_hash(knobs),
         "inputs_tree_sha256": inputs.get("tree_sha256"),
-        "code": code,
-        "split": SPLIT,
         "run_arms": ft["run_arms"],
         "arms": {a: ft["arms"][a] for a in ft["run_arms"]},
         "seeds": ft["seeds"],
@@ -1711,15 +1548,6 @@ def make_manifest(
             for j in jobs
         ],
         "launcher": cell_argv(cfg),
-        "endpoints": cfg["endpoints"],
-        "scheduler": cfg["scheduler"],
-        "history": [
-            {
-                "at": C.now_iso(),
-                "event": "created",
-                "code_tree_sha256": code["tree_sha256"],
-            }
-        ],
     }
 
 
@@ -1732,11 +1560,7 @@ def load_run(
     ``experiment``); the config supplies the machine values, guards and endpoints.
     """
     layout = runner.run_layout(cfg, args)
-    manifest = C.read_json(layout.manifest)
-    if manifest is None:
-        raise SystemExit(f"no run at {layout.root}")
-    if manifest.get("stage") != STAGE:
-        raise SystemExit(f"{layout.root} is a {manifest.get('stage')} run, not {STAGE}")
+    manifest = runner.read_manifest(layout, STAGE)
     inputs = C.read_json(inputs_record(layout))
     if inputs is None:
         raise SystemExit(f"{layout.root}: inputs.json is missing")
@@ -1766,9 +1590,7 @@ def episode_records(layout: C.RunLayout, stage: FinalTest) -> list[dict[str, Any
     return out
 
 
-# ---------------------------------------------------------------------------
 # commands
-# ---------------------------------------------------------------------------
 
 
 def _probe_inputs(inputs: Mapping[str, Any]) -> dict[str, Any]:
@@ -1796,16 +1618,8 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
     run_cfg = stage_cfg(apply_cli(cfg, args))
     ft = run_cfg["final_test"]
     tasks, arms = run_tasks(run_cfg), ft["run_arms"]
-    print(
-        f"RC-ECC final test plan (dry run; add --go to launch)\n  config   {run_cfg['_path']}"
-    )
-    print(
-        f"  config sha256 {C.config_hash(run_cfg)[:16]}  experiment sha256 {C.canonical_hash(experiment(run_cfg))[:16]}"
-    )
-    code = C.code_identity(run_cfg["paths"]["code_dir"])
-    print(
-        f"  code     {run_cfg['paths']['code_dir']}  commit {code['commit']} ({code['commit_source']})  "
-        f"tree {code['tree_sha256'][:16]} ({code['files']} files)"
+    runner.print_plan_header(
+        run_cfg, "final test", C.canonical_hash(experiment(run_cfg))
     )
     inputs = read_inputs(run_cfg, arms, tasks)
     for label, info in inputs["memory"].items():
@@ -1863,13 +1677,7 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
         except Exception as exc:  # noqa: BLE001 - dry run reports and goes on
             supported = f"not checked ({type(exc).__name__})"
         print(f"  config row required; this code writes it: {supported}")
-    if args.run_id or getattr(args, "run_root", None):
-        layout = runner.run_layout(run_cfg, args)
-        print(
-            f"  run root {layout.root} ({'exists: --go resumes it' if layout.manifest.exists() else 'new'})"
-        )
-    else:
-        layout = C.RunLayout(Path(run_cfg["paths"]["runs_dir"]) / "<run-id>")
+    layout = runner.preview_layout(run_cfg, args)
     stage = FinalTest(run_cfg, layout, jobs, _probe_inputs(inputs))
     runner.print_launch(run_cfg, stage, jobs[0])
     for arm in base_arms:
@@ -1965,7 +1773,7 @@ def cmd_run(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
         problems += verify_snapshot(layout, stage.inputs)
         if not problems:
             check_search_seeds(ft, stage.inputs, stage.jobs())
-        runner.resume(layout, manifest, code, args.allow_code_change, problems)
+        runner.resume(run_cfg, layout, manifest, code, args.allow_code_change, problems)
     else:
         tasks, arms = run_tasks(run_cfg), ft["run_arms"]
         origins = runner.checked_origins(run_cfg)

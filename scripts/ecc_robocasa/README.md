@@ -66,7 +66,9 @@ python "$d/stage1.py" verify "$RUNS/s1_full/product"
 
 Stage 1 explores seed 0 with Qwen. A solved task replaces its cloud memory
 only when the audit and recipe are available. Other tasks retain their
-original memory. The runner freezes the assembled corpus when it finishes.
+original memory. The runner assembles and freezes the corpus after the last
+task. To check a partial run, use `python "$d/stage1.py" assemble --run-id s1_full`.
+Add `--out` with a new directory to keep a copy.
 
 ```bash
 python "$d/stage2.py" plan --run-id s2_full
@@ -85,8 +87,11 @@ python "$d/final_test.py" run --run-id eval --go
 python "$d/final_test.py" score --run-id eval --json "$RUNS/eval/score.json"
 ```
 
-To resume, repeat the same run command with unchanged inputs. Use a new
-run ID for a new experiment. Scoring also works on partial runs. Before
+To resume, repeat the run command with the same inputs and token prices.
+If the run directory contains `STOP`, read the reason and resolve it before
+removing the file. Use a new run ID for a new experiment.
+
+Scoring also works on partial runs. Before
 reporting results, check that `episodes_final == episodes_total` and inspect
 each arm's `invalid`, `evidence_mismatch` and `scored` counts.
 

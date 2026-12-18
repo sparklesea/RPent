@@ -32,11 +32,11 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
-import os
 import re
 import shutil
 import stat
 import sys
+import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -57,9 +57,7 @@ def cell_tag(task: str, seed: int) -> str:
     return f"{task}_{SPLIT}_s{seed}"
 
 
-# ---------------------------------------------------------------------------
 # environment for episodes and servers
-# ---------------------------------------------------------------------------
 
 
 def episode_env(
@@ -83,9 +81,7 @@ def episode_env(
     return env
 
 
-# ---------------------------------------------------------------------------
 # staging corpora
-# ---------------------------------------------------------------------------
 
 
 def staging_files(cloud: Path, task: str) -> list[str]:
@@ -126,9 +122,7 @@ def build_staging(cloud: Path, task: str, dest: Path, tag: str) -> list[str]:
     return names
 
 
-# ---------------------------------------------------------------------------
 # reading an exploration cell
-# ---------------------------------------------------------------------------
 
 
 def explore_stats(try_dir: Path) -> dict[str, Any]:
@@ -221,44 +215,42 @@ def file_tool_paths(try_dir: Path) -> list[tuple[str, str]]:
 
 
 def file_tool_audit(
-    try_dir: Path, *, own: Path, code_dir: Path, shared: list[Path]
+    try_dir: Path,
+    *,
+    own: Path,
+    code_dir: Path,
+    shared: list[Path],
+    memory: Path | None = None,
 ) -> dict[str, Any]:
-    """File-tool paths outside the task's own folder.
-
-    RPent's file tools allow any path outside ``<repo_root>/memory``; relative
-    paths resolve against the code directory. ``cross_task_reads`` and
-    ``cross_task_writes`` are paths in another task's folder, the cloud corpus
-    or the runs directory; ``code_dir_writes`` are writes into the code
-    checkout; ``outside`` is every other path.
-    """
-    own_r, code_r = os.path.realpath(own), os.path.realpath(code_dir)
-    shared_r = [os.path.realpath(p) for p in shared]
-
-    def under(real: str, base: str) -> bool:
-        return real == base or real.startswith(base + os.sep)
-
-    calls = file_tool_paths(try_dir)
-    found: dict[str, set[str]] = {
-        "cross_task_reads": set(),
-        "cross_task_writes": set(),
+    """Resolve file-tool paths against the checkout, separating evaluation memory from other tasks."""
+    own, code_dir = own.resolve(), code_dir.resolve()
+    shared = [p.resolve() for p in shared]
+    cross = "cross_task" if memory is None else "cross"
+    found = {
+        f"{cross}_reads": set(),
+        f"{cross}_writes": set(),
         "code_dir_writes": set(),
         "outside": set(),
     }
+    if memory is not None:
+        memory = memory.resolve()
+        found.update(memory_reads=set(), memory_writes=set())
+    calls = file_tool_paths(try_dir)
     for tool, path in calls:
         if not path:
             continue
-        full = path if os.path.isabs(path) else os.path.join(code_r, path)
-        real = os.path.realpath(full)
-        write = tool == "write_text_file"
-        if under(real, own_r):
+        real = (code_dir / path).resolve()
+        action = "writes" if tool == "write_text_file" else "reads"
+        if real.is_relative_to(own):
             continue
-        if any(under(real, base) for base in shared_r):
-            found["cross_task_writes" if write else "cross_task_reads"].add(real)
-        elif under(real, code_r):
-            if write:
-                found["code_dir_writes"].add(real)
-        else:
-            found["outside"].add(real)
+        if memory is not None and real.is_relative_to(memory):
+            found[f"memory_{action}"].add(str(real))
+        elif any(real.is_relative_to(base) for base in shared):
+            found[f"{cross}_{action}"].add(str(real))
+        elif not real.is_relative_to(code_dir):
+            found["outside"].add(str(real))
+        elif action == "writes":
+            found["code_dir_writes"].add(str(real))
     return {"calls": len(calls), **{k: sorted(v)[:100] for k, v in found.items()}}
 
 
@@ -334,9 +326,7 @@ def inbox_drafts(inbox: Path, task: str) -> dict[str, Any]:
     return out
 
 
-# ---------------------------------------------------------------------------
 # publishing (the RoboCasa replace rule lives in robots/robocasa/memory.py)
-# ---------------------------------------------------------------------------
 
 DEFAULT_PUBLISH = "robots.robocasa.memory:publish_exploration_cell"
 
@@ -389,9 +379,7 @@ def validate_corpus(corpus: Path, tasks: list[tuple[str, str]]) -> dict[str, Any
     return {"tasks_loaded": len(per_task), "errors": errors, "selected": per_task}
 
 
-# ---------------------------------------------------------------------------
 # the stage
-# ---------------------------------------------------------------------------
 
 
 class Stage1(C.Stage):
@@ -457,12 +445,7 @@ class Stage1(C.Stage):
         return self.layout.task_dir(task) / "record.json"
 
     def on_final(self, job: C.Job, state: dict[str, Any]) -> None:
-        """Capture the task's record and product, then check that the corpus still assembles.
-
-        Errors are logged, not raised: running cells must not lose their runner.
-        A missing record is captured again by the next runner; freeze refuses
-        until every task has one.
-        """
+        """Capture this task only. Resume retries missing records before freeze."""
         if self.record_path(job.task).exists():
             return
         try:
@@ -486,32 +469,6 @@ class Stage1(C.Stage):
                 "publish": record["publish"]["mode"],
             },
         )
-        try:
-            summary = assemble(self, None, require_all=False)
-            check = {
-                k: summary[k]
-                for k in (
-                    "publish_impl",
-                    "replaced",
-                    "kept_cloud",
-                    "no_valid_result",
-                    "not_final",
-                )
-            }
-            check["errors"] = summary["validation"]["errors"]
-            C.atomic_write_json(
-                self.layout.root / "corpus_check.json", {"at": C.now_iso(), **check}
-            )
-            if check["errors"]:
-                C.append_jsonl(
-                    self.layout.progress,
-                    {"event": "corpus_check_failed", "errors": check["errors"]},
-                )
-        except Exception as exc:  # noqa: BLE001 - surfaced in progress.jsonl and at freeze
-            C.append_jsonl(
-                self.layout.progress,
-                {"event": "assemble_error", "error": f"{type(exc).__name__}: {exc}"},
-            )
 
     def capture(self, job: C.Job, state: dict[str, Any]) -> dict[str, Any]:
         """The task's record and its immutable product folder (``tasks/<Task>/product``)."""
@@ -623,32 +580,47 @@ class Stage1(C.Stage):
         }
 
 
-# ---------------------------------------------------------------------------
 # assembly, freeze, verify
-# ---------------------------------------------------------------------------
 
 
 def assemble(stage: Stage1, dest: Path | None, *, require_all: bool) -> dict[str, Any]:
-    """A fresh copy of the cloud corpus, then every task's cell published in Target50 order.
+    """Build from a fresh cloud copy. Only publish into a new directory."""
+    parent = dest.parent if dest is not None else stage.layout.root / ".corpus_check"
+    if parent.resolve().is_relative_to(stage.cloud.resolve()):
+        raise SystemExit("choose an output outside the cloud corpus")
+    if dest is not None:
+        report = dest.with_name(dest.name + ".assembly.json")
+        for path in (dest, report):
+            if path.exists() or path.is_symlink():
+                raise SystemExit(f"output already exists: {path}")
+    parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=parent) as work:
+        tmp = Path(work) / "corpus"
+        shutil.copytree(stage.cloud, tmp)
+        summary = _publish(stage, tmp, require_all)
+        if dest is not None:
+            tmp.rename(dest)
+            C.atomic_write_json(report, summary)
+    check = {
+        k: summary[k]
+        for k in (
+            "publish_impl",
+            "replaced",
+            "kept_cloud",
+            "no_valid_result",
+            "not_final",
+        )
+    }
+    C.atomic_write_json(
+        stage.layout.root / "corpus_check.json",
+        {"at": C.now_iso(), **check, "errors": summary["validation"]["errors"]},
+    )
+    return summary
 
-    The order is fixed so that global drafts with the same id merge the same
-    way however the cells finished. Tasks without a valid result add nothing.
-    With ``dest`` None the corpus is only validated, in a temporary folder
-    under the run root that is removed again, so running cells find no
-    published memory of other tasks.
-    """
+
+def _publish(stage: Stage1, tmp: Path, require_all: bool) -> dict[str, Any]:
+    """Target50 order makes merges of global drafts independent of completion order."""
     impl_name, impl = resolve_publish(stage.cfg["stage1"]["publish_impl"])
-    keep = dest is not None
-    if (
-        dest is None
-    ):  # one folder per process: the runner and an operator may check at once
-        dest = stage.layout.root / ".corpus_check" / str(os.getpid()) / "corpus"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(dest.name + ".tmp")
-    if tmp.exists():
-        _make_writable(tmp)
-        shutil.rmtree(tmp)
-    shutil.copytree(stage.cloud, tmp, symlinks=False)
     published, missing, skipped, mismatched = {}, [], [], []
     for _, task in stage.tasks:
         record = C.read_json(stage.record_path(task))
@@ -674,8 +646,6 @@ def assemble(stage: Stage1, dest: Path | None, *, require_all: bool) -> dict[str
                 {"task": task, "expected": expected, "got": result.get("task_memory")}
             )
     if require_all and missing:
-        _make_writable(tmp)
-        shutil.rmtree(tmp)
         raise SystemExit(
             f"cannot freeze: {len(missing)} task(s) have no record (not final, or the capture "
             f"failed: see capture_error in progress.jsonl): {', '.join(missing)}"
@@ -698,7 +668,7 @@ def assemble(stage: Stage1, dest: Path | None, *, require_all: bool) -> dict[str
             validation["errors"].setdefault(task, []).append(
                 "kept task does not load the cloud pair alone"
             )
-    summary = {
+    return {
         "publish_impl": impl_name,
         "replaced": sorted(
             t for t, r in published.items() if r.get("task_memory") == "replaced"
@@ -711,16 +681,6 @@ def assemble(stage: Stage1, dest: Path | None, *, require_all: bool) -> dict[str
         "merge_results": published,
         "validation": validation,
     }
-    if not keep:
-        _make_writable(dest.parent)
-        shutil.rmtree(dest.parent)
-        return summary
-    C.atomic_write_json(dest.with_name(dest.name + ".assembly.json"), summary)
-    if dest.exists():
-        _make_writable(dest)
-        shutil.rmtree(dest)
-    tmp.rename(dest)
-    return summary
 
 
 def _make_writable(root: Path) -> None:
@@ -832,44 +792,9 @@ def freeze(
 
 
 def verify(product: Path) -> dict[str, Any]:
-    """Recompute the product's hashes."""
-    doc = C.read_json(product / "PRODUCT.json")
-    if not doc or doc.get("schema") != PRODUCT_SCHEMA:
-        return {"ok": False, "error": "no PRODUCT.json with the stage-1 schema"}
-    files = C.tree_files(product / doc["corpus"])
-    problems = []
-    if C.tree_hash(files) != doc["corpus_tree_sha256"]:
-        changed = sorted(set(files.items()) ^ set(doc["files"].items()))
-        problems.append(
-            f"corpus hash mismatch ({len(changed)} differing entries, e.g. {changed[:3]})"
-        )
-    frozen = (
-        (product / "FROZEN").read_text().strip()
-        if (product / "FROZEN").exists()
-        else None
+    return runner.verify_product(
+        product, PRODUCT_SCHEMA, tree="corpus", index="PRODUCT.json", records="tasks"
     )
-    if frozen != doc["corpus_tree_sha256"]:
-        problems.append("FROZEN marker missing or different")
-    if C.sha256_file(product / "tasks.json") != doc["tasks_json_sha256"]:
-        problems.append("tasks.json changed")
-    writable = [
-        p
-        for p in (product / doc["corpus"]).rglob("*")
-        if p.stat().st_mode & stat.S_IWUSR
-    ]
-    if writable:
-        problems.append(f"{len(writable)} corpus entries are writable")
-    return {
-        "ok": not problems,
-        "problems": problems,
-        "corpus_tree_sha256": doc["corpus_tree_sha256"],
-        "files": len(files),
-    }
-
-
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
 
 
 def budget(cfg: Mapping[str, Any]) -> dict[str, Any]:
@@ -907,19 +832,10 @@ def corpus_summary(cloud: Path) -> dict[str, Any]:
 def make_manifest(
     cfg: Mapping[str, Any], run_id: str, tasks: list[tuple[str, str]]
 ) -> dict[str, Any]:
-    code = C.code_identity(cfg["paths"]["code_dir"])
     return {
-        "schema": "rc-ecc-run/1",
-        "stage": "s1",
-        "run_id": run_id,
-        "created_at": C.now_iso(),
-        "config_path": cfg["_path"],
-        "config_sha256": C.config_hash(cfg),
-        "experiment_sha256": C.experiment_hash(cfg),
-        "code": code,
+        **runner.new_manifest(cfg, run_id, "s1", C.experiment_hash(cfg)),
         "cloud_corpus": corpus_summary(Path(cfg["paths"]["cloud_corpus"])),
         "seed": cfg["stage1"]["seed"],
-        "split": SPLIT,
         "budget": budget(cfg),
         "tasks": [
             {"split": s, "task": t, "cell_tag": cell_tag(t, cfg["stage1"]["seed"])}
@@ -927,15 +843,6 @@ def make_manifest(
         ],
         "worker": cfg["worker"],
         "episode": cfg["episode"],
-        "endpoints": cfg["endpoints"],
-        "scheduler": cfg["scheduler"],
-        "history": [
-            {
-                "at": C.now_iso(),
-                "event": "created",
-                "code_tree_sha256": code["tree_sha256"],
-            }
-        ],
     }
 
 
@@ -944,27 +851,11 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
     C.require(cfg, "paths.code_dir", "paths.cloud_corpus", "paths.runs_dir")
     tasks, _ = runner.select_tasks(cfg, args, "stage1")
     s1 = cfg["stage1"]
-    print(
-        f"RC-ECC stage 1 plan (dry run; add --go to launch)\n  config   {cfg['_path']}"
-    )
-    print(
-        f"  config sha256 {C.config_hash(cfg)[:16]}  experiment sha256 {C.experiment_hash(cfg)[:16]}"
-    )
-    code = C.code_identity(cfg["paths"]["code_dir"])
-    print(
-        f"  code     {cfg['paths']['code_dir']}  commit {code['commit']} ({code['commit_source']})  "
-        f"tree {code['tree_sha256'][:16]} ({code['files']} files)"
-    )
+    runner.print_plan_header(cfg, "stage 1", C.experiment_hash(cfg))
     corpus = corpus_summary(Path(cfg["paths"]["cloud_corpus"]))
     print(
         f"  cloud corpus {corpus['path']}  {corpus['files']} files, {corpus['pairs']} pairs, "
         f"{corpus['task_notes']} task notes, global {corpus['global']}  tree {corpus['tree_sha256'][:16]}"
-    )
-    by_split = {}
-    for split, _ in tasks:
-        by_split[split] = by_split.get(split, 0) + 1
-    print(
-        f"  tasks    {len(tasks)} ({', '.join(f'{k} {v}' for k, v in by_split.items())}); seed {s1['seed']}, split {SPLIT}"
     )
     print(
         f"  budget   {s1['sessions']} sessions x {s1['attempts_per_session']} attempts, {s1['session_timeout_s']} s per session "
@@ -973,29 +864,8 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
     print(
         f"  retries  infra {s1['infra_retries']}, render {s1['render_retries']} per task (never counted as task failures)"
     )
-    layout = (
-        runner.run_layout(cfg, args)
-        if (args.run_id or getattr(args, "run_root", None))
-        else None
-    )
-    if layout:
-        state = (
-            "exists: --go resumes it"
-            if layout.manifest.exists()
-            else "new: --go creates it"
-        )
-        print(f"  run root {layout.root} ({state})")
-    sched = cfg["scheduler"]
-    ceiling = C.launch_ceiling(
-        sched, len(tasks), len(tasks), s1["infra_retries"], s1["render_retries"]
-    )
-    runner.print_resources(cfg, args, ceiling)
-    if tasks:
-        split, task = tasks[0]
-        job = C.Job(job_id=task, task=task, split=split, seed=s1["seed"], order=0)
-        layout = layout or C.RunLayout(Path(cfg["paths"]["runs_dir"]) / "<run-id>")
-        stage = Stage1(cfg, layout, tasks, tasks)
-        runner.print_launch(cfg, stage, job)
+    stage = Stage1(cfg, runner.preview_layout(cfg, args), tasks, tasks)
+    runner.print_search_plan(stage, args, s1)
     return 0
 
 
@@ -1009,7 +879,7 @@ def cmd_run(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     lock = C.acquire_lock(layout)  # noqa: F841 - held for the process lifetime
     stage = Stage1(cfg, layout, tasks, all_tasks)
     if layout.manifest.exists():
-        manifest = runner.resume_search(layout, fresh, args.allow_code_change)
+        manifest = runner.resume_search(cfg, layout, fresh, args.allow_code_change)
     else:
         fresh.update(runner.checked_origins(cfg))
         for _, task in tasks:
@@ -1021,7 +891,7 @@ def cmd_run(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         manifest = fresh
     result = runner.run(stage, args, cfg["stage1"])
     if result == "done" and not args.no_freeze:
-        print(json.dumps(freeze(stage, manifest), indent=2), flush=True)
+        return runner.report_product(freeze(stage, manifest))
     return 0 if result in ("done", "stopped") else 1
 
 
@@ -1029,9 +899,12 @@ def load_stage(
     cfg: dict[str, Any], args: argparse.Namespace
 ) -> tuple[C.RunLayout, dict[str, Any], Stage1]:
     layout = runner.run_layout(cfg, args)
-    manifest = C.read_json(layout.manifest)
-    if manifest is None:
-        raise SystemExit(f"no run at {layout.root}")
+    manifest = runner.read_manifest(layout, "s1")
+    if (
+        args.cmd in ("assemble", "freeze")
+        and C.experiment_hash(cfg) != manifest["experiment_sha256"]
+    ):
+        raise SystemExit("experiment settings differ from the run's manifest")
     all_tasks = C.load_target50(cfg["paths"]["code_dir"])
     tasks = [(t["split"], t["task"]) for t in manifest["tasks"]]
     return layout, manifest, Stage1(cfg, layout, tasks, all_tasks)
@@ -1066,7 +939,7 @@ def cmd_status(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         extra.append(
             f"product: frozen, corpus sha256 {frozen.read_text().strip()[:16]}"
         )
-    cost = C.total_cost(states, cfg["pricing"])
+    cost = stage.total_cost(states)
     print(
         C.format_status(
             f"RC-ECC S1 {manifest['run_id']}", states, cost_usd=cost, extra_lines=extra
@@ -1102,7 +975,7 @@ def cmd_assemble(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     outside the runs directory while cells run.
     """
     _, _, stage = load_stage(cfg, args)
-    out = Path(args.out).resolve() if args.out else None
+    out = Path(args.out).absolute() if args.out else None
     summary = assemble(stage, out, require_all=False)
     print(
         json.dumps(
@@ -1113,18 +986,12 @@ def cmd_assemble(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 
 
 def cmd_freeze(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-    _, manifest, stage = load_stage(cfg, args)
-    result = freeze(
-        stage, manifest, allow_cross_task_writes=args.allow_cross_task_writes
-    )
-    print(json.dumps(result, indent=2))
-    return 0
-
-
-def cmd_verify(args: argparse.Namespace) -> int:
-    result = verify(Path(args.product).resolve())
-    print(json.dumps(result, indent=2))
-    return 0 if result["ok"] else 1
+    layout, manifest, stage = load_stage(cfg, args)
+    with C.acquire_lock(layout):
+        result = freeze(
+            stage, manifest, allow_cross_task_writes=args.allow_cross_task_writes
+        )
+    return runner.report_product(result)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1136,7 +1003,7 @@ def main(argv: list[str] | None = None) -> int:
     runner.common_args(p)
     p.add_argument(
         "--out",
-        help="keep the assembled corpus in this folder (default: validate only)",
+        help="write the assembled corpus to a new folder (default: validate only)",
     )
     p = sub.add_parser("freeze", help="freeze the stage-1 product (all tasks final)")
     runner.common_args(p)
@@ -1149,7 +1016,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("product")
     args = runner.parse_args(ap, argv)
     if args.cmd == "verify":
-        return cmd_verify(args)
+        return runner.report_product(verify(Path(args.product).resolve()))
     cfg = C.load_config(C.config_path(args.config))
     return {
         "run": cmd_run,
