@@ -1,0 +1,677 @@
+#!/usr/bin/env python3
+# Copyright 2026 The RPent Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Sample five distinct rules from the eleven non-fallback combinations.
+
+Each task uses its own deterministic shuffle. Stop at the first success,
+reserving the sixth attempt for GPT planning with K=4 and N=2.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import subprocess
+import sys
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+RUNNER = Path(__file__).resolve().parent / "run_ecc_stage2_episode.sh"
+WORKER_MODEL = "openai-chat:qwen3.6-27b"
+SENIOR_MODEL = "openai:gpt-6-astra"
+
+CONFIGS = [
+    (gpt_plan, checkin, errors)
+    for checkin in (8, 4)
+    for gpt_plan in (False, True)
+    for errors in (4, 3, 2)
+]
+FALLBACK_CONFIG = (True, 4, 2)
+RANDOM_CONFIG_COUNT = 5
+MAX_CONFIGS = RANDOM_CONFIG_COUNT + 1
+
+GROUP_RATIO = 2.38
+INPUT_USD_PER_M = 10.0 * GROUP_RATIO
+OUTPUT_USD_PER_M = 50.0 * GROUP_RATIO
+CACHED_INPUT_USD_PER_M = 1.0 * GROUP_RATIO
+CACHE_WRITE_USD_PER_M = 12.5 * GROUP_RATIO
+LONG_CONTEXT_THRESHOLD = 272001
+LONG_INPUT_USD_PER_M = 20.0 * GROUP_RATIO
+LONG_OUTPUT_USD_PER_M = 75.0 * GROUP_RATIO
+LONG_CACHED_INPUT_USD_PER_M = 2.0 * GROUP_RATIO
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from twin_runtime import (  # noqa: E402
+    config_record,
+    load_tasks,
+    parse_search_args,
+    search_episode,
+    search_settings,
+    senior_calls,
+    start_shared_vla,
+    stop_shared_vla,
+    sum_known,
+    utc_now,
+    validate_memory,
+    write_json,
+)
+
+
+def config_name(config: tuple[bool, int, int]) -> str:
+    """Return the canonical name used by rules and evaluators."""
+    gpt_plan, checkin, errors = config
+    return f"{'gptplan' if gpt_plan else 'qwenplan'}_K{checkin}_N{errors}"
+
+
+def task_random_seed(random_seed: int, task: dict[str, Any]) -> str:
+    """Derive a stable RNG seed that is independent for every task."""
+    return f"ecc-stage2-random:{random_seed}:{task['task_name']}:{task['seed']}"
+
+
+def random_search_order(
+    random_seed: int, task: dict[str, Any]
+) -> tuple[list[tuple[bool, int, int]], str]:
+    """Sample five non-fallback configs and append the fixed fallback."""
+    seed_text = task_random_seed(random_seed, task)
+    rng = random.Random(seed_text)
+    pool = [config for config in CONFIGS if config != FALLBACK_CONFIG]
+    sampled = rng.sample(pool, RANDOM_CONFIG_COUNT)
+    return [*sampled, FALLBACK_CONFIG], seed_text
+
+
+def gpt_cost_usd(
+    input_tokens: int,
+    cached_input_tokens: int,
+    output_tokens: int,
+    cache_write_tokens: int = 0,
+) -> float:
+    """Price one request with the SoruxGPT GPT-6 group ratio."""
+    cached_input_tokens = min(cached_input_tokens, input_tokens)
+    if input_tokens > LONG_CONTEXT_THRESHOLD:
+        input_rate = LONG_INPUT_USD_PER_M
+        output_rate = LONG_OUTPUT_USD_PER_M
+        cached_rate = LONG_CACHED_INPUT_USD_PER_M
+    else:
+        input_rate = INPUT_USD_PER_M
+        output_rate = OUTPUT_USD_PER_M
+        cached_rate = CACHED_INPUT_USD_PER_M
+    uncached_input_tokens = input_tokens - cached_input_tokens
+    return (
+        uncached_input_tokens * input_rate
+        + cached_input_tokens * cached_rate
+        + cache_write_tokens * CACHE_WRITE_USD_PER_M
+        + output_tokens * output_rate
+    ) / 1_000_000
+
+
+def gpt_usage(output_dir: Path) -> dict:
+    input_tokens = 0
+    cached_input_tokens = 0
+    output_tokens = 0
+    cost = 0.0
+    calls, complete = senior_calls(output_dir / "escalation.jsonl")
+    if not complete or any(
+        None
+        in (r.get("input_tokens"), r.get("cached_input_tokens"), r.get("output_tokens"))
+        for r in calls
+    ):
+        return {"provider_cost_usd": None}
+    for record in calls:
+        prompt = int(record.get("input_tokens") or 0)
+        cached = int(record.get("cached_input_tokens") or 0)
+        completion = int(record.get("output_tokens") or 0)
+        input_tokens += prompt
+        cached_input_tokens += cached
+        output_tokens += completion
+        cost += gpt_cost_usd(prompt, cached, completion)
+
+    return {
+        "gpt_input_tokens": input_tokens,
+        "gpt_cached_input_tokens": cached_input_tokens,
+        "gpt_output_tokens": output_tokens,
+        "provider_cost_usd": cost,
+    }
+
+
+def run_episode(
+    task: dict[str, Any],
+    config: tuple[bool, int, int],
+    *,
+    output_dir: Path,
+    memory_dir: Path,
+    gpu: str,
+    settings: dict[str, Any],
+    position: int,
+    search_order: list[str],
+    rng_seed: str,
+) -> dict[str, Any]:
+    """Run one configuration for one task, reusing a completed result."""
+    return search_episode(
+        RUNNER,
+        output_dir,
+        task,
+        config,
+        memory_dir,
+        gpu,
+        settings,
+        phase="ecc-stage2-random-search",
+        config_name=config_name(config),
+        sample_position=position,
+        is_fallback_position=config == FALLBACK_CONFIG,
+        random_seed=settings["random_seed"],
+        task_random_seed=rng_seed,
+        search_order=search_order,
+        pricing=gpt_usage,
+    )
+
+
+def rule_matches(existing: dict[str, Any], settings: dict[str, Any]) -> bool:
+    """Return whether an existing rule belongs to this ablation run."""
+    return (
+        existing.get("algorithm") == "random5_plus_fallback"
+        and existing.get("random_seed") == settings["random_seed"]
+        and existing.get("worker_model") == settings["model"]
+        and existing.get("routing", settings["routing"]) == settings["routing"]
+        and existing.get("task") in settings["seeds"]
+        and existing.get("search_seed") == settings["seeds"][existing["task"]]
+    )
+
+
+def search_task(
+    task: dict[str, Any],
+    *,
+    run_dir: Path,
+    rules_dir: Path,
+    memory_dir: Path,
+    gpu: str,
+    settings: dict[str, Any],
+) -> dict[str, Any]:
+    """Search one task with five random configs followed by the fallback."""
+    task_name = task["task_name"]
+    rule_path = rules_dir / f"{task_name}.json"
+    if rule_path.exists():
+        existing = json.loads(rule_path.read_text(encoding="utf-8"))
+        if rule_matches(existing, settings):
+            return existing
+        raise ValueError(
+            f"Incompatible rule in {rule_path}. Use a separate rules directory."
+        )
+
+    order, rng_seed = random_search_order(settings["random_seed"], task)
+    order_names = [config_name(config) for config in order]
+    task_dir = run_dir / f"{task_name}_s{task['seed']}"
+    history: list[dict[str, Any]] = []
+    for position, config in enumerate(order, start=1):
+        output_dir = (
+            task_dir
+            / f"rs{settings['random_seed']}_s{position:02d}_{config_name(config)}"
+        )
+        result = run_episode(
+            task,
+            config,
+            output_dir=output_dir,
+            memory_dir=memory_dir,
+            gpu=gpu,
+            settings=settings,
+            position=position,
+            search_order=order_names,
+            rng_seed=rng_seed,
+        )
+        if result["environment_success"] is None:
+            raise RuntimeError(
+                f"No environment result in {output_dir}. Check stdout.log before resuming."
+            )
+        history.append(
+            {
+                "config": config_name(config),
+                **config_record(config),
+                "sample_position": position,
+                "sampled": position <= RANDOM_CONFIG_COUNT,
+                "fallback": config == FALLBACK_CONFIG,
+                "output_dir": str(output_dir),
+                "success": bool(result.get("solved")),
+                "gpt_calls": result.get("gpt_calls"),
+                "gpt_input_tokens": int(result.get("gpt_input_tokens") or 0),
+                "gpt_cached_input_tokens": int(
+                    result.get("gpt_cached_input_tokens") or 0
+                ),
+                "gpt_output_tokens": int(result.get("gpt_output_tokens") or 0),
+                "provider_cost_usd": result.get("provider_cost_usd"),
+                "cloud_usd": result.get("cloud_usd"),
+                "elapsed_s": float(result.get("elapsed_s") or 0.0),
+                "subprocess_timeout": bool(result.get("subprocess_timeout")),
+                "turns": result.get("turns"),
+                "finish_status": result.get("finish_status"),
+            }
+        )
+        if history[-1]["success"]:
+            break
+
+    success = next((item for item in history if item["success"]), None)
+    chosen = success or history[-1]
+    fallback_attempted = any(item["fallback"] for item in history)
+    fallback_failed = fallback_attempted and not history[-1]["success"]
+    rule = {
+        "task": task_name,
+        "search_seed": task["seed"],
+        "worker_model": settings["model"],
+        "routing": settings["routing"],
+        "rule": {
+            "gpt_plan": chosen["gpt_plan"],
+            "checkin_K": chosen["checkin_K"],
+            "errors_N": chosen["errors_N"],
+        },
+        "config": chosen["config"],
+        "algorithm": "random5_plus_fallback",
+        "random_seed": settings["random_seed"],
+        "task_random_seed": rng_seed,
+        "sampled_configs": order_names[:-1],
+        "search_order": order_names,
+        "attempted_configs": [item["config"] for item in history],
+        "fallback_config": config_name(FALLBACK_CONFIG),
+        "fallback_attempted": fallback_attempted,
+        "fallback_failed": fallback_failed,
+        "solved_in_search": success is not None,
+        "success_config": success["config"] if success else None,
+        "success_position": success["sample_position"] if success else None,
+        "episodes": len(history),
+        "gpt_calls_in_search": sum_known(history, "gpt_calls"),
+        "provider_cost_usd_in_search": sum_known(history, "provider_cost_usd"),
+        "worker_elapsed_s_in_search": sum(item["elapsed_s"] for item in history),
+        "success_threshold": 1,
+        "cloud_usd_in_search": sum_known(history, "cloud_usd"),
+        "history": history,
+        "written_at": utc_now(),
+    }
+    write_json(rule_path, rule)
+    return rule
+
+
+def collect_rules(rules_dir: Path, settings: dict[str, Any]) -> list[dict[str, Any]]:
+    """Read completed rules that belong to this random-search run."""
+    rules: list[dict[str, Any]] = []
+    for path in sorted(rules_dir.glob("*.json")):
+        try:
+            rule = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            # A worker may still be replacing the file; retry on the next loop.
+            continue
+        if rule_matches(rule, settings):
+            rules.append(rule)
+    return rules
+
+
+def update_status(
+    run_dir: Path,
+    rules: list[dict[str, Any]],
+    total: int,
+    entry_index: int,
+    settings: dict[str, Any],
+) -> None:
+    """Write the live aggregate status for dashboards and resumed runs."""
+    history = [item for rule in rules for item in rule.get("history", [])]
+    write_json(
+        run_dir / "status.json",
+        {
+            "phase": "ecc-stage2-random-search",
+            "worker_model": settings["model"],
+            "routing": settings["routing"],
+            "worker_reasoning_effort": "none",
+            "senior_model": SENIOR_MODEL,
+            "senior_reasoning_effort": "high",
+            "entry_index": entry_index,
+            "task_config": "demo_randomized",
+            "algorithm": "random5_plus_fallback",
+            "random_seed": settings["random_seed"],
+            "fallback_config": config_name(FALLBACK_CONFIG),
+            "planned_task_count": total,
+            "finished_count": len(rules),
+            "solved_in_search_count": sum(
+                bool(rule.get("solved_in_search")) for rule in rules
+            ),
+            "episode_count": sum(len(rule.get("history", [])) for rule in rules),
+            "successful_episode_count": sum(
+                bool(item.get("success")) for item in history
+            ),
+            "gpt_call_count": sum_known(rules, "gpt_calls_in_search"),
+            "provider_cost_usd": sum_known(rules, "provider_cost_usd_in_search"),
+            "worker_elapsed_s": sum(
+                float(rule.get("worker_elapsed_s_in_search") or 0.0) for rule in rules
+            ),
+            "fallback_attempt_count": sum(
+                bool(rule.get("fallback_attempted")) for rule in rules
+            ),
+            "fallback_failure_count": sum(
+                bool(rule.get("fallback_failed")) for rule in rules
+            ),
+            "updated_at": utc_now(),
+        },
+    )
+
+
+def update_summary(
+    run_dir: Path,
+    rules: list[dict[str, Any]],
+    settings: dict[str, Any],
+    started_at: str,
+    wall_elapsed_s: float,
+) -> None:
+    """Write the final aggregate summary for the random-search ablation."""
+    chosen_counts: dict[str, int] = {}
+    for rule in rules:
+        chosen_counts[rule["config"]] = chosen_counts.get(rule["config"], 0) + 1
+    task_count = len(rules)
+    episode_count = sum(len(rule.get("history", [])) for rule in rules)
+    total_cost = sum_known(rules, "provider_cost_usd_in_search")
+    total_elapsed = sum(
+        float(rule.get("worker_elapsed_s_in_search") or 0.0) for rule in rules
+    )
+    write_json(
+        run_dir / "summary.json",
+        {
+            "tasks": task_count,
+            "solved_in_search": sum(
+                bool(rule.get("solved_in_search")) for rule in rules
+            ),
+            "episodes": episode_count,
+            "average_configs_per_task": episode_count / task_count
+            if task_count
+            else 0.0,
+            "gpt_calls_in_search": sum_known(rules, "gpt_calls_in_search"),
+            "provider_cost_usd": total_cost,
+            "average_provider_cost_usd_per_task": total_cost / task_count
+            if task_count and total_cost is not None
+            else None,
+            "worker_elapsed_s": total_elapsed,
+            "average_worker_elapsed_s_per_task": total_elapsed / task_count
+            if task_count
+            else 0.0,
+            "fallback_attempt_count": sum(
+                bool(rule.get("fallback_attempted")) for rule in rules
+            ),
+            "fallback_failure_count": sum(
+                bool(rule.get("fallback_failed")) for rule in rules
+            ),
+            "cloud_usd": sum_known(rules, "cloud_usd_in_search"),
+            "chosen_config_counts": dict(sorted(chosen_counts.items())),
+            "algorithm": "random5_plus_fallback",
+            "random_seed": settings["random_seed"],
+            "sampled_config_count": RANDOM_CONFIG_COUNT,
+            "fallback_config": config_name(FALLBACK_CONFIG),
+            "config_space": [config_name(config) for config in CONFIGS],
+            "provider_pricing_usd_per_million": {
+                "input": INPUT_USD_PER_M,
+                "cached_input": CACHED_INPUT_USD_PER_M,
+                "cache_write": CACHE_WRITE_USD_PER_M,
+                "output": OUTPUT_USD_PER_M,
+                "group_ratio": GROUP_RATIO,
+            },
+            "started_at": started_at,
+            "wall_elapsed_s": wall_elapsed_s,
+            "finished_at": utc_now(),
+        },
+    )
+
+
+def runner_row(finished: int, total: int, rule: dict[str, Any]) -> dict[str, Any]:
+    """Build one JSONL progress record for ``runner.log``."""
+    return {
+        "finished": finished,
+        "total": total,
+        "task": rule["task"],
+        "random_seed": rule.get("random_seed"),
+        "config": rule["config"],
+        "solved_in_search": bool(rule.get("solved_in_search")),
+        "episodes": int(rule.get("episodes") or 0),
+        "gpt_calls": rule.get("gpt_calls_in_search"),
+        "provider_cost_usd": rule.get("provider_cost_usd_in_search"),
+        "worker_elapsed_s": float(rule.get("worker_elapsed_s_in_search") or 0.0),
+        "fallback_attempted": bool(rule.get("fallback_attempted")),
+        "fallback_failed": bool(rule.get("fallback_failed")),
+        "search_order": rule.get("search_order"),
+    }
+
+
+def append_runner_log(path: Path, row: dict[str, Any]) -> None:
+    """Append and flush one progress row for live monitoring."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+        stream.flush()
+
+
+def append_runner_error(path: Path, error: BaseException) -> None:
+    """Persist a non-fatal progress aggregation failure for later inspection."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(
+            json.dumps(
+                {
+                    "at": utc_now(),
+                    "type": type(error).__name__,
+                    "message": str(error),
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+        stream.flush()
+
+
+def logged_tasks(path: Path, random_seed: int) -> set[str]:
+    """Return task names already present in a resumable runner log."""
+    if not path.is_file():
+        return set()
+    tasks: set[str] = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if row.get("random_seed") == random_seed:
+            tasks.add(str(row.get("task")))
+    return tasks
+
+
+def elapsed_since(started_at: str) -> float:
+    """Return wall-clock seconds since an ISO-8601 start timestamp."""
+    try:
+        start = datetime.fromisoformat(started_at)
+    except ValueError:
+        return 0.0
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - start).total_seconds()
+
+
+def write_batch(
+    run_dir: Path,
+    args: argparse.Namespace,
+    settings: dict[str, Any],
+    started_at: str,
+) -> None:
+    """Write the immutable experiment configuration for this run."""
+    write_json(
+        run_dir / "batch.json",
+        {
+            "stage": "ECC RoboTwin stage 2 random-search ablation",
+            "worker_model": settings["model"],
+            "routing": settings["routing"],
+            "worker_reasoning_effort": "none",
+            "senior_model": SENIOR_MODEL,
+            "senior_reasoning_effort": "high",
+            "entry_index": args.entry_index,
+            "success_threshold": 1,
+            "algorithm": "random5_plus_fallback",
+            "random_seed": settings["random_seed"],
+            "sampled_config_count": RANDOM_CONFIG_COUNT,
+            "fallback_config": config_name(FALLBACK_CONFIG),
+            "config_space": [config_name(config) for config in CONFIGS],
+            "timeout_s": args.timeout_s,
+            "tool_timeout_s": args.timeout_s,
+            "gpus": settings["gpu_list"],
+            "workers_per_gpu": args.workers_per_gpu,
+            "memory_dir": str(args.memory_dir.resolve()),
+            "rules_dir": str(args.rules_dir.resolve()),
+            "started_at": started_at,
+        },
+    )
+
+
+def main(*, default_model: str = WORKER_MODEL) -> int:
+    args = parse_search_args(default_model, RUNNER, random_search=True)
+    only = set(args.only.split(",")) if args.only else None
+    tasks = load_tasks(args.entry_index, only)
+    validate_memory(args.memory_dir, tasks)
+    args.run_dir.mkdir(parents=True, exist_ok=True)
+    args.rules_dir.mkdir(parents=True, exist_ok=True)
+
+    settings = search_settings(args)
+    settings["random_seed"] = args.random_seed
+    settings["seeds"] = {t["task_name"]: t["seed"] for t in tasks}
+    gpus = settings["gpu_list"]
+    for task in tasks:
+        path = args.rules_dir / f"{task['task_name']}.json"
+        if path.is_file() and not rule_matches(json.loads(path.read_text()), settings):
+            raise ValueError(
+                f"Incompatible rule in {path}. Use a separate rules directory."
+            )
+    batch_path = args.run_dir / "batch.json"
+    started_at = utc_now()
+    if batch_path.is_file():
+        try:
+            started_at = (
+                json.loads(batch_path.read_text()).get("started_at") or started_at
+            )
+        except (OSError, json.JSONDecodeError):
+            pass
+    write_batch(args.run_dir, args, settings, started_at)
+    rules = collect_rules(args.rules_dir, settings)
+    finished_tasks = {rule["task"] for rule in rules if rule_matches(rule, settings)}
+    pending = [task for task in tasks if task["task_name"] not in finished_tasks]
+    update_status(args.run_dir, rules, len(tasks), args.entry_index, settings)
+
+    runner_log = args.run_dir / "runner.log"
+    already_logged = logged_tasks(runner_log, settings["random_seed"])
+    shared_vlas: dict[str, tuple[subprocess.Popen, str]] = {}
+    executors = []
+    futures = {}
+    try:
+        if pending:
+            for gpu in gpus:
+                shared_vlas[gpu] = start_shared_vla(
+                    gpu, Path(settings["model_path"]), args.run_dir
+                )
+                settings["vla_endpoints"][gpu] = shared_vlas[gpu][1]
+
+        batches = {gpu: pending[index :: len(gpus)] for index, gpu in enumerate(gpus)}
+        for gpu, batch in batches.items():
+            executor = ThreadPoolExecutor(
+                max_workers=settings["workers_per_gpu"],
+                thread_name_prefix=f"gpu{gpu}",
+            )
+            executors.append(executor)
+            for task in batch:
+                future = executor.submit(
+                    search_task,
+                    task,
+                    run_dir=args.run_dir,
+                    rules_dir=args.rules_dir,
+                    memory_dir=args.memory_dir,
+                    gpu=gpu,
+                    settings=settings,
+                )
+                futures[future] = task
+
+        pending_futures = set(futures)
+        while pending_futures:
+            done, pending_futures = wait(
+                pending_futures, timeout=30, return_when=FIRST_COMPLETED
+            )
+            for future in done:
+                try:
+                    rule = future.result()
+                except Exception as error:
+                    task = futures[future]
+                    print(
+                        json.dumps(
+                            {
+                                "task": task["task_name"],
+                                "seed": task["seed"],
+                                "runner_error": f"{type(error).__name__}: {error}",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        flush=True,
+                    )
+                    continue
+                try:
+                    rules = collect_rules(args.rules_dir, settings)
+                    update_status(
+                        args.run_dir, rules, len(tasks), args.entry_index, settings
+                    )
+                    if rule["task"] not in already_logged:
+                        append_runner_log(
+                            runner_log, runner_row(len(rules), len(tasks), rule)
+                        )
+                        already_logged.add(rule["task"])
+                    print(
+                        json.dumps(
+                            {
+                                "finished": len(rules),
+                                "total": len(tasks),
+                                "task": rule["task"],
+                                "config": rule["config"],
+                                "solved_in_search": rule["solved_in_search"],
+                                "episodes": rule["episodes"],
+                                "gpt_calls": rule["gpt_calls_in_search"],
+                                "provider_cost_usd": rule.get(
+                                    "provider_cost_usd_in_search"
+                                ),
+                                "fallback_attempted": rule["fallback_attempted"],
+                                "fallback_failed": rule["fallback_failed"],
+                            },
+                            ensure_ascii=False,
+                        ),
+                        flush=True,
+                    )
+                except Exception as error:
+                    append_runner_error(args.run_dir / "runner_errors.log", error)
+    finally:
+        for executor in executors:
+            executor.shutdown(wait=True, cancel_futures=True)
+        for process, _ in shared_vlas.values():
+            stop_shared_vla(process)
+
+    rules = collect_rules(args.rules_dir, settings)
+    update_status(args.run_dir, rules, len(tasks), args.entry_index, settings)
+    update_summary(
+        args.run_dir,
+        rules,
+        settings,
+        started_at,
+        round(elapsed_since(started_at), 1),
+    )
+    return 0 if len(rules) == len(tasks) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

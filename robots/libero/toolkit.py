@@ -20,6 +20,8 @@ LIBERO primitives (``move_to``, ``pi0_pick``, ``release``, ...) on top.
 
 from __future__ import annotations
 
+import json
+from contextlib import AbstractContextManager, nullcontext
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -34,6 +36,12 @@ if TYPE_CHECKING:
     from rpent.memory.manager import MemoryManager
 
 logger = get_logger("libero_toolkit")
+
+
+def _sim_slot(primitives: Any) -> AbstractContextManager:
+    """The primitives' shared simulator slot; no-op for stand-in primitives."""
+    slot = getattr(primitives, "sim_slot", None)
+    return slot() if slot is not None else nullcontext()
 
 
 class LiberoToolkit(Toolkit):
@@ -192,6 +200,18 @@ class LiberoToolkit(Toolkit):
         """Return the action primitives this toolkit drives."""
         return self._primitives
 
+    def excluded_wait_s(self) -> float:
+        """Time waiting for shared perception/simulator, excluded from budgets."""
+        return self._primitives.perception_wait_s()
+
+    def env_slot(self):
+        """Run a stateful tool inside the optional host-wide simulator slot."""
+        return _sim_slot(self._primitives)
+
+    def resource_timing(self) -> dict[str, Any]:
+        """Return local shared-resource accounting for this episode."""
+        return {"perception": self._primitives.perception_timing()}
+
     def init_primitives(
         self,
         *,
@@ -204,10 +224,11 @@ class LiberoToolkit(Toolkit):
             check_cancelled=self.raise_if_cancelled,
             **runtime_kwargs,
         )
-        primitives.reset()
-        primitives.start_recording()
-        self._action_frame_cursor = primitives.recorded_frame_count()
-        record = libero_tools.dump_state(primitives, self._state, log=None)
+        with _sim_slot(primitives):
+            primitives.reset()
+            primitives.start_recording()
+            self._action_frame_cursor = primitives.recorded_frame_count()
+            record = libero_tools.dump_state(primitives, self._state, log=None)
         self._primitives = primitives
         self._publish_step(record)
 
@@ -228,6 +249,19 @@ class LiberoToolkit(Toolkit):
             # The runner is in the cleanup path; never let a video save
             # abort it.
             logger.warning(f"failed to save episode video: {e}")
+
+        # Older test doubles and integrations may not provide an output dir;
+        # timing persistence is best-effort and must not change cleanup behavior.
+        timing_dir = getattr(self, "_state_output_dir", None)
+        if timing_dir is not None:
+            try:
+                timing_path = timing_dir / "resource_timing.json"
+                timing_path.write_text(
+                    json.dumps(self.resource_timing(), ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except Exception as e:
+                logger.warning(f"failed to save resource timing: {e}")
 
     def solved(self) -> bool:
         """Return whether this run has completed the task."""

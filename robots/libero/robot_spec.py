@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from datetime import datetime
 from functools import partial
@@ -568,5 +569,24 @@ def _init_runtime(
             "task_id": args.task,
             "seed": args.seed,
         }
+
+    # Auto mode lets a LIBERO process join the host-local perception queue even
+    # when it starts after another RPent task.  Set RPENT_SHARED_PERCEPTION=off
+    # to retain the historical direct-client behavior.
+    mode = os.getenv("RPENT_SHARED_PERCEPTION", "auto").strip().lower()
+    if mode not in {"0", "false", "no", "off", "disabled"}:
+        from rpent.runtime.perception_arbiter import SharedPerceptionArbiter
+
+        runtime_kwargs["perception_arbiter"] = SharedPerceptionArbiter.from_env()
+        # RPENT_SHARED_SIM=1 (opt-in): parallel tasks on this host also take
+        # turns running their simulators, so each one steps at single-task
+        # speed; the queue wait is excluded from time budgets like perception.
+        if os.getenv("RPENT_SHARED_SIM", "0").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            runtime_kwargs["shared_sim"] = True
 
     return list(owned_daemons.values()), runtime_kwargs

@@ -30,6 +30,8 @@ dependencies = [
     # Upgrade together after validating request budgets and failed-request accounting.
     "pydantic-ai-slim[anthropic,openai,cli]==2.53.0",
     "pydantic-ai-harness==0.53.0",
+    # Pydantic AI 2.53 constructs BetaMessageParam, a union in Anthropic 2.x.
+    "anthropic>=1.9,<2",
     "pydantic>=2",
     "fastapi>=0.110",
     "uvicorn>=0.27",

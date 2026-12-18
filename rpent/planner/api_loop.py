@@ -21,7 +21,9 @@ RPent's runner saves the returned transcript through its existing output flow.
 
 import asyncio
 import base64
+import dataclasses
 import json
+import os
 import threading
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
@@ -57,7 +59,13 @@ from pydantic_ai.agent import WrapperAgent
 from pydantic_ai.capabilities import AbstractCapability, Thinking, on_event
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult, WrapRunHandler
 from pydantic_ai.exceptions import UsageLimitExceeded, UserError
-from pydantic_ai.messages import ModelMessage, UserContent
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelResponse,
+    ToolReturnPart,
+    UserContent,
+    UserPromptPart,
+)
 from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.run import AgentRun, AgentRunResult
 from pydantic_ai_harness.compaction import SlidingWindowCompaction
@@ -66,10 +74,34 @@ from rpent.dashboard.events import DashboardEventSink, TranscriptEvent, UsageEve
 from rpent.dashboard.interaction import DashboardInteractionPort, DashboardMessage
 from rpent.dashboard.planner_control import DashboardPlannerControl
 from rpent.planner.base import REASONING_EFFORTS, Planner, PlannerResult
+from rpent.planner.timing import ActiveClock, run_with_active_timeout
 from rpent.tools.toolkit import Toolkit, ToolResult
 from rpent.utils.logging import get_logger
 
 logger = get_logger("api")
+
+
+_MAX_HISTORY_IMAGE_BYTES = 4 * 1024 * 1024
+_MIN_RECENT_IMAGES = 2
+_CONTINUE_NOTE = (
+    "[harness] Your last reply had no tool call, so nothing was executed and the "
+    "episode is still running. Continue with your next tool call, or call finish "
+    "when the task is done or cannot be completed."
+)
+
+
+def _continue_notes() -> int:
+    """How many replies without a tool call a non-interactive run may survive.
+
+    RPENT_CONTINUE_NOTES (default 0: the first such reply ends the run). Qwen
+    workers sometimes answer with only a label such as
+    ``[senior planner guidance]``; each allowed note resumes the same
+    conversation with :data:`_CONTINUE_NOTE` instead of ending the episode.
+    """
+    try:
+        return max(0, int(os.environ.get("RPENT_CONTINUE_NOTES", "0")))
+    except ValueError:
+        return 0
 
 
 class _RequestBudgetExhausted(Exception):
@@ -137,6 +169,16 @@ class ApiAgentLoop(Planner):
         max_turns: int,
         interaction: DashboardInteractionPort | None,
     ) -> PlannerResult:
+        clock = ActiveClock(toolkit)
+        if (limit := _history_image_limit()) is not None:
+            logger.info(
+                "history images: at most %d per request (RPENT_MAX_HISTORY_IMAGES)",
+                limit,
+            )
+        if (block := _history_image_block()) is not None:
+            logger.info(
+                "history images: block window of %d (RPENT_HISTORY_IMAGE_BLOCK)", block
+            )
         conversation_id = uuid4().hex
         adapter = _HarnessToolkit(
             toolkit, dashboard_events=self.dashboard_events, no_images=self.no_images
@@ -154,7 +196,9 @@ class ApiAgentLoop(Planner):
             end_strategy="early",
             # Finish refusals may span attempts; the request budget still applies.
             retries={"output": max_turns},
-            model_settings=_build_model_settings(self.model, self.max_tokens),
+            model_settings=_build_model_settings(
+                self.model, self.max_tokens, self.reasoning_effort
+            ),
             capabilities=[
                 SlidingWindowCompaction(
                     max_messages=80, max_fraction=0.8, keep_messages=40
@@ -175,9 +219,10 @@ class ApiAgentLoop(Planner):
                 submit_while_busy=True,
             )
         try:
-            await asyncio.wait_for(
+            await run_with_active_timeout(
                 session.run(_ConversationAgent(agent), user_message),
-                timeout=None if self.interactive else self.timeout_s,
+                toolkit=toolkit,
+                timeout_s=None if self.interactive else self.timeout_s,
             )
         except asyncio.TimeoutError:
             session.error = f"planner timed out after {self.timeout_s:g}s"
@@ -197,16 +242,31 @@ class ApiAgentLoop(Planner):
                 "total_output_tokens": session.usage.output_tokens,
                 "total_cached_input_tokens": session.usage.cache_read_tokens,
                 "turns_used": session.usage.requests,
+                "requests": session.usage.requests,
+                "cache_read_tokens": session.usage.cache_read_tokens,
+                "cache_write_tokens": session.usage.cache_write_tokens,
+                **clock.stats(),
                 "tool_calls": adapter.tool_calls,
             },
             error=session.error,
         )
 
 
-def _build_model_settings(model: Model, max_tokens: int) -> ModelSettings:
-    """Configure sequential calls and preserve Anthropic prompt caching."""
-    from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
+def _build_model_settings(
+    model: Model, max_tokens: int, reasoning_effort: str | None = None
+) -> ModelSettings:
+    """Build model settings, enabling prompt caching for Anthropic models.
 
+    ``RPENT_SEND_REASONING_IDS=0`` (optional) stops OpenAI Responses requests
+    from sending back the ids of earlier reasoning, text and function-call
+    items, as the escalation senior's requests do.
+    """
+    from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+
+    from rpent.planner.retry import unwrap_retry
+
+    model = unwrap_retry(model)
     if isinstance(model, AnthropicModel):
         return AnthropicModelSettings(
             max_tokens=max_tokens,
@@ -215,7 +275,161 @@ def _build_model_settings(model: Model, max_tokens: int) -> ModelSettings:
             anthropic_cache_tool_definitions=True,
             anthropic_cache_messages=True,
         )
-    return ModelSettings(max_tokens=max_tokens, parallel_tool_calls=False)
+    settings = ModelSettings(max_tokens=max_tokens, parallel_tool_calls=False)
+    # Pydantic AI has no thinking switch for Qwen chat endpoints, so "none"
+    # would still let hybrid Qwen models think; send the provider field.
+    if (
+        reasoning_effort == "none"
+        and isinstance(model, OpenAIChatModel)
+        and "qwen" in model.model_name.lower()
+    ):
+        settings["extra_body"] = {"enable_thinking": False}
+    if os.environ.get("RPENT_SEND_REASONING_IDS") == "0" and isinstance(
+        model, OpenAIResponsesModel
+    ):
+        settings["openai_send_reasoning_ids"] = False
+        logger.info(
+            "earlier response item ids are not sent back (RPENT_SEND_REASONING_IDS=0)"
+        )
+    return settings
+
+
+def _history_image_budget() -> int | None:
+    """History image byte budget; ``None`` keeps every image."""
+    raw = os.environ.get("RPENT_MAX_HISTORY_IMAGE_MIB")
+    if raw is None or not raw.strip():
+        return _MAX_HISTORY_IMAGE_BYTES
+    mib = float(raw)
+    return None if mib <= 0 else int(mib * 1024 * 1024)
+
+
+def _history_image_limit() -> int | None:
+    """History image count cap (``RPENT_MAX_HISTORY_IMAGES``); ``None`` sets no cap."""
+    raw = os.environ.get("RPENT_MAX_HISTORY_IMAGES")
+    if raw is None or not raw.strip():
+        return None
+    count = int(raw)
+    return None if count <= 0 else count
+
+
+def _history_image_block() -> int | None:
+    """Images dropped per step of the block window (``RPENT_HISTORY_IMAGE_BLOCK``); ``None`` = sliding."""
+    raw = os.environ.get("RPENT_HISTORY_IMAGE_BLOCK")
+    if raw is None or not raw.strip():
+        return None
+    block = int(raw)
+    return None if block <= 1 else block
+
+
+def _block_dropped(
+    sizes: list[int], budget: int | None, limit: int | None, block: int
+) -> int:
+    """How many of the oldest images a block window omits.
+
+    The smallest count whose remaining newest images fit the byte budget and
+    the count cap, rounded up to a multiple of ``block``. Appending an image
+    never lowers it, so the omitted set only grows, a block at a time.
+    """
+    count = len(sizes)
+    floor = min(
+        count, _MIN_RECENT_IMAGES if limit is None else min(limit, _MIN_RECENT_IMAGES)
+    )
+    needed = 0
+    while needed < count:
+        kept = sizes[needed:]
+        over_budget = budget is not None and len(kept) > floor and sum(kept) > budget
+        over_limit = limit is not None and len(kept) > limit
+        if not over_budget and not over_limit:
+            break
+        needed += 1
+    if needed == 0:
+        return 0
+    hard_cap = count - floor if limit is None else max(count - floor, count - limit)
+    return max(needed, min(block * -(-needed // block), hard_cap))
+
+
+def _prune_history_images(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """Drop old camera images so the resent request body stays bounded."""
+    # Every image in history, oldest -> newest: (msg_idx, part_idx, item_idx, nbytes).
+    located: list[tuple[int, int, int, int]] = []
+    for mi, message in enumerate(messages):
+        for pi, part in enumerate(getattr(message, "parts", ()) or ()):
+            if not isinstance(part, (UserPromptPart, ToolReturnPart)) or not isinstance(
+                part.content, list
+            ):
+                continue
+            for ii, item in enumerate(part.content):
+                if isinstance(item, BinaryContent) and item.media_type.startswith(
+                    "image/"
+                ):
+                    located.append((mi, pi, ii, len(item.data)))
+
+    budget = _history_image_budget()
+    limit = _history_image_limit()
+    if not located or (budget is None and limit is None):
+        return messages
+
+    keep: set[tuple[int, int, int]] = set()
+    block = _history_image_block()
+    if block is not None:
+        dropped = _block_dropped([n for *_, n in located], budget, limit, block)
+        keep = {(mi, pi, ii) for mi, pi, ii, _ in located[dropped:]}
+    else:
+        # Walk newest -> oldest, keeping images while under the byte budget; the
+        # count cap, when set, is a hard limit (also below _MIN_RECENT_IMAGES).
+        total = 0
+        for rank, (mi, pi, ii, nbytes) in enumerate(reversed(located)):
+            if limit is not None and len(keep) >= limit:
+                break
+            if budget is None or rank < _MIN_RECENT_IMAGES or total + nbytes <= budget:
+                keep.add((mi, pi, ii))
+                total += nbytes
+
+    if len(keep) == len(located):
+        return messages
+
+    drop_items_by_part: dict[tuple[int, int], set[int]] = {}
+    for mi, pi, ii, _ in located:
+        if (mi, pi, ii) not in keep:
+            drop_items_by_part.setdefault((mi, pi), set()).add(ii)
+
+    new_messages = list(messages)
+    for (mi, pi), drop_items in drop_items_by_part.items():
+        message = new_messages[mi]
+        part = message.parts[pi]
+        new_content = [
+            "[earlier camera image omitted to bound request size]"
+            if ci in drop_items
+            else item
+            for ci, item in enumerate(part.content)
+        ]
+        new_parts = list(message.parts)
+        new_parts[pi] = dataclasses.replace(part, content=new_content)
+        new_messages[mi] = dataclasses.replace(message, parts=new_parts)
+
+    return new_messages
+
+
+def _serialize_response(response: ModelResponse) -> dict[str, Any]:
+    """Render one assistant turn as a serialisable transcript message."""
+    content: list[dict[str, Any]] = []
+    for part in response.parts:
+        if isinstance(part, TextPart):
+            if part.content:
+                content.append({"type": "text", "text": part.content})
+        elif isinstance(part, ThinkingPart):
+            if part.content:
+                content.append({"type": "thinking", "thinking": part.content})
+        elif isinstance(part, ToolCallPart):
+            content.append(
+                {
+                    "type": "tool_use",
+                    "id": part.tool_call_id,
+                    "name": part.tool_name,
+                    "input": part.args_as_dict(),
+                }
+            )
+    return {"role": "assistant", "content": content}
 
 
 class _ConversationAgent(WrapperAgent):
@@ -496,7 +710,9 @@ class _Session(AbstractCapability):
             if self.interactive:
                 message += " Use /exit to close the session."
             raise _RequestBudgetExhausted(message) from None
-        return request_context
+        return dataclasses.replace(
+            request_context, messages=_prune_history_images(request_context.messages)
+        )
 
     async def before_node_run(self, ctx: RunContext, *, node: AgentNode) -> AgentNode:
         if self.toolkit.stopping.is_set():
@@ -519,22 +735,7 @@ class _Session(AbstractCapability):
     ) -> NodeResult:
         if isinstance(node, ModelRequestNode) and isinstance(result, CallToolsNode):
             # Retain completed turns even when request history is later compacted.
-            content: list[dict[str, Any]] = []
-            for part in result.model_response.parts:
-                if isinstance(part, TextPart) and part.content:
-                    content.append({"type": "text", "text": part.content})
-                elif isinstance(part, ThinkingPart) and part.content:
-                    content.append({"type": "thinking", "thinking": part.content})
-                elif isinstance(part, ToolCallPart):
-                    content.append(
-                        {
-                            "type": "tool_use",
-                            "id": part.tool_call_id,
-                            "name": part.tool_name,
-                            "input": part.args_as_dict(),
-                        }
-                    )
-            self.toolkit.messages.append({"role": "assistant", "content": content})
+            self.toolkit.messages.append(_serialize_response(result.model_response))
         if isinstance(node, (ModelRequestNode, CallToolsNode)):
             self.emit_usage(self.usage + ctx.usage)
         return result
@@ -651,17 +852,28 @@ class _Session(AbstractCapability):
 
     async def _run_conversation(self, agent: _ConversationAgent, prompt: str) -> None:
         """Run the SDK, then wait for Dashboard follow-ups in the same conversation."""
+        notes_left = _continue_notes() if self.control is None else 0
         while True:
             self.cancellation = CancellationToken()
             self.run_done.clear()
             self.completions = 1
             try:
-                await agent.run(
+                result = await agent.run(
                     prompt,
                     usage_limits=self.limits,
                     conversation_id=self.conversation_id,
                     cancellation_token=self.cancellation,
                 )
+                if (
+                    notes_left
+                    and self.toolkit.finish_result is None
+                    and isinstance(result.output, str)
+                    and self.usage.requests < self.limits.request_limit
+                ):
+                    notes_left -= 1
+                    prompt = _CONTINUE_NOTE
+                    self.emit_user(prompt)
+                    continue
             except RunCancelled:
                 self.error = None
             finally:

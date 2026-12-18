@@ -1,0 +1,1311 @@
+#!/usr/bin/env python3
+# Copyright 2026 The RPent Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Search Target50 with the frozen stage-1 corpus and a fixed scene per task.
+
+The first successful rung wins. A valid failure advances the task, and six
+valid failures select the last rule of the default ladder. Infrastructure
+retries do not advance the ladder.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+from collections import Counter
+from collections.abc import Mapping
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.ecc_robocasa import common as C  # noqa: E402
+from scripts.ecc_robocasa import hybrid_episode as H  # noqa: E402
+from scripts.ecc_robocasa import runner  # noqa: E402
+from scripts.ecc_robocasa import stage1 as S1  # noqa: E402
+
+PRODUCT_SCHEMA = "rc-ecc-s2-product/1"
+RULE_SCHEMA = "rc-ecc-s2-rule/1"
+SPLIT = H.SPLIT
+#: ``rule_source`` of a rung the search accepted: one valid success, or N in a row.
+ACCEPTED_SOURCES = ("first_success", "consecutive_successes")
+
+STAGE2_DEFAULTS: dict[str, Any] = {
+    "seed": 11,
+    # The frozen stage-1 product folder (<S1 run>/product); verified before anything starts.
+    "s1_product": "",
+    "tasks": [],
+    # Empty: the ECC rule's six rungs. Else [{plan = "gpt"|"qwen", checkin = K, errors = N}, ...].
+    "ladder": [],
+    # The rule of a task whose rungs all failed validly (0: the last, strongest rung).
+    "fallback_rung": 0,
+    "timeout_s_by_split": dict(H.TARGET50_TIMEOUT_S),
+    "infra_retries": 2,
+    "render_retries": 6,
+    # The escalation log's config row is the only record of N; refuse to run without it.
+    "require_config_row": True,
+    "launcher": ["bash", "{code_dir}/scripts/ecc_robocasa/hybrid_cell.sh"],
+}
+#: Keys of ``stage2`` that do not define the experiment (paths and task selection).
+NON_EXPERIMENT_KEYS = ("s1_product", "tasks", "launcher")
+
+
+# configuration
+
+
+def stage2_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Apply the stage-2 defaults to ``cfg`` (in place) and validate them."""
+    merged = C._deep_merge(STAGE2_DEFAULTS, cfg.get("stage2") or {})
+    code_dir = cfg["paths"].get("code_dir") or ""
+    merged["launcher"] = [
+        str(item).replace("{code_dir}", code_dir) for item in merged["launcher"]
+    ]
+    if merged["s1_product"]:
+        merged["s1_product"] = str(Path(merged["s1_product"]).expanduser().resolve())
+    cfg["stage2"] = merged
+    if not isinstance(merged.get("strict_rounds", False), bool):
+        raise ValueError("stage2.strict_rounds must be a boolean")
+    seed = merged["seed"]
+    if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
+        raise ValueError("stage2.seed must be a nonnegative integer")
+    if seed == int(cfg["stage1"]["seed"]):
+        raise ValueError(
+            "stage2.seed must differ from stage 1's seed: stage 1 left the edge's own solved "
+            "recipe for that scene, which would understate the cloud's role (the ECC rule)"
+        )
+    ladder = H.parse_ladder(merged["ladder"])
+    fallback = merged["fallback_rung"]
+    if not isinstance(fallback, int) or not 0 <= fallback <= len(ladder):
+        raise ValueError(f"stage2.fallback_rung must be 0..{len(ladder)}")
+    for split in C.SPLITS:
+        value = merged["timeout_s_by_split"].get(split)
+        if not isinstance(value, int) or value < 1:
+            raise ValueError(
+                f"stage2.timeout_s_by_split.{split} must be a positive integer"
+            )
+    for key in ("infra_retries", "render_retries"):
+        if not isinstance(merged[key], int) or merged[key] < 0:
+            raise ValueError(f"stage2.{key} must be a nonnegative integer")
+    if not merged["launcher"]:
+        raise ValueError("stage2.launcher must name the cell launcher")
+    accept = merged.pop("successes_to_accept", 1)
+    if type(accept) is not int or accept != 1:
+        raise ValueError("Stage 2 stops at the first valid success.")
+    return cfg
+
+
+def experiment_hash(cfg: Mapping[str, Any], s1_corpus_sha256: str) -> str:
+    """Everything that defines the stage-2 experiment (not slots, paths or the task list)."""
+    s2 = {k: v for k, v in cfg["stage2"].items() if k not in NON_EXPERIMENT_KEYS}
+    senior = {
+        k: v for k, v in cfg["senior"].items() if k != "checkin"
+    }  # K comes from the rung
+    return C.canonical_hash(
+        {
+            "worker": cfg["worker"],
+            "senior": senior,
+            "episode": cfg["episode"],
+            "stage2": s2,
+            "s1_corpus_tree_sha256": s1_corpus_sha256,
+        }
+    )
+
+
+# the stage-1 product (read-only input)
+
+
+def s1_product(
+    path: Path | str, all_tasks: list[tuple[str, str]] | None
+) -> dict[str, Any]:
+    """Verify the frozen stage-1 product; with ``all_tasks``, also load every task from it."""
+    path = Path(path)
+    check = S1.verify(path)
+    if not check.get("ok"):
+        raise SystemExit(f"the stage-1 product at {path} does not verify: {check}")
+    doc = C.read_json(path / "PRODUCT.json") or {}
+    corpus = path / doc["corpus"]
+    info = {
+        "path": str(path),
+        "corpus": str(corpus),
+        "corpus_tree_sha256": doc["corpus_tree_sha256"],
+        "product_json_sha256": C.sha256_file(path / "PRODUCT.json"),
+        "files": check["files"],
+        "run_id": doc.get("run_id"),
+        "code_commit": (doc.get("code") or {}).get("commit"),
+        "statuses": Counter(t.get("status") for t in (doc.get("tasks") or {}).values()),
+    }
+    if all_tasks is not None:
+        validation = S1.validate_corpus(corpus, all_tasks)
+        if validation["errors"]:
+            raise SystemExit(
+                f"stage-1 corpus does not load every task: {validation['errors']}"
+            )
+        info["tasks_loaded"] = validation["tasks_loaded"]
+    return info
+
+
+def config_row_supported() -> bool:
+    """Whether this code's escalation wrapper writes the config row (checked offline)."""
+    import tempfile
+
+    from pydantic_ai.messages import ModelResponse
+    from pydantic_ai.models.function import FunctionModel
+
+    from rpent.planner.escalation import EscalationModel
+
+    with tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "escalation.jsonl"
+        EscalationModel(
+            FunctionModel(lambda m, i: ModelResponse(parts=[]), model_name="w"),
+            FunctionModel(lambda m, i: ModelResponse(parts=[]), model_name="s"),
+            log_path=log,
+        )
+        rows, _ = H.read_rows(log)
+    return any(isinstance(r.get("config"), dict) for r in rows)
+
+
+# the stage
+
+
+def job_id(task: str, rung: int) -> str:
+    return f"{task}__r{rung}"
+
+
+class Stage2(C.Stage):
+    """One job per task and rung, in breadth-first order."""
+
+    name = "s2"
+
+    def __init__(
+        self,
+        cfg: Mapping[str, Any],
+        layout: C.RunLayout,
+        tasks: list[tuple[str, str]],
+        product: Mapping[str, Any],
+    ):
+        self.cfg = cfg
+        self.layout = layout
+        self.tasks = tasks
+        self.split_of = {task: split for split, task in tasks}
+        s2 = cfg["stage2"]
+        self.seed = int(s2["seed"])
+        self.ladder = H.parse_ladder(s2["ladder"])
+        self.fallback = int(s2["fallback_rung"]) or len(self.ladder)
+        self.product = dict(product)
+        self.corpus = Path(product["corpus"])
+        self.code_dir = Path(cfg["paths"]["code_dir"])
+        n = len(tasks)
+        self._jobs = [
+            C.Job(
+                job_id=job_id(task, k),
+                task=task,
+                split=split,
+                seed=self.seed,
+                order=s * n + i,  # breadth first: every task's step s before step s+1
+                meta={"rung": k},
+            )
+            for s, k in enumerate(self.rungs())
+            for i, (split, task) in enumerate(tasks)
+        ]
+        self.by_id = {job.job_id: job for job in self._jobs}
+
+    # -- Stage interface ---------------------------------------------------
+
+    def jobs(self) -> list[C.Job]:
+        return list(self._jobs)
+
+    def rungs(self) -> range:
+        return range(1, len(self.ladder) + 1)
+
+    def rule(self, rung: int) -> H.Rule:
+        return self.ladder[rung - 1]
+
+    def job_dir(self, task: str, rung: int) -> Path:
+        return self.layout.task_dir(task) / f"r{rung}"
+
+    def try_dir(self, job: C.Job, n: int) -> Path:
+        return self.job_dir(job.task, job.meta["rung"]) / f"try{n}"
+
+    def prepare_try(self, job: C.Job, n: int) -> None:
+        if not (self.corpus / "global" / "GLOBAL_MEMORY.md").is_file():
+            raise RuntimeError(f"stage-1 corpus missing at {self.corpus}")
+
+    def timeout_s(self, split: str) -> int:
+        return int(self.cfg["stage2"]["timeout_s_by_split"][split])
+
+    def launch(
+        self, job: C.Job, n: int, endpoint: C.Endpoint
+    ) -> tuple[list[str], dict[str, str]]:
+        argv = [
+            *self.cfg["stage2"]["launcher"],
+            job.split,
+            job.task,
+            str(job.seed),
+            str(self.try_dir(job, n)),
+            str(self.corpus),
+        ]
+        env = H.hybrid_env(
+            self.cfg,
+            split=job.split,
+            try_n=n,
+            endpoint=endpoint,
+            rule=self.rule(job.meta["rung"]),
+            timeout_s=self.timeout_s(job.split),
+        )
+        return argv, env
+
+    def budget_launches(self) -> int:
+        return len(self.tasks) * len(self.ladder)
+
+    def on_final(self, job: C.Job, state: dict[str, Any]) -> None:
+        """Write the episode before deciding which rungs to skip."""
+        try:
+            self.write_record(job, state)
+            self.settle_task(job.task)
+        except Exception as exc:  # noqa: BLE001 - resume retries missing records
+            C.write_stop(self.layout, "record error", job=job.job_id)
+            C.append_jsonl(
+                self.layout.progress,
+                {
+                    "event": "record_error",
+                    "job": job.job_id,
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+            )
+
+    # -- states ------------------------------------------------------------
+
+    def state(self, jid: str) -> dict[str, Any]:
+        return C.job_state(self.layout, self.by_id[jid])
+
+    def eligible(self, job: C.Job, states: Mapping[str, Mapping[str, Any]]) -> bool:
+        rung = job.meta["rung"]
+        if rung == 1:
+            return True
+        previous = states[job_id(job.task, rung - 1)].get("final") or {}
+        return previous.get("class") == "valid" and not previous.get("success")
+
+    def decision(
+        self, task: str, states: Mapping[str, Mapping[str, Any]] | None = None
+    ) -> tuple[str, int] | None:
+        for rung in self.rungs():
+            jid = job_id(task, rung)
+            state = (
+                states[jid] if states is not None and jid in states else self.state(jid)
+            )
+            final = state.get("final") or {}
+            if final.get("class") in ("infra_exhausted", "render_exhausted"):
+                return "blocked", rung
+            if final.get("class") != "valid":
+                return None
+            if final.get("success"):
+                return "first_success", rung
+        return "fallback_all_failed", self.fallback
+
+    def settle(self) -> None:
+        for _, task in self.tasks:
+            self.settle_task(task)
+
+    def mark_unrun(
+        self,
+        task: str,
+        cls: str,
+        decided: list[Any],
+    ) -> None:
+        rung = decided[1]
+        for k in range(rung + 1, len(self.ladder) + 1):
+            jid = job_id(task, k)
+            state = self.state(jid)  # fresh from disk: the caller's copy may be stale
+            if state.get("final"):
+                continue
+            if state["tries"]:
+                C.append_jsonl(
+                    self.layout.progress,
+                    {
+                        "event": "ladder_inconsistent",
+                        "job": jid,
+                        "decided": decided,
+                    },
+                )
+                continue
+            state["final"] = {
+                "class": cls,
+                "success": False,
+                "after_rung": rung,
+                "at": C.now_iso(),
+            }
+            C.atomic_write_json(self.layout.job_state(jid), state)
+
+    def settle_task(self, task: str) -> None:
+        decided = self.decision(task)
+        if decided is None:
+            return
+        source, rung = decided
+        last = len(self.ladder) if source == "fallback_all_failed" else rung
+        for k in range(1, last + 1):
+            if not self.record_path(task, k).is_file():
+                raise ValueError(
+                    f"missing episode for {task} rung {k}; resume to rebuild records"
+                )
+        if source != "fallback_all_failed":
+            self.mark_unrun(
+                task,
+                "blocked" if source == "blocked" else "skipped",
+                [source, rung],
+            )
+        if source == "blocked":
+            marker = self.layout.task_dir(task) / "blocked.json"
+            if not marker.exists():
+                C.atomic_write_json(
+                    marker,
+                    {
+                        "task": task,
+                        "rung": rung,
+                        "class": self.state(job_id(task, rung))["final"]["class"],
+                        "at": C.now_iso(),
+                    },
+                )
+                C.append_jsonl(
+                    self.layout.progress,
+                    {"event": "blocked", "task": task, "rung": rung},
+                )
+            return
+        path = self.rule_path(task)
+        existing = C.read_json(path)
+        if existing is not None:
+            if existing.get("rung") != rung:
+                C.append_jsonl(
+                    self.layout.progress,
+                    {
+                        "event": "rule_conflict",
+                        "task": task,
+                        "file": existing.get("rung"),
+                        "now": rung,
+                    },
+                )
+            return
+        doc = self.build_rule(task, source, rung)
+        C.atomic_write_json(path, doc)
+        C.append_jsonl(
+            self.layout.progress,
+            {
+                "event": "rule",
+                "task": task,
+                "rung": rung,
+                "config": doc["config"],
+                "source": source,
+            },
+        )
+
+    # -- records -------------------------------------------------------------
+
+    def record_path(self, task: str, rung: int) -> Path:
+        return self.job_dir(task, rung) / "episode.json"
+
+    def records(self, task: str) -> list[dict[str, Any]]:
+        records = []
+        for k in self.rungs():
+            rec = C.read_json(self.record_path(task, k))
+            if rec is not None:
+                # Older records copied the simulator verdict even for exhausted retries.
+                if rec.get("final_class") != "valid":
+                    rec.update(valid=False, success=None)
+                records.append(rec)
+        return records
+
+    def rule_path(self, task: str) -> Path:
+        return self.layout.task_dir(task) / "rule.json"
+
+    def expected(self, rung: int) -> dict[str, Any]:
+        return H.expected_routing(self.cfg, self.rule(rung))
+
+    def config_row_problems(self, job: C.Job, try_dir: Path) -> list[str] | None:
+        config = H.read_config_row(try_dir)
+        if config is None:
+            return None
+        return H.config_row_problems(config, self.expected(job.meta["rung"]))
+
+    def evidence(
+        self, job: C.Job, n: int, usage: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Escalation evidence and stage-1 corpus integrity of one finished launch."""
+        try_dir = self.try_dir(job, n)
+        outcome = C.read_outcome(try_dir)
+        check = H.check_escalation(
+            try_dir / "escalation.jsonl",
+            self.expected(job.meta["rung"]),
+            require_config_row=bool(self.cfg["stage2"]["require_config_row"]),
+            result_valid=bool(outcome.get("valid")),
+        )
+        corpus_hash = C.tree_hash(C.tree_files(self.corpus))
+        if corpus_hash != self.product["corpus_tree_sha256"]:
+            check["problems"].append("the stage-1 corpus changed during the run")
+            check["ok"] = False
+        return check
+
+    def write_record(self, job: C.Job, state: dict[str, Any]) -> dict[str, Any]:
+        rung = job.meta["rung"]
+        rule = self.rule(rung)
+        final = state["final"]
+        tries = state["tries"]
+        last = tries[final["try"] - 1]
+        try_dir = Path(last["dir"])
+        check = last.get("evidence") or self.evidence(job, final["try"])
+        launched = _epoch(last.get("launched_at"))
+        record = {
+            "task": job.task,
+            "split": job.split,
+            "seed": job.seed,
+            "rung": rung,
+            "config": rule.config_name(rung),
+            "rule": rule.as_json(),
+            "final_class": final["class"],
+            "final_try": final["try"],
+            "launches": len(tries),
+            "infra_retries": sum(1 for t in tries if t.get("class") == "infra"),
+            "render_retries": sum(1 for t in tries if t.get("class") == "render"),
+            "killed": sum(1 for t in tries if t.get("class") == "killed"),
+            "try_dir": str(try_dir),
+            "endpoint": last.get("endpoint"),
+            "launched_at": last.get("launched_at"),
+            "ended_at": last.get("ended_at"),
+            "wall_s": round(float(last["ended_ts"]) - launched, 1)
+            if launched and last.get("ended_ts")
+            else None,
+            **H.episode_record(
+                try_dir,
+                check,
+                final=final,
+                usage=last.get("usage") or self.usage(job.job_id, try_dir),
+            ),
+            "usd_all_launches": round(
+                sum(float((t.get("usage") or {}).get("usd") or 0.0) for t in tries), 4
+            ),
+            "file_tool_audit": S1.file_tool_audit(
+                try_dir,
+                own=try_dir,
+                memory=self.corpus,
+                code_dir=self.code_dir,
+                shared=[
+                    self.layout.tasks_dir,
+                    Path(self.cfg["paths"].get("runs_dir") or self.layout.root.parent),
+                    *(
+                        [Path(self.cfg["paths"]["cloud_corpus"])]
+                        if self.cfg["paths"].get("cloud_corpus")
+                        else []
+                    ),
+                    *(Path(p) for p in self.cfg["paths"].get("audit_watch") or []),
+                ],
+            ),
+            "recorded_at": C.now_iso(),
+        }
+        C.atomic_write_json(self.record_path(job.task, rung), record)
+        return record
+
+    def build_rule(self, task: str, source: str, rung: int) -> dict[str, Any]:
+        """Record the selected rule and history of valid episodes."""
+        rule = self.rule(rung)
+        records = self.records(task)
+        valid = [r for r in records if r.get("valid")]
+
+        def total(key: str, field: str) -> int:
+            return sum(int((r.get(key) or {}).get(field) or 0) for r in valid)
+
+        by_reason: dict[str, int] = {}
+        for r in valid:
+            for reason, n in (r.get("gpt_calls_by_reason") or {}).items():
+                by_reason[reason] = by_reason.get(reason, 0) + int(n)
+        return {
+            "schema": RULE_SCHEMA,
+            "task": task,
+            "suite": "robocasa",
+            "task_id": task,
+            "split": self.split_of[task],
+            "environment_split": SPLIT,
+            "search_seed": self.seed,
+            "rule": rule.as_json(),
+            "config": rule.config_name(rung),
+            "rung": rung,
+            "rule_source": source,
+            "solved_in_search": source in ACCEPTED_SOURCES,
+            "episodes": len(valid),
+            "launches": sum(int(r.get("launches") or 0) for r in records),
+            "gpt_calls_in_search": sum(int(r.get("gpt_calls") or 0) for r in valid),
+            "gpt_calls_by_reason_in_search": by_reason,
+            "errors_trigger_in_search": sum(
+                int(r.get("errors_trigger") or 0) for r in valid
+            ),
+            "errors_trigger_episodes": sum(1 for r in valid if r.get("errors_trigger")),
+            "qwen_in_search": {
+                "input_tokens": total("qwen", "input_tokens"),
+                "output_tokens": total("qwen", "output_tokens"),
+            },
+            "gpt6_in_search": {
+                "input_tokens": total("gpt6", "input_tokens"),
+                "cached_input_tokens": total("gpt6", "cached_input_tokens"),
+                "output_tokens": total("gpt6", "output_tokens"),
+            },
+            "usd_in_search": round(
+                sum(float(r.get("usd_all_launches") or 0.0) for r in records), 4
+            ),
+            "history": [
+                {
+                    "config": r["config"],
+                    "rung": r["rung"],
+                    "success": r.get("success"),
+                    "valid": r.get("valid"),
+                    "gpt_calls": r.get("gpt_calls"),
+                    "turns": r.get("turns"),
+                    "finish_status": r.get("finish_status"),
+                    "last_error": None
+                    if r.get("termination_reason") == "completed"
+                    else r.get("termination_reason"),
+                    "termination_reason": r.get("termination_reason"),
+                    "requests": r.get("requests"),
+                    "gpt_calls_by_reason": r.get("gpt_calls_by_reason"),
+                    "errors_trigger": r.get("errors_trigger"),
+                    "qwen": r.get("qwen"),
+                    "gpt6": r.get("gpt6"),
+                    "usd": r.get("usd_all_launches"),
+                    "elapsed_s": r.get("elapsed_s"),
+                    "wall_s": r.get("wall_s"),
+                    "launches": r.get("launches"),
+                    "infra_retries": r.get("infra_retries"),
+                    "render_retries": r.get("render_retries"),
+                    "try_dir": r.get("try_dir"),
+                }
+                for r in records
+            ],
+            "ladder": [r.config_name(i) for i, r in enumerate(self.ladder, 1)],
+            "s1_product": {
+                "corpus_tree_sha256": self.product["corpus_tree_sha256"],
+                "product_json_sha256": self.product["product_json_sha256"],
+            },
+            "written_at": C.now_iso(),
+        }
+
+
+def _epoch(iso: str | None) -> float | None:
+    if not iso:
+        return None
+    try:
+        return datetime.fromisoformat(iso).timestamp()
+    except ValueError:
+        return None
+
+
+# the ladder scheduler
+
+
+class LadderScheduler(H.RoutingScheduler):
+    """``common.Scheduler`` with the ladder's order and the escalation evidence check.
+
+    - one job of a task at a time; rung k+1 only after rung k failed validly.
+    - every launch's escalation log is checked: its config row as soon as it
+      appears (a wrong cell is stopped at once), the full replay when it ends;
+      a mismatch makes the launch an infrastructure error and writes STOP;
+    - a job's infrastructure budget counts from ``count_from`` (``unblock``).
+    """
+
+    stage: Stage2
+
+    def restore_records(self) -> None:
+        for job in self.jobs.values():
+            state = self.state(job.job_id)
+            if state["final"] and state["final"].get("class") not in (
+                "skipped",
+                "blocked",
+            ):
+                if not self.stage.record_path(job.task, job.meta["rung"]).exists():
+                    self.stage.write_record(job, state)
+        self.stage.settle()
+
+    def launch_ceiling(self) -> int:
+        return C.launch_ceiling(
+            self.sched,
+            self.stage.budget_launches(),
+            len(self.stage.tasks),
+            self.infra_retries,
+            self.render_retries,
+        )
+
+    def next_job(self, states: Mapping[str, Mapping[str, Any]]) -> str | None:
+        running = [self.jobs[j] for j, _ in self.running(states)]
+        busy = {job.task for job in running}
+        candidates = [
+            self.jobs[j]
+            for j, s in states.items()
+            if not s["final"]
+            and self.jobs[j].task not in busy
+            and self.stage.eligible(self.jobs[j], states)
+        ]
+
+        if candidates and self.cfg["stage2"].get("strict_rounds"):
+            rung = min(job.meta["rung"] for job in running + candidates)
+            candidates = [job for job in candidates if job.meta["rung"] == rung]
+
+        return self.pick_job(candidates, states)
+
+
+def freeze(
+    stage: Stage2,
+    manifest: Mapping[str, Any],
+    *,
+    fallback_blocked: bool = False,
+    allow_cross_writes: bool = False,
+) -> dict[str, Any]:
+    """Freeze every task's rule (all tasks decided) into ``product/`` with sha256 hashes."""
+    product = stage.layout.product
+    if (product / "FROZEN").exists():
+        return verify(product)
+    stage.settle()
+    missing, blocked = [], []
+    for _, task in stage.tasks:
+        if stage.rule_path(task).exists():
+            continue
+        (
+            blocked
+            if (stage.layout.task_dir(task) / "blocked.json").exists()
+            else missing
+        ).append(task)
+    if missing:
+        raise SystemExit(
+            f"cannot freeze: {len(missing)} task(s) have no rule yet: {', '.join(missing)}"
+        )
+    if blocked and not fallback_blocked:
+        raise SystemExit(
+            f"cannot freeze: {len(blocked)} task(s) stopped at a rung without a valid result "
+            f"({', '.join(blocked)}); run `unblock` and resume, or freeze --fallback-blocked "
+            f"to give them the fallback rung {stage.fallback} (recorded)"
+        )
+    records: dict[str, list[dict[str, Any]]] = {}
+    writers: dict[str, Any] = {}
+    for _, task in stage.tasks:
+        records[task] = stage.records(task)
+        for rec in records[task]:
+            # Write calls into another task's or rung's folder, another run or the cloud corpus
+            # (RPent's file tools allow paths outside the memory root). Write attempts into the
+            # read-only stage-1 corpus are refused by the memory manager and its hash is checked
+            # below, so they are listed in the records but do not block the freeze.
+            audit = rec.get("file_tool_audit") or {}
+            if audit.get("cross_writes"):
+                writers.setdefault(task, []).extend(audit["cross_writes"])
+    if writers and not allow_cross_writes:
+        raise SystemExit(
+            "refusing to freeze: episodes wrote into other tasks' folders, other runs or the cloud "
+            f"corpus (inspect, then freeze --allow-cross-writes): {json.dumps(writers)[:2000]}"
+        )
+    s1_now = s1_product(stage.product["path"], None)
+    if s1_now["corpus_tree_sha256"] != manifest["s1_product"]["corpus_tree_sha256"]:
+        raise SystemExit(
+            "the stage-1 product changed during the run; refusing to freeze"
+        )
+    if product.exists():
+        S1._make_writable(product)
+        shutil.rmtree(product)
+    (product / "rules").mkdir(parents=True)
+    rules = {}
+    for _, task in stage.tasks:
+        rules[task] = (
+            stage.build_rule(task, "fallback_infra_blocked", stage.fallback)
+            if task in blocked
+            else C.read_json(stage.rule_path(task))
+        )
+        C.atomic_write_json(product / "rules" / f"{task}.json", rules[task])
+    C.atomic_write_json(product / "episodes.json", records)
+    files = C.tree_files(product / "rules")
+    rules_hash = C.tree_hash(files)
+    chosen: dict[str, int] = {}
+    by_split: dict[str, dict[str, int]] = {}
+    for task, rule in rules.items():
+        chosen[rule["config"]] = chosen.get(rule["config"], 0) + 1
+        row = by_split.setdefault(rule["split"], {})
+        key = (
+            rule["config"]
+            if rule["rule_source"] in ACCEPTED_SOURCES
+            else f"{rule['config']} ({rule['rule_source']})"
+        )
+        row[key] = row.get(key, 0) + 1
+    doc = {
+        "schema": PRODUCT_SCHEMA,
+        "stage": "s2",
+        "run_id": manifest["run_id"],
+        "created_at": C.now_iso(),
+        "code": manifest["code"],
+        "config_sha256": manifest["config_sha256"],
+        "experiment_sha256": manifest["experiment_sha256"],
+        "seed": stage.seed,
+        "ladder": manifest["ladder"],
+        "fallback_rung": stage.fallback,
+        "s1_product": manifest["s1_product"],
+        "rules": "rules",
+        "rules_tree_sha256": rules_hash,
+        "episodes_json_sha256": C.sha256_file(product / "episodes.json"),
+        "files": files,
+        "tasks": {
+            task: {
+                k: rule.get(k)
+                for k in (
+                    "split",
+                    "rung",
+                    "config",
+                    "rule",
+                    "rule_source",
+                    "solved_in_search",
+                    "episodes",
+                    "launches",
+                    "gpt_calls_in_search",
+                    "errors_trigger_in_search",
+                    "usd_in_search",
+                )
+            }
+            for task, rule in rules.items()
+        },
+        "summary": {
+            "tasks": len(rules),
+            "solved_in_search": sum(1 for r in rules.values() if r["solved_in_search"]),
+            "episodes": sum(int(r["episodes"]) for r in rules.values()),
+            "launches": sum(int(r["launches"]) for r in rules.values()),
+            "gpt_calls_in_search": sum(
+                int(r["gpt_calls_in_search"]) for r in rules.values()
+            ),
+            "errors_trigger_in_search": sum(
+                int(r["errors_trigger_in_search"]) for r in rules.values()
+            ),
+            "usd_in_search": round(
+                sum(float(r["usd_in_search"]) for r in rules.values()), 2
+            ),
+            "chosen_config_counts": dict(sorted(chosen.items())),
+            "by_split": by_split,
+        },
+        "blocked_fallback": sorted(blocked),
+        "cross_writes_accepted": writers,
+    }
+    C.atomic_write_json(product / "RULES.json", doc)
+    S1._make_read_only(product / "rules")
+    C.atomic_write_text(product / "FROZEN", rules_hash + "\n")
+    for name in ("RULES.json", "episodes.json", "FROZEN"):
+        (product / name).chmod(0o444)
+    C.append_jsonl(
+        stage.layout.progress, {"event": "frozen", "rules_tree_sha256": rules_hash}
+    )
+    return {
+        "ok": True,
+        "rules_tree_sha256": rules_hash,
+        "tasks": len(rules),
+        "product": str(product),
+    }
+
+
+def verify(product: Path) -> dict[str, Any]:
+    return runner.verify_product(
+        product, PRODUCT_SCHEMA, tree="rules", index="RULES.json", records="episodes"
+    )
+
+
+def load_rules(product: Path | str) -> dict[str, H.Rule]:
+    """``{task: Rule}`` from a frozen stage-2 product, after verifying its hashes."""
+    product = Path(product)
+    check = verify(product)
+    if not check["ok"]:
+        raise ValueError(
+            f"stage-2 product at {product} does not verify: {check['problems']}"
+        )
+    doc = C.read_json(product / "RULES.json")
+    rules = {}
+    for task in doc["tasks"]:
+        rule = C.read_json(product / doc["rules"] / f"{task}.json")
+        rules[task] = H.Rule.from_json(rule["rule"])
+    return rules
+
+
+# CLI
+
+
+def ladder_rows(stage_or_cfg: Any) -> list[dict[str, Any]]:
+    ladder = (
+        stage_or_cfg.ladder
+        if isinstance(stage_or_cfg, Stage2)
+        else H.parse_ladder(stage_or_cfg["stage2"]["ladder"])
+    )
+    return [
+        {"rung": i, "config": r.config_name(i), **r.as_json()}
+        for i, r in enumerate(ladder, 1)
+    ]
+
+
+def budget(cfg: Mapping[str, Any]) -> dict[str, Any]:
+    s2 = cfg["stage2"]
+    ladder = H.parse_ladder(s2["ladder"])
+    episodes = f"1 per rung, at most {len(ladder)}, stop at the first valid success"
+    return {
+        "episodes_per_task": episodes,
+        "fallback_rung": int(s2["fallback_rung"]) or len(ladder),
+        "timeout_s_by_split": s2["timeout_s_by_split"],
+        "max_turns": cfg["episode"]["max_turns"],
+        "infra_retries_per_rung": s2["infra_retries"],
+        "render_retries_per_rung": s2["render_retries"],
+    }
+
+
+def make_manifest(
+    cfg: Mapping[str, Any],
+    run_id: str,
+    tasks: list[tuple[str, str]],
+    product: Mapping[str, Any],
+) -> dict[str, Any]:
+    return {
+        **runner.new_manifest(
+            cfg, run_id, "s2", experiment_hash(cfg, product["corpus_tree_sha256"])
+        ),
+        "s1_product": {
+            k: product.get(k)
+            for k in (
+                "path",
+                "corpus_tree_sha256",
+                "product_json_sha256",
+                "run_id",
+                "code_commit",
+                "statuses",
+            )
+        },
+        "seed": cfg["stage2"]["seed"],
+        "ladder": ladder_rows(cfg),
+        "budget": budget(cfg),
+        "tasks": [{"split": s, "task": t} for s, t in tasks],
+        "worker": cfg["worker"],
+        "senior": {k: v for k, v in cfg["senior"].items() if k != "checkin"},
+        "episode": cfg["episode"],
+    }
+
+
+def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
+    """The dry run: everything --go would do, without creating or starting anything."""
+    C.require(cfg, "paths.code_dir", "paths.runs_dir", "stage2.s1_product")
+    tasks, all_tasks = runner.select_tasks(cfg, args, "stage2")
+    s2 = cfg["stage2"]
+    try:
+        product = s1_product(s2["s1_product"], all_tasks)
+        print(
+            f"  stage-1 product {product['path']}: verified, corpus {product['corpus_tree_sha256'][:16]} "
+            f"({product['files']} files), {product.get('tasks_loaded')} tasks load; S1 run "
+            f"{product['run_id']} statuses {product['statuses']}"
+        )
+    except SystemExit as exc:  # the dry run reports it; --go refuses
+        product = {
+            "path": s2["s1_product"],
+            "corpus": str(Path(s2["s1_product"]) / "corpus"),
+            "corpus_tree_sha256": "<not frozen>",
+            "product_json_sha256": "<not frozen>",
+        }
+        print(f"  stage-1 product NOT READY (--go refuses until it verifies): {exc}")
+    runner.print_plan_header(
+        cfg, "stage 2", experiment_hash(cfg, product["corpus_tree_sha256"])
+    )
+    ladder = ladder_rows(cfg)
+    print("  ladder   " + "  ".join(f"{r['rung']}:{r['config']}" for r in ladder))
+    b = budget(cfg)
+    print(
+        f"  budget   {b['episodes_per_task']}; all fail -> rung {b['fallback_rung']}; planner timeout "
+        f"{b['timeout_s_by_split']} s, {b['max_turns']} turns per episode"
+    )
+    print(
+        f"  retries  infra {s2['infra_retries']}, render {s2['render_retries']} per "
+        "rung (never counted as rung failures)"
+    )
+    print(
+        f"  evidence escalation.jsonl config row {'required' if s2['require_config_row'] else 'optional'}; "
+        f"this code writes it: {_config_row_note()}"
+    )
+    stage = Stage2(cfg, runner.preview_layout(cfg, args), tasks, product)
+    runner.print_search_plan(stage, args, s2)
+    return 0
+
+
+def _config_row_note() -> str:
+    try:
+        return "yes" if config_row_supported() else "NO"
+    except Exception as exc:  # noqa: BLE001 - reported in the dry run
+        return f"unknown ({type(exc).__name__}: {exc})"
+
+
+def cmd_run(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    if not args.go:
+        return print_plan(cfg, args)
+    runner.require_runtime(cfg, "endpoints", "stage2.s1_product")
+    layout = runner.run_layout(cfg, args)
+    tasks, all_tasks = runner.select_tasks(cfg, args, "stage2")
+    product = s1_product(cfg["stage2"]["s1_product"], all_tasks)
+    if cfg["stage2"]["require_config_row"] and not config_row_supported():
+        raise SystemExit(
+            "this code's escalation wrapper writes no config row, so N cannot be checked; use a code "
+            "dir with it or set stage2.require_config_row = false"
+        )
+    fresh = make_manifest(cfg, layout.root.name, tasks, product)
+    lock = C.acquire_lock(layout)  # noqa: F841 - held for the process lifetime
+    stage = Stage2(cfg, layout, tasks, product)
+    if layout.manifest.exists():
+        manifest = runner.resume_search(cfg, layout, fresh, args.allow_code_change)
+    else:
+        fresh.update(runner.checked_origins(cfg))
+        runner.save_new(cfg, layout, fresh)
+        manifest = fresh
+    result = runner.run(stage, args, cfg["stage2"], LadderScheduler)
+    if result == "done" and not args.no_freeze:
+        blocked = [
+            t for _, t in tasks if (layout.task_dir(t) / "blocked.json").exists()
+        ]
+        if blocked:
+            print(
+                f"not frozen: blocked tasks {blocked} (see `unblock` and `freeze --fallback-blocked`)",
+                flush=True,
+            )
+            return 1
+        return runner.report_product(freeze(stage, manifest))
+    return 0 if result in ("done", "stopped") else 1
+
+
+def load_stage(
+    cfg: dict[str, Any], args: argparse.Namespace
+) -> tuple[C.RunLayout, dict[str, Any], Stage2]:
+    layout = runner.run_layout(cfg, args)
+    manifest = runner.read_manifest(layout, "s2")
+    made = int((manifest.get("budget") or {}).get("successes_to_accept", 1))
+    if made != 1:
+        raise SystemExit("Cannot resume a multi-success run with first-success search")
+    tasks = [(t["split"], t["task"]) for t in manifest["tasks"]]
+    product = dict(manifest["s1_product"])
+    if (
+        args.cmd in ("unblock", "freeze")
+        and experiment_hash(cfg, product["corpus_tree_sha256"])
+        != manifest["experiment_sha256"]
+    ):
+        raise SystemExit("experiment settings differ from the run's manifest")
+    doc = C.read_json(Path(product["path"]) / "PRODUCT.json") or {}
+    product["corpus"] = str(Path(product["path"]) / doc.get("corpus", "corpus"))
+    return layout, manifest, Stage2(cfg, layout, tasks, product)
+
+
+def job_mark(state: Mapping[str, Any]) -> str:
+    """S success, F valid failure, X no valid result, - skipped, R running, . not run."""
+    final = state.get("final") or {}
+    tries = state["tries"]
+    if final.get("class") == "valid":
+        return "S" if final.get("success") else "F"
+    if final.get("class") in ("infra_exhausted", "render_exhausted"):
+        return "X"
+    if final:
+        return "-"
+    if tries and tries[-1].get("status") in ("launching", "running"):
+        return "R"
+    return "."
+
+
+def task_view(
+    stage: Stage2, states: Mapping[str, Mapping[str, Any]], task: str
+) -> dict[str, Any]:
+    """Where one task stands: decided (rung, source), blocked, running rung, or queued rung."""
+    rule = C.read_json(stage.rule_path(task))
+    marks = [job_mark(states[job_id(task, k)]) for k in stage.rungs()]
+    shown = "".join(marks)
+    view: dict[str, Any] = {"rungs": shown, "rule": rule}
+    if rule:
+        view["status"] = "decided"
+    elif (stage.layout.task_dir(task) / "blocked.json").exists() or "X" in marks:
+        view["status"] = "blocked"
+    elif "R" in marks:
+        view["status"] = "running"
+        view["rung"] = marks.index("R") + 1
+    else:
+        view["status"] = "queued"
+        view["rung"] = marks.index(".") + 1 if "." in marks else None
+    return view
+
+
+def status_text(
+    cfg: Mapping[str, Any],
+    layout: C.RunLayout,
+    manifest: Mapping[str, Any],
+    stage: Stage2,
+    *,
+    tasks_table: bool = False,
+) -> str:
+    states = runner.status_states(stage)
+    views = {task: task_view(stage, states, task) for _, task in stage.tasks}
+    n_rungs = len(stage.ladder)
+    decided = sum(1 for v in views.values() if v["status"] == "decided")
+    lines = [
+        f"RC-ECC S2 {manifest['run_id']}  {C.progress_bar(decided, len(views))} tasks with a rule"
+    ]
+    head = "  ".join(f"r{k}" for k in range(1, n_rungs + 1))
+    lines.append(
+        f"  {'split':<17} {'final':>8} {'running':>8} {'queued':>7} {'blocked':>8}   {head}  fb   "
+        f"{'infra-retry':>11} {'episodes':>9} {'$':>9}"
+    )
+    tries_all = [t for s in states.values() for t in s["tries"]]
+    for split in [s for s in C.SPLITS if s in {sp for sp, _ in stage.tasks}]:
+        names = [t for sp, t in stage.tasks if sp == split]
+        counts = dict.fromkeys(("decided", "running", "queued", "blocked"), 0)
+        dist = [0] * (n_rungs + 1)
+        for task in names:
+            view = views[task]
+            counts[view["status"]] += 1
+            rule = view.get("rule")
+            if rule:
+                if rule["rule_source"] in ACCEPTED_SOURCES:
+                    dist[rule["rung"] - 1] += 1
+                else:
+                    dist[n_rungs] += 1
+        split_states = [
+            states[job_id(task, k)] for task in names for k in stage.rungs()
+        ]
+        split_tries = [t for s in split_states for t in s["tries"]]
+        retries = sum(1 for t in split_tries if t.get("class") in ("infra", "render"))
+        episodes = sum(
+            1 for s in split_states if (s.get("final") or {}).get("class") == "valid"
+        )
+        usd = sum(float((t.get("usage") or {}).get("usd") or 0.0) for t in split_tries)
+        cells = "  ".join(
+            f"{n:>{len(f'r{k + 1}')}}" for k, n in enumerate(dist[:n_rungs])
+        )
+        lines.append(
+            f"  {split:<17} {counts['decided']:>4}/{len(names):<3} {counts['running']:>8} {counts['queued']:>7} "
+            f"{counts['blocked']:>8}   {cells}  {dist[n_rungs]:>2}   {retries:>11} {episodes:>9} {usd:>9.2f}"
+        )
+    by_reason = dict.fromkeys(H.SENIOR_REASONS, 0)
+    errors_episodes = 0
+    for t in tries_all:
+        counts_ = (t.get("evidence") or {}).get("counts") or {}
+        if t.get("class") == "valid":
+            for reason, n in (counts_.get("senior_by_reason") or {}).items():
+                by_reason[reason] = by_reason.get(reason, 0) + int(n)
+            errors_episodes += int(bool(counts_.get("errors_trigger")))
+    lines.append(
+        "  final = the task has its rule, r1..r6 = rule from the first success at that rung, "
+        "fb = the fallback rung (no rung succeeded)"
+    )
+    lines.append(
+        "  GPT-6 calls in valid episodes: "
+        + ", ".join(f"{r} {n}" for r, n in by_reason.items())
+        + f"; errors trigger fired in {errors_episodes} episode(s)"
+    )
+    running_by_rung: dict[int, int] = {}
+    for task, view in views.items():
+        if view["status"] == "running":
+            running_by_rung[view["rung"]] = running_by_rung.get(view["rung"], 0) + 1
+    if running_by_rung:
+        lines.append(
+            "  running by rung: "
+            + ", ".join(f"r{k} {n}" for k, n in sorted(running_by_rung.items()))
+        )
+    cost = stage.total_cost(states)
+    worker_usd = sum(
+        float((t.get("usage") or {}).get("worker_usd") or 0.0) for t in tries_all
+    )
+    senior_usd = sum(
+        float((t.get("usage") or {}).get("senior_usd") or 0.0) for t in tries_all
+    )
+    lines.append(
+        f"  cost so far (list price, all launches): ${cost:.2f} (finished launches: Qwen ${worker_usd:.2f}, "
+        f"GPT-6 ${senior_usd:.2f})"
+    )
+    lines.extend(
+        f"  {line}" for line in runner.status_lines(stage, states, cfg["stage2"])
+    )
+    mismatches = [t for t in tries_all if (t.get("evidence") or {}).get("ok") is False]
+    if mismatches:
+        lines.append(
+            f"  EVIDENCE MISMATCH in {len(mismatches)} launch(es): see evidence_mismatch in progress.jsonl"
+        )
+    blocked = [task for task, v in views.items() if v["status"] == "blocked"]
+    if blocked:
+        lines.append(f"  blocked (a rung without a valid result): {', '.join(blocked)}")
+    flagged = []
+    for _, task in stage.tasks:
+        for k in stage.rungs():
+            audit = (C.read_json(stage.record_path(task, k)) or {}).get(
+                "file_tool_audit"
+            ) or {}
+            kinds = [
+                x
+                for x in (
+                    "cross_writes",
+                    "memory_writes",
+                    "cross_reads",
+                    "code_dir_writes",
+                )
+                if audit.get(x)
+            ]
+            if kinds:
+                where = f"r{k}"
+                flagged.append(f"{task} {where} ({', '.join(kinds)})")
+    if flagged:
+        lines.append(
+            f"  file-tool access outside the episode folder: {'; '.join(flagged)}"
+        )
+    if (layout.product / "FROZEN").exists():
+        lines.append(
+            f"  product: frozen, rules sha256 {(layout.product / 'FROZEN').read_text().strip()[:16]}"
+        )
+    if tasks_table:
+        lines.append(
+            f"  {'split':<17} {'task':<26} {'status':<9} rungs({n_rungs})  rule"
+        )
+        for split, task in stage.tasks:
+            view = views[task]
+            rule = view.get("rule")
+            what = (
+                f"{rule['config']} ({rule['rule_source']})"
+                if rule
+                else f"rung {view.get('rung')}"
+                if view.get("rung")
+                else ""
+            )
+            lines.append(
+                f"  {split:<17} {task:<26} {view['status']:<9} {view['rungs']:<10} {what}"
+            )
+        lines.append(
+            "  rungs: S success, F valid failure, R running, X no valid result, - skipped, . not run"
+        )
+    return "\n".join(lines)
+
+
+def cmd_status(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    layout, manifest, stage = load_stage(cfg, args)
+    print(status_text(cfg, layout, manifest, stage, tasks_table=args.tasks_table))
+    return 0
+
+
+def cmd_stop(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    _, _, stage = load_stage(cfg, args)
+    return runner.stop(stage, args.now)
+
+
+def cmd_unblock(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    """Give a blocked task's rung a fresh infrastructure budget (the runner
+    must not be running)."""
+    layout, _, stage = load_stage(cfg, args)
+    lock = C.acquire_lock(layout)  # noqa: F841 - hold through the state updates
+    if (layout.product / "FROZEN").exists():
+        raise SystemExit("cannot unblock tasks in a frozen run")
+    done = []
+    for task in args.task:
+        if task not in stage.split_of:
+            raise SystemExit(f"{task} is not in this run")
+        decided = stage.decision(task)
+        if not decided or decided[0] != "blocked":
+            raise SystemExit(f"{task} is not blocked")
+        _, rung = decided
+        jid = job_id(task, rung)
+        state = stage.state(jid)
+        state["count_from"] = len(state["tries"])
+        state.setdefault("unblocked", []).append(
+            {
+                "at": C.now_iso(),
+                "previous_final": state["final"],
+            }
+        )
+        state["final"] = None
+        C.atomic_write_json(layout.job_state(jid), state)
+        for k in range(rung + 1, len(stage.ladder) + 1):
+            later_id = job_id(task, k)
+            later = stage.state(later_id)
+            if (later.get("final") or {}).get("class") == "blocked" and not later[
+                "tries"
+            ]:
+                later["final"] = None
+                C.atomic_write_json(layout.job_state(later_id), later)
+        (layout.task_dir(task) / "blocked.json").unlink(missing_ok=True)
+        stage.record_path(task, rung).unlink(missing_ok=True)
+        C.append_jsonl(
+            layout.progress, {"event": "unblocked", "task": task, "rung": rung}
+        )
+        done.append(f"{task} r{rung}")
+    print(f"unblocked: {', '.join(done)}; resume with run --go")
+    return 0
+
+
+def cmd_freeze(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    layout, manifest, stage = load_stage(cfg, args)
+    with C.acquire_lock(layout):
+        result = freeze(
+            stage,
+            manifest,
+            fallback_blocked=args.fallback_blocked,
+            allow_cross_writes=args.allow_cross_writes,
+        )
+    return runner.report_product(result)
+
+
+def cmd_rules(args: argparse.Namespace) -> int:
+    """Print every task's rule from a frozen product (after verifying it)."""
+    product = Path(args.product).resolve()
+    rules = load_rules(product)
+    doc = C.read_json(product / "RULES.json")
+    for task in rules.keys():
+        info = doc["tasks"][task]
+        print(
+            f"{info['split']:<17} {task:<26} {info['config']:<20} {info['rule_source']}"
+        )
+    print(json.dumps(doc["summary"], indent=2))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = runner.commands(ap, "stage2")
+    p = sub.add_parser(
+        "unblock", help="fresh infrastructure budget for a blocked task's rung"
+    )
+    runner.common_args(p)
+    p.add_argument("--task", action="append", required=True)
+    p = sub.add_parser("freeze", help="freeze the rules (every task decided)")
+    runner.common_args(p)
+    p.add_argument(
+        "--fallback-blocked",
+        action="store_true",
+        help="give blocked tasks the fallback rung (recorded)",
+    )
+    p.add_argument(
+        "--allow-cross-writes",
+        action="store_true",
+        help="freeze although an episode wrote outside its folder",
+    )
+    p = sub.add_parser("verify", help="recompute a frozen stage-2 product's hashes")
+    p.add_argument("product")
+    p = sub.add_parser("rules", help="print the rules of a frozen stage-2 product")
+    p.add_argument("product")
+    args = runner.parse_args(ap, argv)
+    if args.cmd == "verify":
+        return runner.report_product(verify(Path(args.product).resolve()))
+    if args.cmd == "rules":
+        return cmd_rules(args)
+    cfg = stage2_config(C.load_config(C.config_path(args.config)))
+    return {
+        "run": cmd_run,
+        "status": cmd_status,
+        "stop": cmd_stop,
+        "unblock": cmd_unblock,
+        "freeze": cmd_freeze,
+    }[args.cmd](cfg, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

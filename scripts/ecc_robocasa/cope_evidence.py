@@ -1,0 +1,798 @@
+# Copyright 2026 The RPent Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Independently replay COPE sampling, gate decisions and senior selections.
+
+The expected values stay separate from the planner so the checks detect changes
+to the runtime configuration, gate prompt and routing.
+"""
+
+from __future__ import annotations
+
+import json
+import string
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from scripts.ecc_robocasa.baseline_evidence import read_evidence
+
+QG4 = "qg4"
+SELECT = "select"
+FALLBACK = "fallback"
+QG4_VERDICTS = ("GATE", "SELECT", "FALLBACK", "NO_DRAFTS", "ERROR")
+#: ``qg4``'s decision paths (``rpent.planner.spec_steps.QG4_PATHS``), those on which GPT-6
+#: selects, and the gate reply a step row keeps.
+GATE_PICK, GATE_ZERO, GATE_UNPARSABLE = "gate_pick", "gate_zero", "gate_unparsable"
+GATE_OUT_OF_RANGE, GATE_ERROR, NO_CANDIDATES = (
+    "gate_out_of_range",
+    "gate_error",
+    "no_candidates",
+)
+QG4_PATHS = (
+    GATE_PICK,
+    GATE_ZERO,
+    GATE_UNPARSABLE,
+    GATE_OUT_OF_RANGE,
+    GATE_ERROR,
+    NO_CANDIDATES,
+)
+SELECT_PATHS = (GATE_ZERO, GATE_UNPARSABLE, GATE_OUT_OF_RANGE, GATE_ERROR)
+GATE_REPLY_CHARS = 4000
+#: ``qg4``'s gate message cuts a candidate's text and each call's arguments
+#: (``rpent.planner.spec_steps.GATE_TEXT_CHARS`` and ``GATE_ARGS_CHARS``).
+GATE_TEXT_CHARS = 2000
+GATE_ARGS_CHARS = 1000
+#: How the gate's selection was read (``rpent.planner.spec_steps.GATE_PARSES``, a gate's
+#: ``parse``): from the first JSON object that decodes, or rescued when none decodes.
+GATE_PARSES = ("strict", "rescued")
+# Frozen independently of the planner so changes to the gate prompt fail replay.
+GATE_TEMPLATE_SHA256 = (
+    "d0a5e4555a1caa4169c496f860646cad20c6888ba62ca86bc4ea30c213d125f5"
+)
+#: ``qg4``'s ``gate_retry`` (``RPENT_SPEC_GATE_RETRY``, no default): the gate's request
+#: through Qwen's retry wrapper, or sent once (``rpent.planner.spec_verify.GATE_RETRIES``).
+GATE_RETRIES = ("wrapper", "none")
+#: The retries per request of RPent's retry wrapper when ``RPENT_API_RETRIES`` is unset
+#: (``rpent.planner.retry.retry_from_env``); a qg4 gate request through it retries at most
+#: that often (it has no tools, so no empty-argument re-requests either).
+API_RETRIES = 8
+#: Tool errors a verify turn returns for ``choose_draft`` without an offered code
+#: (``rpent.planner.spec_verify.MAX_CHOICE_ERRORS``): the senior is asked again in the turn.
+SPEC_CHOICE_ERRORS = 1
+
+
+def spec_config(mode: str, *, choice_enum: str, gate_retry: str) -> dict[str, Any]:
+    """The frozen sampling settings of the COPE baseline."""
+    if mode != QG4 or choice_enum != "fixed" or gate_retry not in GATE_RETRIES:
+        raise ValueError(
+            "COPE requires qg4 with a fixed choice enum and wrapper or none retries"
+        )
+    return {
+        "mode": QG4,
+        "samples": 4,
+        "coord_tol_m": 0.02,
+        "sample_timeout_s": 120.0,
+        "k0": None,
+        "k_min": None,
+        "k_max": None,
+        "draft_time": "count",
+        "aimd_scope": None,
+        "aimd_match": None,
+        "choice_enum": "fixed",
+        "gate_retry": gate_retry,
+    }
+
+
+def api_retries(env: Mapping[str, str]) -> int:
+    """The retries per request of RPent's retry wrapper in an episode with ``env``.
+
+    As ``rpent.planner.retry.retry_from_env``: ``RPENT_API_RETRIES``, else
+    :data:`API_RETRIES`; at 0 or below there is no wrapper, so no retry.
+    """
+    return max(0, int(env.get("RPENT_API_RETRIES", str(API_RETRIES))))
+
+
+def _sequence(entry: Mapping[str, Any]) -> list[tuple[Any, Any]]:
+    """A logged sample's, draft's or step's calls in order, as (tool, compact args) pairs."""
+    return [(c.get("tool"), c.get("args")) for c in entry.get("sequence") or []]
+
+
+def _choice_code(args: Any) -> Any:
+    """The code of a logged ``choose_draft`` call (its compact JSON arguments), or None."""
+    try:
+        value = json.loads(args) if isinstance(args, str) else args
+    except ValueError:
+        return None
+    return value.get("code") if isinstance(value, dict) else None
+
+
+def _has_call(sample: Mapping[str, Any]) -> bool:
+    """Whether a logged sample returned a tool call (a candidate for a draft)."""
+    return not sample.get("error") and sample.get("tool") is not None
+
+
+def draft_problems(where: str, row: Mapping[str, Any], samples: int) -> list[str]:
+    """Check that drafts group the sampled calls in descending frequency order."""
+    entries = list(row.get("samples") or [])
+    drafts = list(row.get("drafts") or [])
+    if not entries:
+        if row.get("verdict") == "ERROR" and not drafts:
+            return []
+        return [f"{where}: no samples, but {samples} were expected"]
+    problems = []
+    if [s.get("i") for s in entries] != list(range(samples)):
+        problems.append(
+            f"{where}: samples {[s.get('i') for s in entries]}, expected 0-{samples - 1}"
+        )
+    calls = {s.get("i"): s for s in entries if _has_call(s)}
+    codes = [d.get("code") for d in drafts]
+    if codes != list(string.ascii_uppercase[: len(drafts)]):
+        problems.append(f"{where}: draft codes {codes}")
+    members: dict[Any, list[int]] = {}
+    for sample in entries:
+        made = _sequence(sample)
+        if not sample.get("error") and (
+            len(made) != sample.get("calls")
+            or (made[:1] or [(None, None)])[0]
+            != (sample.get("tool"), sample.get("args"))
+        ):
+            problems.append(
+                f"{where}: sample {sample.get('i')} logs {sample.get('calls')!r} calls from "
+                f"{sample.get('tool')!r}, its sequence {made}"
+            )
+        code = sample.get("code")
+        if (code is not None) != (sample.get("i") in calls) or (
+            code is not None and code not in codes
+        ):
+            problems.append(
+                f"{where}: sample {sample.get('i')} has code {code!r} (call: {sample.get('i') in calls})"
+            )
+        if code is not None:
+            members.setdefault(code, []).append(sample.get("i"))
+    order = []
+    for draft in drafts:
+        listed = list(draft.get("samples") or [])
+        first = calls.get(listed[0]) if listed else None
+        if (
+            draft.get("source", "samples") != "samples"
+            or not listed
+            or listed != sorted(listed)
+        ):
+            problems.append(
+                f"{where}: draft {draft.get('code')} lists samples {listed}"
+            )
+        elif listed != members.get(draft.get("code")) or draft.get("freq") != len(
+            listed
+        ):
+            problems.append(
+                f"{where}: draft {draft.get('code')} {draft.get('freq')}/{samples} lists "
+                f"{listed}, its samples are {members.get(draft.get('code'))}"
+            )
+        elif (
+            first is None
+            or _sequence(draft) != _sequence(first)
+            or (draft.get("tool"), draft.get("args"))
+            != (_sequence(first) or [(None, None)])[0]
+        ):
+            problems.append(
+                f"{where}: draft {draft.get('code')} is not its first sample's calls"
+            )
+        elif any(
+            [t for t, _ in _sequence(calls.get(i) or {})]
+            != [t for t, _ in _sequence(draft)]
+            for i in listed
+        ):
+            problems.append(
+                f"{where}: draft {draft.get('code')} groups samples with other calls: "
+                f"{[[t for t, _ in _sequence(calls.get(i) or {})] for i in listed]}"
+            )
+        order.append((-len(listed), listed[0] if listed else -1))
+    if order != sorted(order):
+        problems.append(
+            f"{where}: drafts not most frequent first {[d.get('freq') for d in drafts]}"
+        )
+    if sum(int(d.get("freq") or 0) for d in drafts) != len(calls):
+        problems.append(
+            f"{where}: draft frequencies sum to {sum(int(d.get('freq') or 0) for d in drafts)}, "
+            f"{len(calls)} samples made a call"
+        )
+    if row.get("verdict") != "ERROR" and (row.get("verdict") == "NO_DRAFTS") != (
+        not calls
+    ):
+        problems.append(
+            f"{where}: verdict {row.get('verdict')} with {len(calls)} samples that made a call"
+        )
+    return problems
+
+
+def step_problems(
+    where: str,
+    row: Mapping[str, Any],
+    spec: Mapping[str, Any],
+    *,
+    gate_max_retries: int = API_RETRIES,
+) -> list[str]:
+    """Verify the gate choice, executed draft, fallbacks and senior retries."""
+    samples = int(spec["samples"])
+    verdict = row.get("verdict")
+    if verdict not in QG4_VERDICTS:
+        return [f"{where}: unknown verdict {verdict!r}"]
+    problems = draft_problems(where, row, samples)
+    problems += gate_problems(where, row, spec, max_retries=gate_max_retries)
+    if verdict == "ERROR":
+        return problems
+    drafts = list(row.get("drafts") or [])
+    codes = [d.get("code") for d in drafts]
+    freq = {d.get("code"): d.get("freq") for d in drafts}
+    entries = {s.get("i"): s for s in row.get("samples") or []}
+    taken, code = row.get("taken") or {}, row.get("code")
+    if row.get("unanimous") != (len(drafts) == 1 and drafts[0].get("freq") == samples):
+        problems.append(
+            f"{where}: unanimous={row.get('unanimous')!r} with drafts {[d.get('freq') for d in drafts]}"
+        )
+    if verdict == "NO_DRAFTS":
+        returned = sorted(i for i, s in entries.items() if not s.get("error"))
+        want = ("first_sample", returned[0]) if returned else ("worker_request", None)
+        if (row.get("fallback"), taken.get("sample"), code) != (*want, None):
+            problems.append(
+                f"{where}: NO_DRAFTS took {row.get('fallback')!r} sample {taken.get('sample')!r}, "
+                f"expected {want}"
+            )
+    elif verdict == "GATE":
+        pass  # the gate's pick: gate_problems
+    elif (
+        not drafts
+        or code != (code if verdict == "SELECT" else codes[0])
+        or code not in codes
+    ):
+        problems.append(f"{where}: {verdict} of code {code!r} with drafts {codes}")
+    else:
+        first = (
+            next(d for d in drafts if d.get("code") == code).get("samples") or [None]
+        )[0]
+        # the step is that sample's reply: every call of the draft, in order
+        if (taken.get("sample"), taken.get("tool"), _sequence(taken)) != (
+            first,
+            (entries.get(first) or {}).get("tool"),
+            _sequence(entries.get(first) or {}),
+        ):
+            problems.append(
+                f"{where}: ran sample {taken.get('sample')!r} with {_sequence(taken)}, "
+                f"draft {code}'s first is {first}"
+            )
+        if row.get("fallback") != ("most_frequent" if verdict == "FALLBACK" else None):
+            problems.append(f"{where}: {verdict} with fallback {row.get('fallback')!r}")
+    attempts = list(row.get("attempts") or [])
+    tried = [(a.get("code"), bool(a.get("problem"))) for a in attempts]
+    errors = list(row.get("choice_errors") or [])
+    # one answer per request: the first, then one after each tool error (at most
+    # SPEC_CHOICE_ERRORS); FALLBACK when no answer chose an offered code
+    want = {
+        "SELECT": [(None, True)] * len(errors) + [(code, False)],
+        "FALLBACK": [(None, True)] * (len(errors) + 1),
+        "NO_DRAFTS": [],
+        "GATE": [],  # qg4: no GPT-6 request on a gate pick
+    }[verdict]
+    if tried != want or len(errors) > SPEC_CHOICE_ERRORS or (errors and not attempts):
+        problems.append(
+            f"{where}: {verdict} after GPT-6 answers {tried} with {len(errors)} tool errors"
+        )
+    # a tool error answers a first choose_draft call without an offered code, and only it
+    for n, (entry, asked) in enumerate(zip(errors, attempts), 1):
+        called = list(asked.get("tools") or [])
+        if (
+            called[:1] != ["choose_draft"]
+            or entry.get("tool") != "choose_draft"
+            or _choice_code(entry.get("args")) in codes
+            or len(entry.get("dropped") or []) != len(called) - 1
+        ):
+            problems.append(
+                f"{where}: tool error {n} for {entry.get('args')!r} (drafts {codes}), "
+                f"GPT-6 calls {called}"
+            )
+    if (
+        verdict == "FALLBACK"
+        and attempts
+        and len(errors) < SPEC_CHOICE_ERRORS
+        and (attempts[-1].get("tools") or [])[:1] == ["choose_draft"]
+    ):
+        problems.append(
+            f"{where}: FALLBACK after a choose_draft without an offered code that got "
+            f"{len(errors)} of {SPEC_CHOICE_ERRORS} tool errors"
+        )
+    flags = (row.get("chose_most_frequent"), row.get("chose_vote"))
+    if verdict == "SELECT" and code in freq:
+        if flags != (freq[code] == max(freq.values()), code == codes[0]):
+            problems.append(
+                f"{where}: chose_most_frequent/chose_vote {flags} for {code} of {freq}"
+            )
+    elif flags != (None, None):
+        problems.append(
+            f"{where}: chose_most_frequent/chose_vote {flags} without GPT-6's choice"
+        )
+    enum = list(string.ascii_uppercase[:samples])
+    asked = bool(drafts) and verdict != "GATE"
+    if row.get("choice_codes") != (enum if asked else None):
+        problems.append(
+            f"{where}: choose_draft offered {row.get('choice_codes')!r}, the arm's "
+            f"{spec.get('choice_enum')!r} enum gives {enum if asked else None!r}"
+        )
+    return problems
+
+
+def gate_cuts(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The cuts RPent's gate message makes for candidates 1..k, given their logged samples.
+
+    As ``rpent.planner.spec_steps.gate_message``: a candidate's stripped text
+    longer than :data:`GATE_TEXT_CHARS`, and each call whose compact arguments
+    are longer than :data:`GATE_ARGS_CHARS` (``call``: its index), with the full
+    length.
+    """
+    cuts: list[dict[str, Any]] = []
+    for n, entry in enumerate(entries, 1):
+        text = str(entry.get("text") or "").strip()
+        if len(text) > GATE_TEXT_CHARS:
+            cuts.append(
+                {"candidate": n, "field": "text", "call": None, "chars": len(text)}
+            )
+        for j, call in enumerate(entry.get("sequence") or []):
+            args = str((call.get("args") if isinstance(call, Mapping) else None) or "")
+            if len(args) > GATE_ARGS_CHARS:
+                cuts.append(
+                    {"candidate": n, "field": "args", "call": j, "chars": len(args)}
+                )
+    return cuts
+
+
+def gate_problems(
+    where: str,
+    row: Mapping[str, Any],
+    spec: Mapping[str, Any],
+    *,
+    max_retries: int = API_RETRIES,
+) -> list[str]:
+    """Where a ``qg4`` step row's candidates, gate and path disagree (:func:`step_problems`).
+
+    The candidates are the samples with a call, in sample order. Without one
+    the path is ``no_candidates``, with no gate and no GPT-6 (NO_DRAFTS).
+    Otherwise the gate lists its message's cuts (:func:`gate_cuts` of the
+    candidates' samples) and its retries (at most ``max_retries``, the retry
+    wrapper's, with ``gate_retry`` ``wrapper``; none with ``none``),
+    and it answered (tokens, its reply cut at :data:`GATE_REPLY_CHARS`) or
+    failed (an error, no selection: ``gate_error``), and its selection gives
+    the path: 1..k ``gate_pick``, 0 ``gate_zero``,
+    none ``gate_unparsable``, any other ``gate_out_of_range``. An integer
+    selection the gate answered was read ``strict`` or ``rescued``
+    (``parse``, :data:`GATE_PARSES`; a rescued one has no reason); without a
+    selection, or after a failure, ``parse`` is None (the key is always
+    there). A pick is
+    verdict GATE: the picked candidate's own sample ran, all its calls, under
+    its draft's code; every other path is GPT-6's (SELECT or FALLBACK,
+    :func:`step_problems`). ``ran_vote`` says whether the code that ran is
+    draft A's. A failed step (ERROR) is held only to what it logged.
+    """
+    problems: list[str] = []
+    verdict, path, gate = row.get("verdict"), row.get("path"), row.get("gate")
+    entries = list(row.get("samples") or [])
+    made = [s.get("i") for s in entries if _has_call(s)]
+    candidates = row.get("candidates")
+    if path not in (*QG4_PATHS, *((None,) if verdict == "ERROR" else ())):
+        return [f"{where}: path {path!r}"]
+    if candidates != made and (verdict != "ERROR" or candidates is not None):
+        problems.append(
+            f"{where}: candidates {candidates!r}, the samples with a call are {made}"
+        )
+    if verdict == "ERROR" or path is None:
+        return problems
+    if not made or path == NO_CANDIDATES:
+        if (path, gate, verdict, row.get("ran_vote")) != (
+            NO_CANDIDATES,
+            None,
+            "NO_DRAFTS",
+            None,
+        ) or made:
+            problems.append(
+                f"{where}: path {path} with {len(made)} candidates, gate {gate!r}, "
+                f"verdict {verdict}"
+            )
+        return problems
+    if not isinstance(gate, Mapping):
+        return [
+            *problems,
+            f"{where}: {len(made)} candidates on path {path} without a gate",
+        ]
+    by_index = {s.get("i"): s for s in entries}
+    cuts = gate_cuts([by_index[i] for i in made])
+    if gate.get("truncated") != cuts:
+        problems.append(
+            f"{where}: the gate message's cuts {gate.get('truncated')!r}, its candidates' "
+            f"samples give {cuts!r}"
+        )
+    retries = gate.get("retries")
+    # the wrapper retries the gate's one request at most max_retries times; "none" never
+    most = max_retries if spec.get("gate_retry") == "wrapper" else 0
+    if (
+        not isinstance(retries, int)
+        or isinstance(retries, bool)
+        or not 0 <= retries <= most
+    ):
+        problems.append(
+            f"{where}: the gate retried {retries!r} times with gate_retry "
+            f"{spec.get('gate_retry')!r} (at most {most})"
+        )
+    selection, error, reply = (
+        gate.get("selection"),
+        gate.get("error"),
+        gate.get("reply"),
+    )
+    if error:
+        want = GATE_ERROR if selection is None else None
+    elif not isinstance(selection, int) or isinstance(selection, bool):
+        want = GATE_UNPARSABLE if selection is None else None
+    elif selection == 0:
+        want = GATE_ZERO
+    else:
+        want = GATE_PICK if 1 <= selection <= len(made) else GATE_OUT_OF_RANGE
+    if path != want:
+        problems.append(
+            f"{where}: path {path} with the gate's selection {selection!r} of "
+            f"{len(made)} candidates (error {error!r})"
+        )
+    # read strictly or rescued exactly when the gate answered with an integer selection; the key
+    # is always there, and a rescued selection comes without a reason
+    integer = isinstance(selection, int) and not isinstance(selection, bool)
+    parse = gate.get("parse", "<missing>")
+    if parse not in (GATE_PARSES if integer and not error else (None,)):
+        problems.append(
+            f"{where}: the gate's parse route {parse!r} with its selection "
+            f"{selection!r} (error {error!r})"
+        )
+    elif parse == "rescued" and gate.get("reason") is not None:
+        problems.append(
+            f"{where}: a rescued selection with the reason {gate.get('reason')!r}"
+        )
+    if not error and (
+        gate.get("input_tokens") is None
+        or not isinstance(reply, str)
+        or len(reply) > GATE_REPLY_CHARS
+    ):
+        problems.append(
+            f"{where}: the gate answered without tokens or a reply cut at {GATE_REPLY_CHARS}"
+        )
+    if (verdict == "GATE") != (path == GATE_PICK) or (
+        path != GATE_PICK and verdict not in ("SELECT", "FALLBACK")
+    ):
+        problems.append(f"{where}: verdict {verdict} on path {path}")
+    elif verdict == "GATE" and want == GATE_PICK:
+        # the executed reply is the picked candidate's own sample, every call of it
+        picked = next(s for s in entries if s.get("i") == made[selection - 1])
+        taken = row.get("taken") or {}
+        if (taken.get("sample"), taken.get("tool"), _sequence(taken)) != (
+            picked.get("i"),
+            picked.get("tool"),
+            _sequence(picked),
+        ) or (row.get("code"), row.get("fallback")) != (picked.get("code"), None):
+            problems.append(
+                f"{where}: the gate picked candidate {selection} (sample {picked.get('i')}, "
+                f"draft {picked.get('code')}), but sample {taken.get('sample')!r} ran with "
+                f"{_sequence(taken)} as {row.get('code')!r}"
+            )
+    drafts = list(row.get("drafts") or [])
+    if row.get("ran_vote") != (
+        bool(drafts) and row.get("code") == drafts[0].get("code")
+    ):
+        problems.append(
+            f"{where}: ran_vote {row.get('ran_vote')!r} with code {row.get('code')!r}"
+        )
+    return problems
+
+
+def _count(value: Any) -> float:
+    """A logged count or duration; 0 for anything that is not a number (a malformed row)."""
+    numeric = isinstance(value, (int, float)) and not isinstance(value, bool)
+    return value if numeric else 0
+
+
+def steps_summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Aggregate one episode's samples, gate decisions, senior calls and costs."""
+    kinds = ("most_frequent", "first_sample", "worker_request")
+    out: dict[str, Any] = {
+        "mode": QG4,
+        "steps": len(rows),
+        "by_verdict": dict.fromkeys(QG4_VERDICTS, 0),
+        "fallbacks": dict.fromkeys(kinds, 0),
+        "unanimous": 0,
+        "samples": 0,
+        "samples_failed": 0,
+        "samples_without_call": 0,
+        "sample_input_tokens": 0,
+        "sample_output_tokens": 0,
+        "samples_latency_s": 0.0,
+        "gpt6_requests": 0,
+        "choice_errors": 0,
+        "selected_after_error": 0,
+        "chose_most_frequent": 0,
+        "chose_vote": 0,
+        "unanimous_selections": 0,
+        "gpt6_output_tokens": 0,
+        "gpt6_latency_s": 0.0,
+        "by_path": dict.fromkeys(QG4_PATHS, 0),
+        "gpt6_steps": 0,
+        "gate_requests": 0,
+        "gate_errors": 0,
+        "gate_input_tokens": 0,
+        "gate_output_tokens": 0,
+        "gate_latency_s": 0.0,
+        "gate_cuts": 0,
+        "gate_retries": 0,
+        "gate_retry_wait_s": 0.0,
+        "gate_error_gpt6_requests": 0,
+        "ran_vote": 0,
+    }
+    for row in rows:
+        verdict = (
+            row.get("verdict") if row.get("verdict") in out["by_verdict"] else "ERROR"
+        )
+        out["by_verdict"][verdict] += 1
+        if row.get("fallback") in out["fallbacks"]:
+            out["fallbacks"][row["fallback"]] += 1
+        out["unanimous"] += bool(row.get("unanimous"))
+        for sample in row.get("samples") or []:
+            out["samples"] += 1
+            out["samples_failed"] += bool(sample.get("error"))
+            out["samples_without_call"] += (
+                not sample.get("error") and sample.get("tool") is None
+            )
+            out["sample_input_tokens"] += int(sample.get("input_tokens") or 0)
+            out["sample_output_tokens"] += int(sample.get("output_tokens") or 0)
+        out["samples_latency_s"] += float(row.get("drafts_latency_s") or 0.0)
+        gate = row.get("gate") if isinstance(row.get("gate"), Mapping) else None
+        if row.get("path") in out["by_path"]:
+            out["by_path"][row["path"]] += 1
+        out["gpt6_steps"] += bool(row.get("attempts"))
+        out["gate_requests"] += gate is not None
+        out["gate_errors"] += bool(gate and gate.get("error"))
+        out["gate_input_tokens"] += int((gate or {}).get("input_tokens") or 0)
+        out["gate_output_tokens"] += int((gate or {}).get("output_tokens") or 0)
+        out["gate_latency_s"] += float((gate or {}).get("latency_s") or 0.0)
+        cuts, retries, wait_s = (
+            (gate or {}).get(k) for k in ("truncated", "retries", "retry_wait_s")
+        )
+        out["gate_cuts"] += len(cuts) if isinstance(cuts, list) else 0
+        out["gate_retries"] += _count(retries)
+        out["gate_retry_wait_s"] += _count(wait_s)
+        if row.get("path") == GATE_ERROR:
+            out["gate_error_gpt6_requests"] += len(row.get("attempts") or [])
+        out["ran_vote"] += row.get("ran_vote") is True
+        attempts = row.get("attempts") or []
+        out["gpt6_requests"] += len(attempts)
+        errors = len(row.get("choice_errors") or [])
+        out["choice_errors"] += errors
+        out["selected_after_error"] += bool(errors) and verdict == "SELECT"
+        out["chose_most_frequent"] += row.get("chose_most_frequent") is True
+        out["chose_vote"] += row.get("chose_vote") is True
+        out["unanimous_selections"] += (
+            bool(row.get("unanimous")) and verdict == "SELECT"
+        )
+        out["gpt6_output_tokens"] += sum(
+            int(a.get("output_tokens") or 0) for a in attempts
+        )
+        out["gpt6_latency_s"] += sum(float(a.get("latency_s") or 0.0) for a in attempts)
+    for key in (
+        "samples_latency_s",
+        "gpt6_latency_s",
+        "gate_latency_s",
+        "gate_retry_wait_s",
+    ):
+        out[key] = round(out[key], 3)
+    return out
+
+
+STEP_KEY = "cope_step"
+SAMPLE = "cope_sample"
+GATE = "cope_gate"
+
+
+def _call_problems(
+    n: int,
+    row: Mapping[str, Any],
+    samples: Sequence[Mapping[str, Any]],
+    gates: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    """Where step ``n``'s sample and gate rows disagree with its step row."""
+    problems: list[str] = []
+    entries = {s.get("i"): s for s in row.get("samples") or []}
+    error_step = row.get("verdict") == "ERROR"
+    got = [s.get("sample") for s in samples]
+    if got != sorted(entries) and not (error_step and set(got) <= set(entries)):
+        problems.append(
+            f"step {n}: sample rows {got}, the step row lists {sorted(entries)}"
+        )
+    for call in samples:
+        entry = entries.get(call.get("sample")) or {}
+        if bool(call.get("error")) != bool(entry.get("error")) or call.get(
+            "latency_s"
+        ) != entry.get("latency_s"):
+            problems.append(
+                f"step {n}: sample row {call.get('sample')} disagrees with its entry"
+            )
+        elif not call.get("error") and [
+            call.get(k) for k in ("input_tokens", "output_tokens")
+        ] != [entry.get(k) for k in ("input_tokens", "output_tokens")]:
+            problems.append(
+                f"step {n}: sample row {call.get('sample')} tokens disagree with its entry"
+            )
+        if call.get("parallel") != len(entries) and not error_step:
+            problems.append(
+                f"step {n}: sample row {call.get('sample')} parallel {call.get('parallel')!r}"
+            )
+    gate = row.get("gate") if isinstance(row.get("gate"), Mapping) else None
+    if len(gates) != (gate is not None):
+        problems.append(
+            f"step {n}: {len(gates)} gate rows, the step row has {'a' if gate else 'no'} gate"
+        )
+    elif gate is not None:
+        call = gates[0]
+        if call.get("cancelled"):
+            if not error_step:
+                problems.append(
+                    f"step {n}: a cancelled gate row in a {row.get('verdict')} step"
+                )
+        elif bool(call.get("error")) != bool(gate.get("error")) or (
+            not call.get("error")
+            and [call.get(k) for k in ("input_tokens", "output_tokens")]
+            != [gate.get(k) for k in ("input_tokens", "output_tokens")]
+        ):
+            problems.append(
+                f"step {n}: the gate row disagrees with the step row's gate"
+            )
+        if call.get("retries") != gate.get("retries"):
+            problems.append(
+                f"step {n}: the gate row's retries {call.get('retries')!r}, the gate's {gate.get('retries')!r}"
+            )
+    return problems
+
+
+def check(
+    path: Path,
+    want: Mapping[str, Any],
+    *,
+    require_config_row: bool = True,
+    result_valid: bool = True,
+    gate_max_retries: int = API_RETRIES,
+) -> dict[str, Any]:
+    """Check a COPE launch's ``escalation.jsonl`` (see the module docstring)."""
+    spec = want["spec"]
+    counts: dict[str, Any] = {
+        "requests": 0,
+        "worker_calls": 0,
+        "worker_errors": 0,
+        "senior_calls": 0,
+        "senior_errors": 0,
+        "senior_by_reason": {SELECT: 0},
+        "errors_trigger": 0,
+        "vetoes": 0,
+        "after_guidance_calls": 0,
+        "gate_calls": 0,
+        "gate_errors": 0,
+        "baseline": {"name": "cope"},
+    }
+    rows, evidence, problems = read_evidence(
+        path, want, require_config_row, result_valid
+    )
+    if not evidence["log"]:
+        return {
+            "ok": not problems,
+            "problems": problems,
+            "evidence": evidence,
+            "counts": counts,
+        }
+    steps: dict[Any, list[Mapping[str, Any]]] = {}
+    calls: dict[tuple[Any, str], list[Mapping[str, Any]]] = {}
+    for row in rows:
+        if "config" in row:
+            continue
+        if STEP_KEY in row:
+            if isinstance(row.get("spec"), dict):
+                steps.setdefault(row.get(STEP_KEY), []).append(row["spec"])
+            else:
+                problems.append(f"step row {row.get(STEP_KEY)!r} without its spec row")
+            continue
+        role, reason = row.get("role"), row.get("reason")
+        kind = {
+            ("worker", SAMPLE): "sample",
+            ("gate", GATE): "gate",
+            ("senior", SELECT): "senior",
+            ("worker", FALLBACK): "worker",
+        }.get((role, reason))
+        if kind is None or "request" not in row:
+            problems.append(
+                f"a COPE log has no {role or list(row)[:2]} row ({reason!r}, request {row.get('request')})"
+            )
+            continue
+        expected_model = want["senior" if kind == "senior" else "worker"]
+        if row.get("model") != expected_model:
+            problems.append(
+                f"request {row['request']}: {kind} model {row.get('model')!r}, expected {expected_model!r}"
+            )
+        calls.setdefault((row.get("request"), kind), []).append(row)
+        failed = "error" in row or bool(row.get("cancelled"))
+        if kind in ("sample", "worker"):
+            counts["worker_errors" if failed else "worker_calls"] += 1
+        elif kind == "gate":
+            counts["gate_errors" if failed else "gate_calls"] += 1
+        else:
+            counts["senior_errors" if failed else "senior_calls"] += 1
+            if not failed:
+                counts["senior_by_reason"][SELECT] += 1
+    numbers = sorted(n for n in steps if isinstance(n, int) and not isinstance(n, bool))
+    if len(numbers) != len(steps) or numbers != list(range(1, len(numbers) + 1)):
+        problems.append(
+            f"step rows at requests {sorted(steps, key=str)[:12]}, expected 1..{len(steps)}"
+        )
+    if stray := sorted({n for n, _ in calls} - set(steps), key=str):
+        problems.append(f"requests {stray[:10]} without a step row")
+    for n in numbers:
+        if len(steps[n]) != 1:
+            problems.append(f"request {n}: {len(steps[n])} step rows, expected 1")
+            continue
+        row = steps[n][0]
+        problems.extend(
+            step_problems(f"spec row {n}", row, spec, gate_max_retries=gate_max_retries)
+        )
+        problems.extend(
+            _call_problems(
+                n, row, calls.get((n, "sample"), []), calls.get((n, "gate"), [])
+            )
+        )
+        seniors, workers = calls.get((n, "senior"), []), calls.get((n, "worker"), [])
+        attempts = [a.get("tools") for a in row.get("attempts") or []]
+        own = row.get("fallback") == "worker_request"
+        if row.get("verdict") == "ERROR":
+            if n != numbers[-1]:
+                problems.append(f"spec row {n}: a failed step before the last")
+            sent_ok = [
+                r.get("tools")
+                for r in seniors
+                if "error" not in r and not r.get("cancelled")
+            ] == attempts and len(workers) <= 1
+        else:
+            sent_ok = (
+                [r.get("tools") for r in seniors] == attempts
+                and len(workers) == own
+                and not any(
+                    "error" in r or r.get("cancelled") for r in seniors + workers
+                )
+            )
+        if not sent_ok:
+            problems.append(
+                f"request {n}: GPT-6 rows {[r.get('tools') for r in seniors]} and {len(workers)} worker "
+                f"rows for a {row.get('verdict')} step with attempts {attempts}"
+            )
+        # the request after a tool error is the step's attempt 2, as in a verify turn
+        numbered = [r.get("attempt") for r in seniors]
+        if numbered != [None, *range(2, len(seniors) + 1)][: len(seniors)]:
+            problems.append(f"request {n}: GPT-6 rows numbered {numbered}")
+    counts["requests"] = len(numbers)
+    counts["baseline"].update(
+        steps_summary([steps[n][0] for n in numbers if len(steps[n]) == 1])
+    )
+    evidence["step_rows"] = len(numbers)
+    return {
+        "ok": not problems,
+        "problems": problems,
+        "evidence": evidence,
+        "counts": counts,
+    }

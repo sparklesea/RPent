@@ -36,6 +36,7 @@ EXPECTED_ROBOTS = (
     "robocasa",
     "robodojo",
     "robotwin",
+    "robotwin_compact",
     "yam",
 )
 
@@ -112,6 +113,8 @@ PROMPT_VARIABLES = {
         "output_dir": Path("/output"),
     },
 }
+
+PROMPT_VARIABLES["robotwin_compact"] = PROMPT_VARIABLES["robotwin"]
 
 
 def _format_fields(template: str) -> set[str]:
@@ -228,6 +231,14 @@ def test_run_config_and_robot_spec_are_frozen_contract_values() -> None:
     spec = get_robot_spec("libero")
     with pytest.raises(FrozenInstanceError):
         spec.name = "changed"  # type: ignore[misc]
+
+
+def test_robotwin_compact_reuses_the_base_runtime_contract() -> None:
+    compact = get_robot_spec("robotwin_compact")
+    base = get_robot_spec("robotwin")
+
+    assert compact.dashboard == base.dashboard
+    assert compact.supports_exploration is False
 
 
 def test_robotwin_runtime_contracts_contain_execution_critical_metadata() -> None:

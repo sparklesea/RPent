@@ -970,3 +970,197 @@ def test_offline_http_planner_preserves_non_streaming_responses():
         assert returned.function.name == "finish"
         assert json.loads(returned.function.arguments) == FINISH_ARGS
         server.assert_complete()
+
+
+def test_qwen_without_reasoning_disables_provider_thinking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in (
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    from rpent.planner.api_loop import _build_model_settings
+
+    provider = OpenAIProvider(base_url="http://localhost:1/v1", api_key="test")
+    qwen = OpenAIChatModel("qwen3.6-27b", provider=provider)
+    other = OpenAIChatModel("glm-5.2", provider=provider)
+
+    assert _build_model_settings(qwen, 64, "none")["extra_body"] == {
+        "enable_thinking": False
+    }
+    assert "extra_body" not in _build_model_settings(qwen, 64, "low")
+    assert "extra_body" not in _build_model_settings(other, 64, "none")
+
+
+def test_qwen_settings_see_through_retry_wrapper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    from rpent.planner.api_loop import _build_model_settings
+    from rpent.planner.retry import RetryingModel
+
+    provider = OpenAIProvider(base_url="http://localhost:1/v1", api_key="test")
+    qwen = RetryingModel(OpenAIChatModel("qwen3.6-27b", provider=provider))
+
+    assert _build_model_settings(qwen, 64, "none")["extra_body"] == {
+        "enable_thinking": False
+    }
+
+
+def test_qwen_settings_see_through_tool_args_repair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # RPENT_COERCE_TOOL_ARGS=1 wraps the planner model; without escalation the
+    # thinking switch must still reach a Qwen worker.
+    for name in ("ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    from rpent.planner.api_loop import _build_model_settings
+    from rpent.planner.retry import RetryingModel
+    from rpent.planner.tool_args import ToolArgsRepairModel
+
+    provider = OpenAIProvider(base_url="http://localhost:1/v1", api_key="test")
+    qwen = ToolArgsRepairModel(
+        RetryingModel(OpenAIChatModel("qwen3.6-27b", provider=provider))
+    )
+
+    assert _build_model_settings(qwen, 64, "none")["extra_body"] == {
+        "enable_thinking": False
+    }
+
+
+def test_history_image_budget_is_configurable(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    from rpent.planner.api_loop import _prune_history_images
+
+    frame = BinaryContent(data=b"x" * (3 * 1024 * 1024), media_type="image/png")
+    history = [
+        ModelRequest(parts=[UserPromptPart(content=["step", frame])]) for _ in range(4)
+    ]
+
+    def kept(messages: list) -> int:
+        return sum(
+            isinstance(item, BinaryContent)
+            for message in messages
+            for item in message.parts[0].content
+        )
+
+    monkeypatch.delenv("RPENT_MAX_HISTORY_IMAGE_MIB", raising=False)
+    assert kept(_prune_history_images(history)) == 2  # 4 MiB default, 2 newest kept
+    monkeypatch.setenv("RPENT_MAX_HISTORY_IMAGE_MIB", "10")
+    assert kept(_prune_history_images(history)) == 3
+    monkeypatch.setenv("RPENT_MAX_HISTORY_IMAGE_MIB", "0")
+    assert _prune_history_images(history) is history
+
+
+def test_timeout_excludes_shared_perception_wait(tmp_path):
+    async def stream(messages, info):
+        await asyncio.sleep(0.2)
+        yield finish()
+
+    toolkit = RobotToolkit(Events())
+    started = time.perf_counter()
+    toolkit.excluded_wait_s = lambda: time.perf_counter() - started
+    result, _, _ = solve(
+        tmp_path, FunctionModel(stream_function=stream), toolkit=toolkit, timeout_s=0.1
+    )
+    assert result.error is None and result.finish_result
+    assert result.stats["excluded_wait_s"] >= 0.2
+    assert result.stats["active_elapsed_s"] < 0.1
+
+
+@pytest.mark.parametrize("notes,answer_at,expected", [(0, 2, 1), (2, 2, 2), (2, 5, 3)])
+def test_continue_notes_preserve_history_and_budget(
+    tmp_path, monkeypatch, notes, answer_at, expected
+):
+    monkeypatch.setenv("RPENT_CONTINUE_NOTES", str(notes))
+    calls = []
+
+    async def stream(messages, info):
+        calls.append(user_texts(messages))
+        yield finish() if len(calls) == answer_at else "thinking"
+
+    result, _, _ = solve(tmp_path, FunctionModel(stream_function=stream))
+    assert result.error is None
+    assert len(calls) == result.stats["requests"] == expected
+    assert bool(result.finish_result) == (expected == answer_at)
+    if expected > 1:
+        assert calls[1][0] == "Do the task."
+        assert calls[1][-1].startswith("[harness] Your last reply")
+
+
+def test_streamed_tool_arguments_are_repaired_before_dispatch(tmp_path):
+    from pydantic_ai.messages import ModelResponse, ToolCallPart
+
+    from rpent.planner.tool_args import ToolArgsRepairModel
+
+    def respond(messages, info):
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart("move", '{"x":00.1}')])
+        return ModelResponse(parts=[ToolCallPart("finish", FINISH_ARGS)])
+
+    toolkit = RobotToolkit(Events())
+    toolkit.register(
+        "move",
+        lambda x: {"x": x},
+        {"type": "object", "properties": {"x": {"type": "number"}}},
+    )
+    result, _, _ = solve(
+        tmp_path, ToolArgsRepairModel(FunctionModel(respond)), toolkit=toolkit
+    )
+    assert result.error is None and result.finish_result
+    assert toolkit.calls == [("move", {"x": 0.1}), ("finish", FINISH_ARGS)]
+
+
+def test_escalation_keeps_only_latest_tool_image_for_senior(tmp_path):
+    from pydantic_ai.messages import ModelResponse, ToolCallPart
+
+    from rpent.planner.baselines import latest_images
+    from rpent.planner.escalation import EscalationModel
+    from rpent.planner.routellm import router_view
+
+    def worker(messages, info):
+        return ModelResponse(parts=[ToolCallPart("observe", {})])
+
+    def senior(messages, info):
+        assert len(latest_images(messages)) == 1
+        assert (
+            sum(
+                isinstance(i, BinaryContent)
+                for m in messages
+                for part in m.parts
+                if isinstance(part, ToolReturnPart)
+                for i in part.content
+            )
+            == 1
+        )
+        assert json.loads(router_view(messages, "task")["result"]) == {"position": 1}
+        return ModelResponse(parts=[ToolCallPart("finish", FINISH_ARGS)])
+
+    model = EscalationModel(
+        FunctionModel(worker),
+        FunctionModel(senior),
+        plan=False,
+        checkin=2,
+        max_share=1,
+        senior_max_images=1,
+    )
+    result, toolkit, _ = solve(tmp_path, model)
+    assert result.error is None and result.finish_result
+    assert [name for name, _ in toolkit.calls] == ["observe", "observe", "finish"]
+    assert result.stats["requests"] == 3
