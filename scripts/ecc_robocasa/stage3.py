@@ -40,6 +40,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.ecc_robocasa import common as C  # noqa: E402
+from scripts.ecc_robocasa import final_test as FT  # noqa: E402
 from scripts.ecc_robocasa import hybrid_episode as H  # noqa: E402
 from scripts.ecc_robocasa import reflect as R  # noqa: E402
 from scripts.ecc_robocasa import stage1 as S1  # noqa: E402
@@ -128,6 +129,7 @@ def rules_input(
     """
     s3 = cfg["stage3"]
     info: dict[str, Any]
+    ladder = None
     if s3["s2_product"]:
         from scripts.ecc_robocasa import stage2 as S2
 
@@ -136,6 +138,7 @@ def rules_input(
         if not check.get("ok"):
             raise SystemExit(f"the stage-2 product {product} does not verify: {check}")
         doc = C.read_json(product / "RULES.json") or {}
+        ladder = FT.product_ladder(doc)
         folder = product / doc["rules"]
         info = {
             "kind": "s2_product",
@@ -153,10 +156,16 @@ def rules_input(
     else:
         raise SystemExit("set stage3.s2_product (the frozen stage-2 product folder)")
     rules, files, problems = {}, {}, []
+    rungs = {}
     for _, task in tasks:
         path = folder / name.format(task=task)
         try:
-            rules[task] = parse_rule(json.loads(path.read_text()))
+            raw = json.loads(path.read_text())
+            rules[task] = parse_rule(raw)
+            normalized = {**raw, "rule": rules[task].as_json()}
+            rungs[task] = FT.parse_rule(
+                normalized, ladder=ladder, allow_off_ladder=True
+            )["rung"]
             files[task] = C.sha256_file(path)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             problems.append(f"{task}: {path.name}: {exc}")
@@ -168,6 +177,7 @@ def rules_input(
         folder=str(folder),
         name=name,
         files=files,
+        rungs=rungs,
         rules_sha256=C.canonical_hash({t: r.as_json() for t, r in rules.items()}),
     )
     return rules, info
@@ -203,11 +213,17 @@ class Stage3(C.Stage):
         tasks: list[tuple[str, str]],
         rules: Mapping[str, H.Rule],
         corpus: Path,
+        rungs: Mapping[str, int | None] | None = None,
     ):
         self.cfg = cfg
         self.layout = layout
         self.tasks = tasks
         self.rules = dict(rules)
+        self.rungs = (
+            dict(rungs)
+            if rungs is not None
+            else {t: rung_of(r) for t, r in rules.items()}
+        )
         self.corpus = Path(corpus)
         self.seed = int(cfg["stage3"]["seed"])
         self.budget = budget(cfg)
@@ -366,7 +382,7 @@ class Stage3(C.Stage):
                     "index": e,
                     "seed": self.seed_of(e),
                     "rule": self.rules[task].as_json(),
-                    "rung": rung_of(self.rules[task]),
+                    "rung": self.rungs[task],
                     "corrections": {"path": str(path), **info},
                     "entries": len(memory),
                     **(
@@ -1312,7 +1328,7 @@ class Stage3(C.Stage):
             "split": self.split_of[task],
             "seed": self.seed,
             "rule": rule.as_json(),
-            "rung": rung_of(rule),
+            "rung": self.rungs[task],
             "status": status,
             "solved": solved,
             "episodes": len(valid),
@@ -2035,7 +2051,7 @@ def make_manifest(
                 "split": s,
                 "task": t,
                 "rule": rules[t].as_json(),
-                "rung": rung_of(rules[t]),
+                "rung": inputs["rules"]["rungs"][t],
             }
             for s, t in tasks
         ],
@@ -2125,8 +2141,8 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
     try:
         rules, info = rules_input(cfg, tasks)
         counts: dict[str, int] = {}
-        for rule in rules.values():
-            rung = rung_of(rule)
+        for task, rule in rules.items():
+            rung = info["rungs"][task]
             name = rule.config_name(rung) if rung else f"off-ladder {rule.as_json()}"
             counts[name] = counts.get(name, 0) + 1
         source = (
@@ -2248,6 +2264,7 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
             tasks[:1],
             rules,
             Path(corpus or "<stage-1 corpus>"),
+            info["rungs"],
         )
         job = stage.jobs()[0]
         eps = C.endpoints_from_config(cfg)
@@ -2293,7 +2310,11 @@ def build(
         )
     inputs = {"s1": s1, "rules": rules_info}
     fresh = make_manifest(cfg, layout.root.name, tasks, inputs, rules)
-    return Stage3(cfg, layout, tasks, rules, Path(s1["corpus"])), fresh, inputs
+    return (
+        Stage3(cfg, layout, tasks, rules, Path(s1["corpus"]), rules_info["rungs"]),
+        fresh,
+        inputs,
+    )
 
 
 def drain_limit_s(stage: Stage3) -> float:
@@ -2502,7 +2523,14 @@ def load_stage(
     return (
         layout,
         manifest,
-        Stage3(cfg, layout, tasks, rules, Path(manifest["inputs"]["s1"]["corpus"])),
+        Stage3(
+            cfg,
+            layout,
+            tasks,
+            rules,
+            Path(manifest["inputs"]["s1"]["corpus"]),
+            {t["task"]: t["rung"] for t in manifest["tasks"]},
+        ),
     )
 
 

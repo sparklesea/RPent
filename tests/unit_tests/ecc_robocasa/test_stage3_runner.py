@@ -527,3 +527,22 @@ def test_config_refuses_reserved_seeds(ecc):
         env.config.write_text(json.dumps(cfg))
         with pytest.raises(ValueError, match="stage3.seed"):
             S3.load_config(env.config)
+
+
+def test_stage3_uses_the_search_ladder_for_the_manifest_and_episodes(ecc, tmp_path):
+    env = S3Env(ecc, ["CloseFridge"], scenario={})
+    cfg = S3.load_config(env.config)
+    path = Path(cfg["stage3"]["s2_rules"]) / "CloseFridge.json"
+    path.write_text(
+        json.dumps(
+            {
+                "rule": {"gpt_plan": False, "checkin_K": 6, "errors_N": 4},
+                "ladder": ["c1_qwenplan_K6_N4", "c2_gptplan_K6_N4"],
+                "rung": 1,
+            }
+        )
+    )
+    args = type("A", (), {"tasks": None, "limit": 0})()
+    stage, manifest, _ = S3.build(cfg, args, C.RunLayout(tmp_path / "run"))
+    assert manifest["tasks"][0]["rung"] == 1
+    assert stage.rungs["CloseFridge"] == 1
