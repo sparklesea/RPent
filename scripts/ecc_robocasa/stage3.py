@@ -2139,17 +2139,19 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
         print(f"  stage-1 product: NOT READY ({exc})")
     rules: dict[str, H.Rule] = {}
     try:
-        rules, info = rules_input(cfg, tasks)
+        rules, rule_info = rules_input(cfg, tasks)
         counts: dict[str, int] = {}
         for task, rule in rules.items():
-            rung = info["rungs"][task]
+            rung = rule_info["rungs"][task]
             name = rule.config_name(rung) if rung else f"off-ladder {rule.as_json()}"
             counts[name] = counts.get(name, 0) + 1
         source = (
-            "verified stage-2 product" if info["kind"] == "s2_product" else info["kind"]
+            "verified stage-2 product"
+            if rule_info["kind"] == "s2_product"
+            else rule_info["kind"]
         )
         print(
-            f"  stage-2 rules {info['folder']} ({source}): {len(rules)} tasks; {dict(sorted(counts.items()))}"
+            f"  stage-2 rules {rule_info['folder']} ({source}): {len(rules)} tasks; {dict(sorted(counts.items()))}"
         )
     except SystemExit as exc:
         print(f"  stage-2 rules: NOT READY ({exc})")
@@ -2264,7 +2266,7 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
             tasks[:1],
             rules,
             Path(corpus or "<stage-1 corpus>"),
-            info["rungs"],
+            rule_info["rungs"],
         )
         job = stage.jobs()[0]
         eps = C.endpoints_from_config(cfg)
