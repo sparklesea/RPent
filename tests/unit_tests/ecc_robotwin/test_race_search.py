@@ -162,3 +162,24 @@ echo "$@"
     )
     (tmp_path / "escalation.jsonl").write_text('{"role":"senior"}\n{"role":')
     assert collab.parse_episode(tmp_path)["gpt_calls"] == 1
+
+
+def test_paper_preset_ignores_inherited_experiment_switches():
+    preset = Path(__file__).resolve().parents[3] / "scripts/race_paper.sh"
+    stale = (
+        "RPENT_QWEN_ROUTER",
+        "RPENT_QWEN_WAIT",
+        "RPENT_ESCALATION_TAKEOVER",
+        "RPENT_CANDIDATE_SELECTION",
+    )
+    result = subprocess.check_output(
+        ["bash", str(preset), "env"],
+        env={**os.environ, **dict.fromkeys(stale, "1")},
+        text=True,
+    )
+    env = dict(line.split("=", 1) for line in result.splitlines() if "=" in line)
+    assert not set(stale).intersection(env)
+    assert (
+        env["RPENT_ESCALATION_STALL"] == "off"
+        and env["RPENT_ESCALATION_MAX_VETOES"] == "0"
+    )

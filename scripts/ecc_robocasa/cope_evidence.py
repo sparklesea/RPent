@@ -20,7 +20,6 @@ to the runtime configuration, gate prompt and routing.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import string
 from collections.abc import Mapping, Sequence
@@ -58,20 +57,10 @@ GATE_ARGS_CHARS = 1000
 #: How the gate's selection was read (``rpent.planner.spec_steps.GATE_PARSES``, a gate's
 #: ``parse``): from the first JSON object that decodes, or rescued when none decodes.
 GATE_PARSES = ("strict", "rescued")
-#: ``qg4``'s gate message (``GATE_HEADER``, ``GATE_CANDIDATE``, ``GATE_CALL`` and
-#: ``GATE_CALLS_JOIN`` of ``rpent.planner.spec_steps``): with the two cuts, the template
-#: a qg4 config row hashes (:func:`gate_template_sha256`).
-GATE_HEADER = (
-    "[gate] Below are up to 4 candidate next steps proposed for the robot. Judge "
-    "each against the task goal, the current robot state and the remaining step "
-    "budget. Select a candidate only if it is safe and useful now. If no candidate "
-    "is acceptable, select 0. Do not propose a new action and do not call any tool. "
-    'Reply with JSON only: {"selection": <candidate number, or 0>, "reason": '
-    '"<short reason>"}'
+# Frozen independently of the planner so changes to the gate prompt fail replay.
+GATE_TEMPLATE_SHA256 = (
+    "d0a5e4555a1caa4169c496f860646cad20c6888ba62ca86bc4ea30c213d125f5"
 )
-GATE_CANDIDATE = "Candidate {n}: {text} / calls: {calls}"
-GATE_CALL = "{tool}({args})"
-GATE_CALLS_JOIN = "; "
 #: ``qg4``'s ``gate_retry`` (``RPENT_SPEC_GATE_RETRY``, no default): the gate's request
 #: through Qwen's retry wrapper, or sent once (``rpent.planner.spec_verify.GATE_RETRIES``).
 GATE_RETRIES = ("wrapper", "none")
@@ -82,22 +71,6 @@ API_RETRIES = 8
 #: Tool errors a verify turn returns for ``choose_draft`` without an offered code
 #: (``rpent.planner.spec_verify.MAX_CHOICE_ERRORS``): the senior is asked again in the turn.
 SPEC_CHOICE_ERRORS = 1
-#: State-changing RoboCasa tools (``robots/robocasa/tools.py`` primitives): a draft's step type.
-ACT_TOOLS = frozenset(
-    {
-        "move_to",
-        "move_delta",
-        "rotate_pitch",
-        "set_gripper",
-        "release",
-        "scripted_grasp",
-        "rldx_skill",
-        "rldx_arm",
-        "navigate_to",
-        "move_base",
-        "reset",
-    }
-)
 
 
 def spec_config(mode: str, *, choice_enum: str, gate_retry: str) -> dict[str, Any]:
@@ -120,23 +93,6 @@ def spec_config(mode: str, *, choice_enum: str, gate_retry: str) -> dict[str, An
         "choice_enum": "fixed",
         "gate_retry": gate_retry,
     }
-
-
-def gate_template_sha256() -> str:
-    """The ``gate_template_sha256`` a qg4 config row must record.
-
-    As RPent's ``spec_steps.gate_template_sha256``: sha256 of the gate message's
-    wording, formats and both cuts.
-    """
-    template = [
-        GATE_HEADER,
-        GATE_CANDIDATE,
-        GATE_CALL,
-        GATE_CALLS_JOIN,
-        GATE_TEXT_CHARS,
-        GATE_ARGS_CHARS,
-    ]
-    return hashlib.sha256(json.dumps(template).encode()).hexdigest()
 
 
 def api_retries(env: Mapping[str, str]) -> int:
@@ -647,120 +603,6 @@ def steps_summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 STEP_KEY = "cope_step"
 SAMPLE = "cope_sample"
 GATE = "cope_gate"
-#: The draft-batch rows' key and the config row's rule name under the Qwen API-wait rule
-#: (``rpent.planner.cope.BATCH_KEY``, ``BATCH_RULE``).
-BATCH_KEY = "cope_batch"
-BATCH_RULE = "max_F"
-
-
-def qwen_wait_rule(env: Mapping[str, str]) -> tuple[float, float, float, float] | None:
-    """The Qwen API-wait rule's F coefficients (a, b, c, d) in an episode with ``env``, or None when off.
-
-    As ``rpent.planner.timing``: on with ``RPENT_QWEN_WAIT=1``, F from ``RPENT_QWEN_WAIT_F``.
-    """
-    if str(env.get("RPENT_QWEN_WAIT", "")) != "1":
-        return None
-    coef = tuple(float(x) for x in str(env.get("RPENT_QWEN_WAIT_F", "")).split(","))
-    if len(coef) != 4 or any(not x >= 0.0 for x in coef):
-        raise ValueError(
-            f"RPENT_QWEN_WAIT_F {env.get('RPENT_QWEN_WAIT_F')!r} is not four nonnegative numbers"
-        )
-    return coef  # type: ignore[return-value]
-
-
-def f_s(
-    coef: Sequence[float], input_tokens: Any, cached_tokens: Any, output_tokens: Any
-) -> float:
-    """The rule's no-wait inference time F of one request (``rpent.planner.timing._QwenWait.f_s``)."""
-    a, b, c, d = coef
-    cached = max(0, int(cached_tokens or 0))
-    uncached = max(0, int(input_tokens or 0) - cached)
-    return (
-        a
-        + b * uncached / 1000.0
-        + c * cached / 1000.0
-        + d * max(0, int(output_tokens or 0)) / 100.0
-    )
-
-
-def _batch_problems(
-    n: int,
-    batches: Sequence[Mapping[str, Any]],
-    samples: Sequence[Mapping[str, Any]],
-    coef: Sequence[float] | None,
-) -> list[str]:
-    """A step's draft-batch row against its sample rows: one row exactly when the rule is on and the step
-    sampled, its wall time the batch's, every returned draft's F from its tokens, and the exclusion
-    ``max(0, wall - max_i F_i)`` (none returned: the whole wall)."""
-    if coef is None:
-        return (
-            [
-                f"request {n}: {len(batches)} draft-batch rows although the Qwen API-wait rule is off"
-            ]
-            if batches
-            else []
-        )
-    if not samples:
-        return (
-            [f"request {n}: a draft-batch row without sample rows"] if batches else []
-        )
-    if len(batches) != 1:
-        return [
-            f"request {n}: {len(batches)} draft-batch rows for one batch of samples"
-        ]
-    row, problems = batches[0], []
-    walls = {r.get("batch_latency_s") for r in samples}
-    returned = sorted(
-        (r for r in samples if "error" not in r), key=lambda r: r.get("sample")
-    )
-    fs = [
-        [
-            r.get("sample"),
-            f_s(
-                coef,
-                r.get("input_tokens"),
-                r.get("cached_input_tokens"),
-                r.get("output_tokens"),
-            ),
-        ]
-        for r in returned
-    ]
-    max_f = max((f for _, f in fs), default=0.0)
-    wall = row.get("wall_s")
-    if (
-        len(walls) != 1
-        or not isinstance(wall, (int, float))
-        or abs(float(wall) - float(next(iter(walls)) or 0)) > 1e-6
-    ):
-        problems.append(
-            f"request {n}: the draft batch's wall {wall!r}, the samples' batch latency {sorted(walls, key=str)}"
-        )
-    if (row.get("drafts"), row.get("returned")) != (len(samples), len(returned)):
-        problems.append(
-            f"request {n}: the draft batch counts {row.get('drafts')!r} drafts, {row.get('returned')!r} "
-            f"returned; the samples {len(samples)}, {len(returned)}"
-        )
-    logged = row.get("F_s") or []
-    if [x[0] for x in logged] != [i for i, _ in fs] or any(
-        abs(float(x[1]) - f) > 1e-4 for x, (_, f) in zip(logged, fs)
-    ):
-        problems.append(
-            f"request {n}: the draft batch's F {logged!r}, from the samples' tokens {[[i, round(f, 4)] for i, f in fs]}"
-        )
-    if abs(float(row.get("max_F_s") or 0.0) - max_f) > 1e-4:
-        problems.append(
-            f"request {n}: the draft batch's max F {row.get('max_F_s')!r}, replayed {round(max_f, 4)}"
-        )
-    want = max(0.0, float(wall or 0.0) - max_f)
-    if (
-        not isinstance(row.get("excluded_s"), (int, float))
-        or abs(float(row["excluded_s"]) - want) > 0.0015
-    ):
-        problems.append(
-            f"request {n}: the draft batch excluded {row.get('excluded_s')!r} s, replayed {round(want, 3)} s "
-            "(max(0, wall - max F))"
-        )
-    return problems
 
 
 def _call_problems(
@@ -830,16 +672,8 @@ def check(
     require_config_row: bool = True,
     result_valid: bool = True,
     gate_max_retries: int = API_RETRIES,
-    qwen_wait: Sequence[float] | None = None,
 ) -> dict[str, Any]:
-    """Check a COPE launch's ``escalation.jsonl`` (see the module docstring).
-
-    ``qwen_wait`` is the Qwen API-wait rule's F (:func:`qwen_wait_rule`; None when the
-    rule is off): with it, every step that sampled has one draft-batch row that
-    :func:`_batch_problems` replays; without it, none may exist. Returns ``{"ok",
-    "problems", "evidence", "counts"}``; ``counts["baseline"]`` is qg4's step summary
-    (:func:`steps_summary`) with the method's name, plus the batch exclusion's total.
-    """
+    """Check a COPE launch's ``escalation.jsonl`` (see the module docstring)."""
     spec = want["spec"]
     problems: list[str] = []
     counts: dict[str, Any] = {
@@ -885,12 +719,8 @@ def check(
         problems.append("escalation.jsonl has no config row")
     steps: dict[Any, list[Mapping[str, Any]]] = {}
     calls: dict[tuple[Any, str], list[Mapping[str, Any]]] = {}
-    batches: dict[Any, list[Mapping[str, Any]]] = {}
     for row in rows:
         if "config" in row:
-            continue
-        if BATCH_KEY in row:
-            batches.setdefault(row.get(BATCH_KEY), []).append(row)
             continue
         if STEP_KEY in row:
             if isinstance(row.get("spec"), dict):
@@ -910,6 +740,11 @@ def check(
                 f"a COPE log has no {role or list(row)[:2]} row ({reason!r}, request {row.get('request')})"
             )
             continue
+        expected_model = want["senior" if kind == "senior" else "worker"]
+        if row.get("model") != expected_model:
+            problems.append(
+                f"request {row['request']}: {kind} model {row.get('model')!r}, expected {expected_model!r}"
+            )
         calls.setdefault((row.get("request"), kind), []).append(row)
         failed = "error" in row or bool(row.get("cancelled"))
         if kind in ("sample", "worker"):
@@ -927,8 +762,6 @@ def check(
         )
     if stray := sorted({n for n, _ in calls} - set(steps), key=str):
         problems.append(f"requests {stray[:10]} without a step row")
-    if stray := sorted(set(batches) - set(steps), key=str):
-        problems.append(f"draft-batch rows at requests {stray[:10]} without a step row")
     for n in numbers:
         if len(steps[n]) != 1:
             problems.append(f"request {n}: {len(steps[n])} step rows, expected 1")
@@ -940,11 +773,6 @@ def check(
         problems.extend(
             _call_problems(
                 n, row, calls.get((n, "sample"), []), calls.get((n, "gate"), [])
-            )
-        )
-        problems.extend(
-            _batch_problems(
-                n, batches.get(n, []), calls.get((n, "sample"), []), qwen_wait
             )
         )
         seniors, workers = calls.get((n, "senior"), []), calls.get((n, "worker"), [])
@@ -979,12 +807,6 @@ def check(
     counts["baseline"].update(
         steps_summary([steps[n][0] for n in numbers if len(steps[n]) == 1])
     )
-    if qwen_wait is not None:
-        counts["baseline"]["qwen_batches"] = sum(len(v) for v in batches.values())
-        counts["baseline"]["qwen_batch_excluded_s"] = round(
-            sum(float(r.get("excluded_s") or 0.0) for v in batches.values() for r in v),
-            3,
-        )
     evidence["step_rows"] = len(numbers)
     return {
         "ok": not problems,

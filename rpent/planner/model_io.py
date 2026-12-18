@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import re
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
@@ -64,17 +63,6 @@ def reply_text(response: ModelResponse) -> str:
     return "\n".join(p.content for p in response.parts if isinstance(p, TextPart))
 
 
-def decision_object(text: str) -> dict | None:
-    """Decode a router or selector response, optionally fenced as JSON."""
-    text = text.strip()
-    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL)
-    try:
-        value = json.loads(fenced.group(1) if fenced else text)
-    except ValueError:
-        return None
-    return value if isinstance(value, dict) else None
-
-
 SENIOR_LABEL = "[senior planner guidance]"
 
 
@@ -97,16 +85,12 @@ def merge_settings(
     extra: Mapping[str, Any],
     *,
     senior: bool = False,
-    selector: bool = False,
 ) -> ModelSettings:
     settings: dict[str, Any] = dict(base or {})
-    if senior or selector:
+    if senior:
         # The unified thinking flag is the worker's; the senior uses its own effort.
         settings.pop("thinking", None)
         settings.pop("extra_body", None)
-    if selector:
-        settings.pop("tool_choice", None)
-        settings.pop("parallel_tool_calls", None)
     for key, value in extra.items():
         if key == "extra_body":
             settings["extra_body"] = {**(settings.get("extra_body") or {}), **value}

@@ -31,8 +31,6 @@ import os
 import re
 import shutil
 import stat
-import statistics
-import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -65,7 +63,6 @@ from scripts.ecc_robocasa.scoring import (  # noqa: E402, F401
     score,
     scored,
     sign_flip_test,
-    takeover_summary,
     task_weighted,
 )
 
@@ -77,12 +74,6 @@ QWEN_SWITCH = "ECC_RC_ESCALATION"
 ALONE_SWITCH = "ECC_RC_SENIOR_ALONE"
 #: Images per request of a GPT-6-alone arm: the senior's cap (the gateway rejects 64-80).
 GPT6_MAX_IMAGES = 40
-#: The launcher switch a VLA-takeover arm needs.
-VLA_TAKEOVER_SWITCH = "ECC_RC_VLA_TAKEOVER"
-#: A VLA takeover's request limit and takeovers per episode when the arm sets none.
-VLA_TAKEOVER_TMAX, VLA_TAKEOVER_MAX = 8, 4
-#: How a takeover starts: after a VLA call without progress, or at random requests.
-VLA_TAKEOVER_TRIGGERS = ("vla_fail", "random")
 #: Planner types without the escalation wrapper.
 ALONE_PLANNERS = ("qwen", "gpt6")
 #: What RPent logs when the image cap and the reasoning-id switch are on (rpent/planner/api_loop.py).
@@ -102,27 +93,13 @@ FT_DEFAULTS: dict[str, Any] = {
     "evidence_policy": "stop",  # stop | warn
     "require_config_row": True,  # the escalation log's config row is the only record of N
     "launcher": [],  # episode launcher argv prefix (default: hybrid_cell.sh, as in stage 2)
-    # Frozen stage products (verified with their stage's verify()); s2_rules / s3_corrections
-    # name bare folders instead (not verified, e.g. rule files of the original LIBERO runner).
-    "products": {"s1": "", "s2": "", "s3": "", "s2_rules": "", "s3_corrections": ""},
-    "s2_rule_name": "{task}.json",  # file names in a bare s2_rules / s3_corrections folder
-    "s3_corrections_name": "{task}.md",
-    "allow_missing_corrections": False,
+    "products": {"s1": "", "s2": "", "s2_rules": ""},
+    "s2_rule_name": "{task}.json",
     "allow_off_ladder_rules": False,
-    # The S2 rules must come from the S1 corpus, the S3 corrections from both (their manifests).
     "allow_product_mismatch": False,
     "endpoints": [],  # replaces [[endpoints]] for this stage when set
     "scheduler": {},  # overrides of [scheduler] for this stage
-    # Start servers on GPUs that hold only this machine's ECC processes when their memory fits.
-    "share_own_gpus": False,
-    "gpu_apps_cmd": [
-        "nvidia-smi",
-        "--query-compute-apps=gpu_uuid,pid,used_memory",
-        "--format=csv,noheader,nounits",
-    ],
-    "gpu_uuid_cmd": ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
-    "own_process_prefixes": [],  # executables that count as this machine's ECC processes (empty: paths.venv)
-    "pairs": [],  # default --pair list, e.g. [["s3_rules_corr", "s2_rules"]]
+    "pairs": [],
     "permutations": 100000,
     "bootstrap": 10000,
     "stats_seed": 1,
@@ -138,8 +115,6 @@ FT_EXPERIMENT_KEYS = (
     "cell_order",
     "timeout_s_by_split",
     "s2_rule_name",
-    "s3_corrections_name",
-    "allow_missing_corrections",
     "allow_off_ladder_rules",
     "allow_product_mismatch",
     "arms",
@@ -151,34 +126,15 @@ ARM_KEYS = {
     "plan",
     "checkin",
     "errors",
-    "stop_verdict",
-    "takeover",
-    "max_takeovers",
-    "worker_corrections",
-    "adaptive_think",
     "corrections",
     "note",
     "max_images",
     "reasoning_ids",
-    "s2_product",
-    "vla_takeover",
-    "vla_takeover_tmax",
-    "vla_takeover_max",
-    "vla_takeover_trigger",
-    "vla_takeover_p",
     "slo_ms",
     "gate_retry",
     "router_spec",
     "router_spec_sha256",
-    "max_share",
-    "max_vetoes",
-    "stall",
-    "time_replan_frac",
-    "cells",
-    "launcher_env",
 }
-#: The lightweight trigger keys of a hybrid arm (``resolve_knobs``: ``knobs["lite"]``).
-LITE_KEYS = ("max_share", "max_vetoes", "stall", "time_replan_frac")
 #: The keys a baseline arm may set besides ``planner``, ``memory``, ``corrections`` and ``note``.
 BASELINE_ARM_KEYS = {
     "hsp_plan": (),
@@ -187,12 +143,6 @@ BASELINE_ARM_KEYS = {
     "cope": ("gate_retry",),
     "routellm": ("router_spec", "router_spec_sha256"),
 }
-#: The launcher variables an alone arm's ``launcher_env`` may replace, by planner.
-ARM_ENV_KEYS = {
-    "gpt6": ("ECC_RC_WORKER_MODEL", "ECC_RC_CRED_FILE", "ECC_RC_MAX_SHARE"),
-    "qwen": ("ECC_RC_SENIOR_MODEL", "ECC_RC_SENIOR_EFFORT", "ECC_RC_MAX_SHARE"),
-}
-#: Arm names and the names of ``[final_test.s2_products]`` (job ids and snapshot folders hold them).
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,39}")
 
 EXAMPLE_CONFIG = """\
@@ -208,18 +158,12 @@ cell_order = "seed_major"          # seed 1 of every task first, then seed 2, ..
 infra_retries = 2                  # relaunches after an invalid result (never counted as a failure)
 render_retries = 6
 evidence_policy = "stop"           # a launch whose escalation log does not match its arm stops new launches
-# share_own_gpus = true            # claim a GPU busy only with this machine's ECC processes once this run's plan fits
 pairs = []
-# launcher = ["bash", "/path/to/ecc-code/scripts/ecc_robocasa/hybrid_cell.sh"]   # the default
+# launcher = ["bash", "/path/to/RPent/scripts/ecc_robocasa/hybrid_cell.sh"]   # the default
 
 [final_test.products]              # frozen products; each must pass its stage's verify
-s1 = "/path/to/ecc/runs/s1_full/product"    # corpus/ (memory "s1")
-s2 = "/path/to/ecc/runs/s2_full/product"    # rules/<Task>.json (rule "s2"), searched on this S1 corpus
-# s3 = "/path/to/ecc/runs/s3_full/product"    # final/<Task>.md (corrections "s3"), built under these S2 rules
-
-# [final_test.s2_products]         # more frozen stage-2 products by name, for arms with s2_product
-# s2t2 = "/path/to/ecc/runs/s2t2_full/product"
-
+s1 = "/path/to/robocasa/ecc/s1_full/product"    # corpus/ (memory "s1")
+s2 = "/path/to/robocasa/ecc/s2_full/product"    # rules/<Task>.json (rule "s2"), searched on this S1 corpus
 [final_test.scheduler]             # overrides of [scheduler] for this stage
 cost_ceiling_usd = 1500
 
@@ -227,24 +171,6 @@ cost_ceiling_usd = 1500
 planner = "hybrid"
 memory = "s1"
 rule = "s2"
-corrections = "none"
-
-# [final_test.arms.s2t2_rules]     # s2_rules with the rules of s2_products.s2t2, on the same cells
-# planner = "hybrid"
-# memory = "s1"
-# rule = "s2"
-# corrections = "none"
-# s2_product = "s2t2"
-
-# [final_test.arms.s2_rules_takeover]   # s2_rules, and GPT-6 takes over after a VLA call without task progress
-# planner = "hybrid"
-# memory = "s1"
-# rule = "s2"
-# corrections = "none"
-# vla_takeover = true
-# vla_takeover_tmax = 8            # senior requests per takeover at most (the default)
-# vla_takeover_max = 4             # takeovers per episode at most (the default)
-
 [final_test.arms.base_hybrid]      # the Target50 base arm: GPT-6 plan, check-in every 5, cloud memory
 planner = "hybrid"
 memory = "cloud"
@@ -283,25 +209,11 @@ def load_config(path: Path | str) -> dict[str, Any]:
     cfg = C.load_config(path)
     cfg["final_test"] = C._deep_merge(FT_DEFAULTS, cfg.get("final_test") or {})
     ft = cfg["final_test"]
-    # An empty table is no table, so the config hash stays the same.
-    if ft.get("s2_products") == {}:
-        del ft["s2_products"]
-    for table in (ft["products"], s2_products(ft)):
-        for key, value in table.items():
-            if isinstance(value, str) and value.startswith("~"):
-                table[key] = str(Path(value).expanduser())
+    for key, value in ft["products"].items():
+        if isinstance(value, str) and value.startswith("~"):
+            ft["products"][key] = str(Path(value).expanduser())
     validate_final_test(cfg)
     return cfg
-
-
-def s2_products(ft: Mapping[str, Any]) -> Mapping[str, Any]:
-    """``[final_test.s2_products]``: name -> frozen stage-2 product, for arms with ``s2_product``.
-
-    It has no default (a config without it hashes as before), and it is a machine
-    value like ``products``: the experiment holds the names the arms use.
-    """
-    named = ft.get("s2_products")
-    return named if isinstance(named, Mapping) else {}
 
 
 def validate_arm(name: str, arm: Mapping[str, Any]) -> None:
@@ -329,10 +241,6 @@ def validate_arm(name: str, arm: Mapping[str, Any]) -> None:
                 f"(no {extra or ['corrections']})"
             )
         validate_baseline_arm(name, planner, arm)
-    lite = sorted(k for k in LITE_KEYS if k in arm)
-    if lite and planner != "hybrid":
-        raise ValueError(f"arm {name}: {lite} apply to a hybrid arm only")
-    validate_lite(name, arm)
     alone_keys = sorted(k for k in ("max_images", "reasoning_ids") if k in arm)
     if planner != "gpt6" and alone_keys:
         raise ValueError(f"arm {name}: {alone_keys} apply to a GPT-6-alone arm only")
@@ -341,97 +249,6 @@ def validate_arm(name: str, arm: Mapping[str, Any]) -> None:
         raise ValueError(f"arm {name}: max_images must be a positive integer")
     if not isinstance(arm.get("reasoning_ids", False), bool):
         raise ValueError(f"arm {name}: reasoning_ids must be true or false")
-    takeover = arm.get("vla_takeover", False)
-    if not isinstance(takeover, bool):
-        raise ValueError(f"arm {name}: vla_takeover must be true or false")
-    limits = sorted(
-        k
-        for k in (
-            "vla_takeover_tmax",
-            "vla_takeover_max",
-            "vla_takeover_trigger",
-            "vla_takeover_p",
-        )
-        if k in arm
-    )
-    if takeover and planner != "hybrid":
-        raise ValueError(
-            f"arm {name}: vla_takeover needs a hybrid arm (the senior takes over)"
-        )
-    if limits and not takeover:
-        raise ValueError(f"arm {name}: {limits} apply with vla_takeover = true only")
-    for key in ("vla_takeover_tmax", "vla_takeover_max"):
-        value = arm.get(key, 1)
-        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
-            raise ValueError(f"arm {name}: {key} must be a positive integer")
-    trigger = arm.get("vla_takeover_trigger", "vla_fail")
-    if trigger not in VLA_TAKEOVER_TRIGGERS:
-        raise ValueError(
-            f"arm {name}: vla_takeover_trigger must be one of {list(VLA_TAKEOVER_TRIGGERS)}"
-        )
-    if trigger == "random":
-        p = arm.get("vla_takeover_p")
-        if not isinstance(p, (int, float)) or isinstance(p, bool) or not 0 < p <= 1:
-            raise ValueError(
-                f"arm {name}: the random trigger needs vla_takeover_p in (0, 1]"
-            )
-    elif "vla_takeover_p" in arm:
-        raise ValueError(
-            f"arm {name}: vla_takeover_p applies to the random trigger only"
-        )
-    if "cells" in arm:
-        blocks = arm["cells"]
-        if not isinstance(blocks, list) or not blocks:
-            raise ValueError(
-                f"arm {name}: cells must be a non-empty list of {{seeds, tasks}} tables"
-            )
-        for block in blocks:
-            if (
-                not isinstance(block, Mapping)
-                or set(block) - {"seeds", "tasks"}
-                or "seeds" not in block
-            ):
-                raise ValueError(
-                    f"arm {name}: every cells block is a table with seeds (and optional tasks)"
-                )
-            seeds = block["seeds"]
-            if (
-                not isinstance(seeds, list)
-                or not seeds
-                or not all(
-                    isinstance(s, int) and not isinstance(s, bool) and s >= 0
-                    for s in seeds
-                )
-                or len(set(seeds)) != len(seeds)
-            ):
-                raise ValueError(
-                    f"arm {name}: cells seeds must be a list of distinct nonnegative integers"
-                )
-            tasks = block.get("tasks", [])
-            if (
-                not isinstance(tasks, list)
-                or not all(isinstance(t, str) and t for t in tasks)
-                or len(set(tasks)) != len(tasks)
-            ):
-                raise ValueError(
-                    f"arm {name}: cells tasks must be a list of distinct task names"
-                )
-    if "launcher_env" in arm:
-        env = arm["launcher_env"]
-        if planner not in ARM_ENV_KEYS:
-            raise ValueError(
-                f"arm {name}: launcher_env applies to a GPT-6-alone or Qwen-alone arm only"
-            )
-        keys = ARM_ENV_KEYS[planner]
-        if (
-            not isinstance(env, Mapping)
-            or not env
-            or set(env) - set(keys)
-            or not all(isinstance(v, str) and v for v in env.values())
-        ):
-            raise ValueError(
-                f"arm {name}: launcher_env maps some of {list(keys)} to non-empty strings"
-            )
     memory = arm.get("memory")
     if not isinstance(memory, str) or not (
         memory in ("s1", "cloud") or os.path.isabs(memory)
@@ -439,71 +256,13 @@ def validate_arm(name: str, arm: Mapping[str, Any]) -> None:
         raise ValueError(
             f"arm {name}: memory must be 's1', 'cloud' or an absolute corpus path"
         )
-    corrections = arm.get("corrections", "none")
-    if corrections not in ("none", "s3"):
-        raise ValueError(f"arm {name}: corrections must be 'none' or 's3'")
-    if "s2_product" in arm:
-        product = arm["s2_product"]
-        if planner != "hybrid" or arm.get("rule") != "s2":
-            raise ValueError(
-                f"arm {name}: s2_product names the stage-2 product of a hybrid arm with rule 's2'"
-            )
-        if (
-            not isinstance(product, str)
-            or not NAME_RE.fullmatch(product)
-            or "__" in product
-        ):
-            raise ValueError(
-                f"arm {name}: s2_product must be a name of final_test.s2_products"
-            )
-        if corrections == "s3":
-            raise ValueError(
-                f"arm {name}: s2_product cannot take corrections 's3' (they were built under "
-                "one stage-2 product: make it final_test.products.s2)"
-            )
-    if "stop_verdict" in arm:
-        sv = arm["stop_verdict"]
-        if planner != "hybrid":
-            raise ValueError(f"arm {name}: stop_verdict applies to a hybrid arm only")
-        if not isinstance(sv, int) or isinstance(sv, bool) or sv < 0:
-            raise ValueError(f"arm {name}: stop_verdict must be a nonnegative integer")
-    if "takeover" in arm:
-        tv = arm["takeover"]
-        if planner != "hybrid":
-            raise ValueError(f"arm {name}: takeover applies to a hybrid arm only")
-        if not isinstance(tv, int) or isinstance(tv, bool) or tv < 0:
-            raise ValueError(f"arm {name}: takeover must be a nonnegative integer")
-    if "max_takeovers" in arm:
-        mt = arm["max_takeovers"]
-        if planner != "hybrid":
-            raise ValueError(f"arm {name}: max_takeovers applies to a hybrid arm only")
-        if not isinstance(mt, int) or isinstance(mt, bool) or mt < 1:
-            raise ValueError(f"arm {name}: max_takeovers must be a positive integer")
-        if int(arm.get("takeover") or 0) <= 0:
-            raise ValueError(f"arm {name}: max_takeovers requires takeover > 0")
-    if "worker_corrections" in arm:
-        wc = arm["worker_corrections"]
-        if planner != "hybrid":
-            raise ValueError(
-                f"arm {name}: worker_corrections applies to a hybrid arm only"
-            )
-        if not isinstance(wc, bool):
-            raise ValueError(f"arm {name}: worker_corrections must be a boolean")
-        if wc and corrections != "s3":
-            raise ValueError(
-                f"arm {name}: worker_corrections=true requires corrections='s3'"
-            )
-    if "adaptive_think" in arm:
-        at = arm["adaptive_think"]
-        if planner != "hybrid":
-            raise ValueError(f"arm {name}: adaptive_think applies to a hybrid arm only")
-        if not isinstance(at, bool):
-            raise ValueError(f"arm {name}: adaptive_think must be a boolean")
+    if arm.get("corrections", "none") != "none":
+        raise ValueError(f"arm {name}: Stage 3 corrections require revision 0780c23")
     if planner in BE.BASELINE_PLANNERS:
         return
     fixed = sorted(k for k in ("plan", "checkin", "errors") if k in arm)
     if planner in ALONE_PLANNERS:
-        if "rule" in arm or fixed or corrections != "none":
+        if "rule" in arm or fixed:
             who = "Qwen-alone" if planner == "qwen" else "GPT-6-alone"
             raise ValueError(
                 f"arm {name}: a {who} arm has no senior: no rule, plan/checkin/errors or corrections"
@@ -522,29 +281,6 @@ def validate_arm(name: str, arm: Mapping[str, Any]) -> None:
         )  # validates
     else:
         raise ValueError(f"arm {name}: a hybrid arm needs rule 's2' or 'fixed'")
-
-
-def validate_lite(name: str, arm: Mapping[str, Any]) -> None:
-    """A hybrid arm's lightweight trigger keys (each optional)."""
-    share = arm.get("max_share", 1.0)
-    if (
-        not isinstance(share, (int, float))
-        or isinstance(share, bool)
-        or not 0 < share <= 1
-    ):
-        raise ValueError(f"arm {name}: max_share must be in (0, 1]")
-    vetoes = arm.get("max_vetoes", 0)
-    if not isinstance(vetoes, int) or isinstance(vetoes, bool) or vetoes < 0:
-        raise ValueError(f"arm {name}: max_vetoes must be a whole number")
-    if arm.get("stall", "off") not in ("off", "first_frame"):
-        raise ValueError(f"arm {name}: stall must be 'off' or 'first_frame'")
-    frac = arm.get("time_replan_frac", 1.0)
-    if (
-        not isinstance(frac, (int, float))
-        or isinstance(frac, bool)
-        or not 0 < frac <= 1
-    ):
-        raise ValueError(f"arm {name}: time_replan_frac must be in (0, 1]")
 
 
 def validate_baseline_arm(name: str, planner: str, arm: Mapping[str, Any]) -> None:
@@ -594,13 +330,9 @@ def routellm_problems(knobs: Mapping[str, Any]) -> list[str]:
         from rpent.planner import routellm
 
         spec, _ = routellm.load_router_spec(path)
-        decide = routellm.decision_for(spec)
+        routellm.decision_for(spec)
     except Exception as exc:  # noqa: BLE001 - reported as the refusal reason
         return [f"router spec {path}: {exc}"]
-    if decide is routellm.placeholder_decision:
-        return [
-            f"router spec {path} names the placeholder decision, which refuses to route"
-        ]
     if spec.get("decision") != base.get("decision"):
         return [
             f"router spec {path} names decision {spec.get('decision')!r}, the knobs {base.get('decision')!r}"
@@ -639,13 +371,10 @@ def validate_final_test(cfg: Mapping[str, Any]) -> None:
     for key in ("infra_retries", "render_retries"):
         if not isinstance(ft[key], int) or ft[key] < 0:
             raise ValueError(f"final_test.{key} must be a nonnegative integer")
-    if not isinstance(ft["share_own_gpus"], bool):
-        raise ValueError("final_test.share_own_gpus must be true or false")
-    for key in ("gpu_apps_cmd", "gpu_uuid_cmd", "own_process_prefixes"):
-        if not isinstance(ft[key], list) or not all(
-            isinstance(v, str) and v for v in ft[key]
-        ):
-            raise ValueError(f"final_test.{key} must be a list of strings")
+    if ft.get("s2_products") or ft.get("share_own_gpus"):
+        raise ValueError(
+            "Named search products and sharing busy GPUs require revision 0780c23"
+        )
     unknown_splits = set(ft["timeout_s_by_split"]) - set(C.SPLITS)
     if unknown_splits:
         raise ValueError(
@@ -656,33 +385,6 @@ def validate_final_test(cfg: Mapping[str, Any]) -> None:
         raise ValueError("final_test.arms must be a table of arm tables")
     for name, arm in arms.items():
         validate_arm(name, arm)
-        for block in arm.get("cells", []):
-            outside = sorted(set(block["seeds"]) - set(seeds))
-            if outside:
-                raise ValueError(
-                    f"arm {name}: cells seeds {outside} are not in final_test.seeds"
-                )
-    named = ft.get("s2_products")
-    if named is not None and (
-        not isinstance(named, Mapping)
-        or not all(
-            isinstance(k, str)
-            and NAME_RE.fullmatch(k)
-            and "__" not in k
-            and isinstance(v, str)
-            and v
-            for k, v in named.items()
-        )
-    ):
-        raise ValueError(
-            "final_test.s2_products must map names (letters, digits, '_', '.', '-') to frozen "
-            "stage-2 product paths"
-        )
-    for name, arm in arms.items():
-        if "s2_product" in arm and arm["s2_product"] not in s2_products(ft):
-            raise ValueError(
-                f"arm {name}: s2_product {arm['s2_product']!r} is not a name of final_test.s2_products"
-            )
     unknown = [a for a in ft["run_arms"] if a not in arms]
     if unknown:
         raise ValueError(f"final_test.run_arms names undefined arms {unknown}")
@@ -735,10 +437,6 @@ def launcher_switches(cfg: Mapping[str, Any]) -> set[str]:
     }
 
 
-def launcher_runs_qwen_alone(cfg: Mapping[str, Any]) -> bool:
-    return QWEN_SWITCH in launcher_switches(cfg)
-
-
 def unsupported_alone_arms(
     cfg: Mapping[str, Any], arms: list[str], switches: set[str]
 ) -> list[str]:
@@ -758,18 +456,6 @@ def baseline_arms(cfg: Mapping[str, Any], arms: list[str]) -> list[str]:
         for a in arms
         if cfg["final_test"]["arms"][a]["planner"] in BE.BASELINE_PLANNERS
     ]
-
-
-def vla_takeover_supported() -> bool:
-    """Whether the escalation wrapper this runner imports has the VLA takeover."""
-    from rpent.planner import escalation
-
-    return hasattr(escalation, "VlaTakeover")
-
-
-def vla_takeover_arms(cfg: Mapping[str, Any], arms: list[str]) -> list[str]:
-    """Run arms with the VLA takeover."""
-    return [a for a in arms if cfg["final_test"]["arms"][a].get("vla_takeover")]
 
 
 def config_row_supported() -> bool:
@@ -830,7 +516,7 @@ def apply_cli(cfg: Mapping[str, Any], args: argparse.Namespace) -> dict[str, Any
 
 
 # ---------------------------------------------------------------------------
-# inputs: products, rules, corrections, read-only snapshots
+# inputs: products, rules and read-only snapshots
 # ---------------------------------------------------------------------------
 
 
@@ -922,19 +608,6 @@ def parse_rule(
     }
 
 
-def corrections_info(raw: bytes) -> dict[str, Any]:
-    """What RPent derives from a corrections file: the length and hash of its stripped text."""
-    text = raw.decode("utf-8").strip()
-    return {
-        "sha256": hashlib.sha256(raw).hexdigest(),
-        "bytes": len(raw),
-        "chars": len(text),
-        "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()
-        if text
-        else None,
-    }
-
-
 def memory_label(value: str) -> str:
     return (
         value
@@ -971,57 +644,36 @@ def memory_source(cfg: Mapping[str, Any], value: str) -> dict[str, Any]:
     }
 
 
-def _product_source(cfg: Mapping[str, Any], stage: str) -> dict[str, Any]:
-    """Where an arm's stage-2 rules or stage-3 corrections come from.
+def _product_source(cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """Load frozen Stage 2 rules, or an explicitly supplied folder of rules."""
+    from scripts.ecc_robocasa import stage2 as S2
 
-    ``products.s2`` / ``.s3`` name a frozen product, verified by its stage's
-    ``verify``; ``products.s2_rules`` / ``.s3_corrections`` name a bare folder.
-    """
     ft = cfg["final_test"]
     products = ft["products"]
-    product_key, folder_key, name_key, what = {
-        "s2": ("s2", "s2_rules", "s2_rule_name", "rule 's2'"),
-        "s3": ("s3", "s3_corrections", "s3_corrections_name", "corrections 's3'"),
-    }[stage]
-    if products[product_key] and products[folder_key]:
-        raise SystemExit(
-            f"set final_test.products.{product_key} or .{folder_key}, not both"
-        )
-    if products[folder_key]:
+    if products["s2_rules"]:
+        if products["s2"]:
+            raise SystemExit("set final_test.products.s2 or .s2_rules, not both")
         return {
             "kind": "folder",
-            "folder": str(Path(products[folder_key])),
-            "name": ft[name_key],
+            "folder": str(products["s2_rules"]),
+            "name": ft["s2_rule_name"],
             "doc": None,
         }
-    if not products[product_key]:
+    if not products["s2"]:
         raise SystemExit(
-            f"an arm uses {what}: set final_test.products.{product_key} (the frozen product)"
+            "an arm uses rule 's2': set final_test.products.s2 (the frozen product)"
         )
-    return verified_product(stage, Path(products[product_key]))
-
-
-def verified_product(stage: str, product: Path) -> dict[str, Any]:
-    """A frozen stage-2 or stage-3 product that passes its stage's ``verify``, and its document."""
-    if stage == "s2":
-        from scripts.ecc_robocasa import stage2 as S2
-
-        check, doc_name, sub = S2.verify(product), "RULES.json", "rules"
-        name = "{task}.json"
-    else:
-        from scripts.ecc_robocasa import corrections as S3
-
-        check, doc_name, sub = S3.verify(product), "PRODUCT.json", "final"
-        name = "{task}.md"
+    product = Path(products["s2"])
+    check = S2.verify(product)
     if not check.get("ok"):
-        raise SystemExit(f"the {stage} product {product} does not verify: {check}")
-    doc = C.read_json(product / doc_name) or {}
+        raise SystemExit(f"the s2 product {product} does not verify: {check}")
+    doc = C.read_json(product / "RULES.json") or {}
     return {
         "kind": "product",
         "product": str(product),
-        "product_json_sha256": C.sha256_file(product / doc_name),
-        "folder": str(product / doc[sub]),
-        "name": name,
+        "product_json_sha256": C.sha256_file(product / "RULES.json"),
+        "folder": str(product / doc["rules"]),
+        "name": "{task}.json",
         "doc": doc,
     }
 
@@ -1029,9 +681,8 @@ def verified_product(stage: str, product: Path) -> dict[str, Any]:
 def product_chain(
     inputs: Mapping[str, Any],
     s2_doc: Mapping[str, Any] | None,
-    s3_doc: Mapping[str, Any] | None,
 ) -> list[str]:
-    """Whether the products were built on each other: S2 on this S1 corpus, S3 on both."""
+    """Check that Stage 2 used the selected Stage 1 corpus."""
     s1 = (inputs["memory"].get("s1") or {}).get("tree_sha256")
     problems = []
     if s2_doc is not None and s1:
@@ -1039,25 +690,6 @@ def product_chain(
         if used != s1:
             problems.append(
                 f"the S2 rules were searched on S1 corpus {str(used)[:12]}, not {s1[:12]}"
-            )
-    if s3_doc is not None:
-        inputs_s3 = s3_doc.get("inputs") or {}
-        used = (inputs_s3.get("s1") or {}).get("corpus_tree_sha256")
-        if s1 and used != s1:
-            problems.append(
-                f"the S3 corrections were built on S1 corpus {str(used)[:12]}, not {s1[:12]}"
-            )
-        rule_files = (inputs_s3.get("rules") or {}).get("files") or {}
-        differ = sorted(
-            t
-            for t, r in inputs["rules"].items()
-            if t in rule_files and rule_files[t] != r["sha256"]
-        )
-        missing = sorted(t for t in inputs["rules"] if t not in rule_files)
-        if inputs["rules"] and (differ or missing):
-            problems.append(
-                f"the S3 corrections were built under other S2 rules for {len(differ) + len(missing)} task(s): "
-                f"{(differ + missing)[:6]}"
             )
     return problems
 
@@ -1119,17 +751,12 @@ def _rules_ladder(
 def read_inputs(
     cfg: Mapping[str, Any], arms: list[str], tasks: list[tuple[str, str]]
 ) -> dict[str, Any]:
-    """Every input the run arms read, from their sources (nothing is written).
-
-    The rules of ``products.s2`` are ``rules``; those of each product an arm names
-    with ``s2_product`` are ``s2_products.<name>`` (absent when no arm names one).
-    """
+    """Read the selected memory and search products without modifying them."""
     ft = cfg["final_test"]
     defs = [ft["arms"][name] for name in arms]
     inputs: dict[str, Any] = {
         "memory": {},
         "rules": {},
-        "corrections": {},
         "sources": {},
     }
     for value in sorted({d["memory"] for d in defs}):
@@ -1137,10 +764,10 @@ def read_inputs(
             "arm_value": value,
             **memory_source(cfg, value),
         }
-    s2_doc = s3_doc = None
+    s2_doc = None
     allow_off = bool(ft["allow_off_ladder_rules"])
-    if any(d.get("rule") == "s2" and "s2_product" not in d for d in defs):
-        source = _product_source(cfg, "s2")
+    if any(d.get("rule") == "s2" for d in defs):
+        source = _product_source(cfg)
         s2_doc = source.pop("doc")
         inputs["sources"]["s2"] = source
         inputs["rules"] = read_rules(
@@ -1150,53 +777,7 @@ def read_inputs(
             ladder=_rules_ladder(s2_doc, "products.s2"),
             search_seed=(s2_doc or {}).get("seed"),
         )
-    named_docs: dict[str, Mapping[str, Any]] = {}
-    for name in sorted({d["s2_product"] for d in defs if "s2_product" in d}):
-        try:
-            source = verified_product("s2", Path(s2_products(ft)[name]))
-        except SystemExit as exc:
-            raise SystemExit(f"final_test.s2_products.{name}: {exc}") from None
-        named_docs[name] = source.pop("doc")
-        ladder = _rules_ladder(named_docs[name], f"final_test.s2_products.{name}")
-        inputs.setdefault("s2_products", {})[name] = {
-            **source,
-            "rules": read_rules(
-                source,
-                tasks,
-                allow_off_ladder=allow_off,
-                ladder=ladder,
-                search_seed=named_docs[name].get("seed"),
-            ),
-        }
-    if any(d.get("corrections") == "s3" for d in defs):
-        source = _product_source(cfg, "s3")
-        s3_doc = source.pop("doc")
-        inputs["sources"]["s3"] = source
-        missing = []
-        for _, task in tasks:
-            path = Path(source["folder"]) / source["name"].format(task=task)
-            if path.is_file():
-                inputs["corrections"][task] = {
-                    "source": str(path),
-                    **corrections_info(path.read_bytes()),
-                }
-            elif ft["allow_missing_corrections"]:
-                inputs["corrections"][task] = {
-                    "source": str(path),
-                    "source_missing": True,
-                    **corrections_info(b""),
-                }
-            else:
-                missing.append(task)
-        if missing:
-            raise SystemExit(
-                f"stage-3 corrections missing for {len(missing)} task(s) in {source['folder']} (RPent would "
-                f"silently run them without corrections; allow_missing_corrections runs them empty): {missing[:10]}"
-            )
-    chain = product_chain(inputs, s2_doc, s3_doc)
-    # Searched on this S1 corpus; their arms take no stage-3 corrections (validate_arm).
-    for name, doc in named_docs.items():
-        chain += [f"s2_products.{name}: {p}" for p in product_chain(inputs, doc, None)]
+    chain = product_chain(inputs, s2_doc)
     if chain and not ft["allow_product_mismatch"]:
         raise SystemExit(
             "the stage products do not chain (allow_product_mismatch accepts it): "
@@ -1209,16 +790,14 @@ def read_inputs(
 def check_search_seeds(
     ft: Mapping[str, Any], inputs: Mapping[str, Any], jobs: list[C.Job]
 ) -> None:
-    """Check only scheduled cells, including arms with their own search product."""
+    """Reject evaluation on the seed used to search a scheduled task."""
     unknown = set()
     for job in jobs:
         name = job.meta["arm"]
         arm = ft["arms"][name]
         if arm.get("rule") != "s2":
             continue
-        product = arm.get("s2_product")
-        source = inputs["s2_products"][product] if product else inputs
-        rule = source["rules"][job.task]
+        rule = inputs["rules"][job.task]
         seed = rule.get("search_seed")
         if "search_seed" not in rule and rule.get("snapshot"):
             # Snapshots from before seed tracking still contain the original rule file.
@@ -1234,35 +813,6 @@ def check_search_seeds(
             f"WARNING: missing search seed for some rules in {sorted(unknown)}. Check the search logs.",
             file=sys.stderr,
         )
-
-
-def arm_s2_sources(
-    ft: Mapping[str, Any], inputs: Mapping[str, Any], arms: list[str]
-) -> dict[str, dict[str, Any]]:
-    """For each rule-``s2`` arm of ``arms``: where its stage-2 rules come from."""
-    out = {}
-    for arm in arms:
-        d = ft["arms"][arm]
-        if d.get("planner") != "hybrid" or d.get("rule") != "s2":
-            continue
-        name = d.get("s2_product")
-        source = inputs["s2_products"][name] if name else inputs["sources"]["s2"]
-        key = (
-            f"s2_products.{name}"
-            if name
-            else "products.s2"
-            if source["kind"] == "product"
-            else "products.s2_rules"
-        )
-        out[arm] = {
-            "from": key,
-            **{
-                k: source[k]
-                for k in ("kind", "product", "product_json_sha256", "folder")
-                if k in source
-            },
-        }
-    return out
 
 
 def inputs_dir(layout: C.RunLayout) -> Path:
@@ -1293,27 +843,13 @@ def snapshot_inputs(
                 f"memory {label}: tasks do not load: {json.dumps(validation['errors'])[:1500]}"
             )
         info.update(snapshot=str(dest), selected=validation["selected"])
-    groups = [
-        (inputs[kind], base / kind, suffix, kind)
-        for kind, suffix in (("rules", "json"), ("corrections", "md"))
-    ]
-    # The rules of the products arms name with s2_product: inputs/s2_products/<name>/.
-    for name, product in (inputs.get("s2_products") or {}).items():
-        folder = base / "s2_products" / C.safe_name(name)
-        groups.append((product["rules"], folder, "json", f"s2_products.{name} rules"))
-    for entries, folder, suffix, what in groups:
-        for task, info in entries.items():
-            dest = folder / f"{C.safe_name(task)}.{suffix}"
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if info.get("source_missing"):
-                dest.write_bytes(b"")
-            else:
-                shutil.copyfile(info["source"], dest)
-            if C.sha256_file(dest) != info["sha256"]:
-                raise SystemExit(
-                    f"{what} {task}: the copy's hash differs from the source"
-                )
-            info["snapshot"] = str(dest)
+    for task, info in inputs["rules"].items():
+        dest = base / "rules" / f"{C.safe_name(task)}.json"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(info["source"], dest)
+        if C.sha256_file(dest) != info["sha256"]:
+            raise SystemExit(f"rules {task}: the copy's hash differs from the source")
+        info["snapshot"] = str(dest)
     S1._make_read_only(base)
     inputs["tree_sha256"] = C.tree_hash(C.tree_files(base))
     C.atomic_write_json(inputs_record(layout), inputs)
@@ -1362,12 +898,7 @@ def arm_order(
 def build_jobs(
     cfg: Mapping[str, Any], arms: list[str], tasks: list[tuple[str, str]]
 ) -> list[C.Job]:
-    """One job per (cell, arm); cells in ``cell_order``, the arms of a cell next to each other.
-
-    An arm with ``cells`` plays only the cells of its blocks; the arms of a cell keep
-    their seeded order (``arm_order`` sorts by a key per arm, so the arms that play
-    a cell are in the order they have among all run arms).
-    """
+    """Schedule every selected arm on the same tasks, seeds and repeats."""
     ft = cfg["final_test"]
     cells = [
         (split, task, seed, rep)
@@ -1377,29 +908,10 @@ def build_jobs(
     ]
     if ft["cell_order"] == "shuffled":
         cells.sort(key=lambda c: _key(ft["order_seed"], "cell", c[1], c[2], c[3]))
-    names = [task for _, task in tasks]
-    plays: dict[str, set[tuple[str, int]] | None] = {}
-    for arm in arms:
-        blocks = ((ft.get("arms") or {}).get(arm) or {}).get("cells")
-        if blocks is None:
-            plays[arm] = None
-            continue
-        unknown = sorted({t for b in blocks for t in b.get("tasks", [])} - set(names))
-        if unknown:
-            raise SystemExit(
-                f"arm {arm}: cells name tasks that are not run tasks: {unknown}"
-            )
-        plays[arm] = {
-            (task, seed)
-            for b in blocks
-            for task in (b.get("tasks") or names)
-            for seed in b["seeds"]
-        }
     jobs = []
     for index, (split, task, seed, rep) in enumerate(cells):
-        playing = [a for a in arms if plays[a] is None or (task, seed) in plays[a]]
         for position, arm in enumerate(
-            arm_order(ft["order_seed"], playing, task, seed, rep)
+            arm_order(ft["order_seed"], arms, task, seed, rep)
         ):
             jobs.append(
                 C.Job(
@@ -1451,7 +963,6 @@ def resolve_knobs(
         "errors": None,
         "rung": None,
         "rule_source": None,
-        "corrections": None,
     }
     if arm["planner"] in BE.BASELINE_PLANNERS:
         # Only for a baseline arm: the method and its frozen parameters and prompt hashes.
@@ -1464,11 +975,9 @@ def resolve_knobs(
             max_images=int(arm.get("max_images", GPT6_MAX_IMAGES)),
             reasoning_ids=bool(arm.get("reasoning_ids", False)),
         )
-    named = arm.get("s2_product")
     if arm["planner"] == "hybrid":
         if arm["rule"] == "s2":
-            rules = inputs["s2_products"][named]["rules"] if named else inputs["rules"]
-            rule = rules[job.task]
+            rule = inputs["rules"][job.task]
             source = f"s2 {rule['sha256'][:16]}"
         else:
             rule = {
@@ -1492,50 +1001,7 @@ def resolve_knobs(
             else None,
             rule_source=source,
         )
-        if named:
-            knobs["s2_product"] = named
-        if any(k in arm for k in LITE_KEYS):
-            knobs["lite"] = lite_knobs(arm, int(timeout_s[job.split]))
-        if arm.get("vla_takeover"):
-            knobs["vla_takeover"] = {
-                "tmax": int(arm.get("vla_takeover_tmax", VLA_TAKEOVER_TMAX)),
-                "max": int(arm.get("vla_takeover_max", VLA_TAKEOVER_MAX)),
-                "trigger": str(arm.get("vla_takeover_trigger", "vla_fail")),
-            }
-            if knobs["vla_takeover"]["trigger"] == "random":
-                # The draws are fixed per job (task, seed, repeat, arm), not per launch.
-                knobs["vla_takeover"].update(
-                    p=float(arm["vla_takeover_p"]), key=job.job_id
-                )
-        if int(arm.get("stop_verdict") or 0) > 0:
-            knobs["stop_verdict"] = int(arm["stop_verdict"])
-        if int(arm.get("takeover") or 0) > 0:
-            knobs["takeover"] = int(arm["takeover"])
-            knobs["max_takeovers"] = int(arm.get("max_takeovers") or 4)
-        if bool(arm.get("worker_corrections")):
-            knobs["worker_corrections"] = True
-        if bool(arm.get("adaptive_think")):
-            knobs["adaptive_think"] = True
-        if arm.get("corrections", "none") == "s3":
-            info = inputs["corrections"][job.task]
-            knobs["corrections"] = {
-                k: info[k] for k in ("sha256", "bytes", "chars", "text_sha256")
-            } | {"file": info["snapshot"]}
     return knobs
-
-
-def lite_knobs(arm: Mapping[str, Any], timeout_s: int) -> dict[str, Any]:
-    """A lightweight-trigger arm's settings for one episode (its timed replanning in seconds)."""
-    out: dict[str, Any] = {}
-    if "max_share" in arm:
-        out["max_share"] = float(arm["max_share"])
-    if "max_vetoes" in arm:
-        out["max_vetoes"] = int(arm["max_vetoes"])
-    if "stall" in arm:
-        out["stall"] = str(arm["stall"])
-    if "time_replan_frac" in arm:
-        out["time_replan_s"] = float(timeout_s) * float(arm["time_replan_frac"])
-    return out
 
 
 def baseline_knobs(arm: Mapping[str, Any]) -> dict[str, Any]:
@@ -1587,7 +1053,6 @@ def cell_env(
     parent: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """The launcher's environment (``hybrid_episode.hybrid_env``); it sources the credentials itself."""
-    corr = knobs["corrections"]
     if knobs["escalation"] and not knobs.get("baseline"):
         rule = knobs_rule(knobs)
     else:  # Qwen or GPT-6 alone, or a baseline (it routes by its own method): the values are unused
@@ -1599,44 +1064,12 @@ def cell_env(
         endpoint=endpoint,
         rule=rule,
         timeout_s=int(knobs["timeout_s"]),
-        corrections=Path(corr["file"]) if corr else None,
-        corrections_sha256=corr["sha256"] if corr else "",
-        stop_verdict=int(knobs.get("stop_verdict") or 0),
-        takeover=int(knobs.get("takeover") or 0),
-        max_takeovers=int(knobs.get("max_takeovers") or 4),
-        worker_corrections=bool(knobs.get("worker_corrections")),
-        adaptive_think=bool(knobs.get("adaptive_think")),
         parent=parent,
     )
     if not knobs["escalation"] or knobs.get("baseline"):
         env.pop("ECC_RC_STALL", None)
         env.pop("ECC_RC_MAX_VETOES", None)
     env[QWEN_SWITCH] = "1" if knobs["escalation"] else "0"
-    takeover = knobs.get("vla_takeover")
-    if takeover:
-        env.update(
-            {
-                VLA_TAKEOVER_SWITCH: "1",
-                "ECC_RC_VLA_TAKEOVER_TMAX": str(takeover["tmax"]),
-                "ECC_RC_VLA_TAKEOVER_MAX": str(takeover["max"]),
-                "ECC_RC_VLA_TAKEOVER_TRIGGER": str(takeover.get("trigger", "vla_fail")),
-            }
-        )
-        if takeover.get("trigger") == "random":
-            env.update(
-                ECC_RC_VLA_TAKEOVER_P=repr(float(takeover["p"])),
-                ECC_RC_VLA_TAKEOVER_KEY=str(takeover["key"]),
-            )
-    lite = knobs.get("lite")
-    if lite:  # only for a lightweight-trigger arm
-        if "max_share" in lite:
-            env["ECC_RC_MAX_SHARE"] = repr(float(lite["max_share"]))
-        if "max_vetoes" in lite:
-            env["ECC_RC_MAX_VETOES"] = str(int(lite["max_vetoes"]))
-        if "stall" in lite:
-            env["ECC_RC_STALL"] = str(lite["stall"])
-        if "time_replan_s" in lite:
-            env["ECC_RC_TIME_REPLAN_S"] = repr(float(lite["time_replan_s"]))
     base = knobs.get("baseline")
     if base:
         env[BE.SWITCH] = str(base["name"])
@@ -1655,13 +1088,6 @@ def cell_env(
                 "ECC_RC_REASONING_IDS": "1" if knobs["reasoning_ids"] else "0",
             }
         )
-    if knobs["planner"] in ARM_ENV_KEYS:
-        # The arm's replacements of run values its alone episodes do not run (validate_arm); a config
-        # without the arm's table, or knobs without the arm's name (the launcher contract tests), has none.
-        arm = ((cfg.get("final_test") or {}).get("arms") or {}).get(
-            knobs.get("arm")
-        ) or {}
-        env.update(arm.get("launcher_env") or {})
     return env
 
 
@@ -1859,149 +1285,6 @@ def is_alone_usage(usage: Any) -> bool:
     return isinstance(usage, Mapping) and usage.get("planner") == "gpt6"
 
 
-# ---------------------------------------------------------------------------
-# GPUs shared with this machine's other ECC runs (final_test.share_own_gpus)
-# ---------------------------------------------------------------------------
-
-
-def gpu_processes(cfg: Mapping[str, Any]) -> dict[int, list[tuple[int, int]]]:
-    """``{gpu index: [(pid, used MiB), ...]}`` of the compute processes nvidia-smi lists."""
-    ft = cfg["final_test"]
-
-    def query(argv: list[str]) -> list[list[str]]:
-        out = subprocess.run(argv, capture_output=True, text=True, timeout=60)
-        if out.returncode != 0:
-            raise RuntimeError(f"{argv[0]} failed: {out.stderr.strip()[:300]}")
-        return [
-            [p.strip() for p in line.split(",")]
-            for line in out.stdout.splitlines()
-            if line.strip()
-        ]
-
-    index = {
-        row[1]: int(row[0])
-        for row in query(ft["gpu_uuid_cmd"])
-        if len(row) >= 2 and row[0].isdigit()
-    }
-    procs: dict[int, list[tuple[int, int]]] = {}
-    for row in query(ft["gpu_apps_cmd"]):
-        if len(row) < 3 or row[0] not in index or not row[1].isdigit():
-            continue
-        used = int(float(re.sub(r"[^0-9.]", "", row[2]) or 0))
-        procs.setdefault(index[row[0]], []).append((int(row[1]), used))
-    return procs
-
-
-def own_process(cfg: Mapping[str, Any], pid: int) -> bool:
-    """Whether ``pid``'s executable (argv[0], as started) lies under ``own_process_prefixes``.
-
-    The default prefix is ``paths.venv``: this machine's RLDX servers and episode
-    env servers run the venv's Python. A process whose command line cannot be read
-    (another user's or container's) is not ours.
-    """
-    prefixes = list(cfg["final_test"]["own_process_prefixes"]) or [
-        str(cfg["paths"].get("venv") or "")
-    ]
-    argv = C._cmdline(pid) or []
-    if not argv:
-        return False
-    bases = {b.rstrip(os.sep) for p in prefixes if p for b in (p, os.path.realpath(p))}
-    return any(argv[0] == b or argv[0].startswith(b + os.sep) for b in bases)
-
-
-def shared_gpu_room(
-    cfg: Mapping[str, Any],
-    gpu: int,
-    need_mb: int,
-    usage: Mapping[int, Mapping[str, Any]],
-    procs: Mapping[int, list[tuple[int, int]]],
-) -> tuple[bool, str]:
-    """Whether a busy ``gpu`` holds only this machine's ECC processes and ``need_mb`` more MiB fit.
-
-    Memory that no listed process accounts for (another container's) must stay
-    below ``gpus.max_used_mb``, as on a free GPU; utilization is not checked
-    (the other run's servers keep the GPU busy).
-    """
-    if gpu not in cfg["gpus"]["allowed"]:
-        return False, f"GPU {gpu} is not allowed ({cfg['gpus']['allowed']})"
-    row = usage.get(gpu)
-    if row is None or "used_mb" not in row or not row.get("total_mb"):
-        return False, f"GPU {gpu} memory total/used not reported by nvidia-smi"
-    mine = procs.get(gpu, [])
-    foreign = [pid for pid, _ in mine if not own_process(cfg, pid)]
-    if foreign:
-        return (
-            False,
-            f"GPU {gpu} runs {len(foreign)} process(es) not started from this machine's ECC venv",
-        )
-    used = max(row["used_mb"], row.get("csv_used_mb", 0))
-    unaccounted = used - sum(mb for _, mb in mine)
-    if unaccounted >= int(cfg["gpus"]["max_used_mb"]):
-        return False, f"GPU {gpu}: {unaccounted} MiB used by processes not visible here"
-    room = row["total_mb"] - used
-    if room < need_mb:
-        return (
-            False,
-            f"GPU {gpu} shared with same-user processes: {room} MiB free, {need_mb} MiB needed",
-        )
-    return True, (
-        f"GPU {gpu} shared with same-user processes ({len(mine)} processes); {room} MiB free >= {need_mb} MiB"
-    )
-
-
-class FinalServerPool(C.ServerPool):
-    """``common.ServerPool``; with ``final_test.share_own_gpus`` a GPU busy only with this
-    machine's ECC processes is claimed when this run's servers and slots on it fit.
-
-    The plan of a newly claimed GPU is every endpoint of this run on it (server_mb
-    per server, cell_mb per slot) plus ``servers.fit_margin_mb``; the servers.max_gpus
-    limit and the port check apply as before, and a GPU this run already holds keeps
-    the base rule (room for one more server).
-    """
-
-    def _start(
-        self,
-        ep: C.Endpoint,
-        usage: Mapping[int, Mapping[str, Any]] | None,
-        forced: bool,
-    ) -> str:
-        cfg = self.cfg
-        if forced or not cfg["final_test"]["share_own_gpus"] or usage is None:
-            return super()._start(ep, usage, forced)
-        held = self.held_gpus(exclude=ep)
-        max_gpus = int(cfg["servers"].get("max_gpus") or 0)
-        if ep.gpu in held or (max_gpus and len(held) >= max_gpus):
-            return super()._start(ep, usage, forced)
-        if C.gpu_free(cfg, ep.gpu, usage)[0]:
-            return super()._start(ep, usage, forced)
-        servers = cfg["servers"]
-        need = int(servers["fit_margin_mb"]) + sum(
-            int(servers["server_mb"]) + e.slots * int(servers["cell_mb"])
-            for e in self.endpoints
-            if e.gpu == ep.gpu
-        )
-        try:
-            ok, reason = shared_gpu_room(cfg, ep.gpu, need, usage, gpu_processes(cfg))
-        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-            ok, reason = False, f"GPU process query failed: {exc}"
-        self.log(
-            {
-                "event": "server_shared_gpu" if ok else "server_refused",
-                "endpoint": ep.name,
-                "reason": reason,
-            }
-        )
-        if not ok:
-            ep.up, ep.note = False, reason
-            return "refused"
-        return super()._start(ep, usage, True)
-
-
-# ---------------------------------------------------------------------------
-# the stage
-# ---------------------------------------------------------------------------
-
-
 class FinalTest(C.Stage):
     name = STAGE
 
@@ -2081,28 +1364,13 @@ class FinalTest(C.Stage):
             return None
         if knobs.get("baseline"):
             return BE.expected(self.cfg, knobs, job.task)
-        corr = knobs["corrections"]
-        text = Path(corr["file"]).read_bytes().decode("utf-8") if corr else ""
-        takeover = knobs.get("vla_takeover")
         return HE.expected_routing(
             self.cfg,
             knobs_rule(knobs),
-            corrections_text=text,
-            vla_takeover={**takeover, "task": job.task} if takeover else None,
-            lite=knobs.get("lite"),
-            stop_verdict=int(knobs.get("stop_verdict") or 0),
-            takeover=int(knobs.get("takeover") or 0),
-            max_takeovers=int(knobs.get("max_takeovers") or 4),
-            worker_corrections=bool(knobs.get("worker_corrections")),
-            adaptive_think=bool(knobs.get("adaptive_think")),
         )
 
     def prepare_try(self, job: C.Job, n: int) -> None:
-        """Refuse to launch on an input that is not what the run recorded.
-
-        RPent ignores a missing corrections file, so the file's presence, sha256 and
-        size are checked here and logged with the launch.
-        """
+        """Check frozen memory and routing inputs before launching."""
         knobs = self.knobs[job.job_id]
         if not (Path(knobs["memory_dir"]) / "global" / "GLOBAL_MEMORY.md").is_file():
             raise RuntimeError(f"memory snapshot {knobs['memory_dir']} is missing")
@@ -2114,22 +1382,6 @@ class FinalTest(C.Stage):
             "try": n,
             "memory": knobs["memory"],
         }
-        corr = knobs["corrections"]
-        if corr:
-            path = Path(corr["file"])
-            if not path.is_file():
-                raise RuntimeError(f"corrections file {path} is missing")
-            digest, size = C.sha256_file(path), path.stat().st_size
-            if (digest, size) != (corr["sha256"], corr["bytes"]):
-                raise RuntimeError(
-                    f"corrections file {path} changed: sha256 {digest[:12]} size {size}, recorded "
-                    f"{corr['sha256'][:12]} size {corr['bytes']}"
-                )
-            row["corrections"] = {
-                "sha256": digest,
-                "bytes": size,
-                "chars": corr["chars"],
-            }
         self.job_dir(job).mkdir(parents=True, exist_ok=True)
         C.atomic_write_json(
             self.job_dir(job) / f"try{n}.expect.json",
@@ -2173,12 +1425,9 @@ class FinalTest(C.Stage):
                 expected,
                 require_config_row=bool(self.cfg["final_test"]["require_config_row"]),
                 result_valid=bool(outcome.get("valid")),
-                # a stop at the Qwen API-wait rule's wall-clock cap ends the log as a timeout does
-                timed_out=outcome.get("termination_reason")
-                in ("planner_timeout", "wall_cap"),
+                timed_out=outcome.get("termination_reason") == "planner_timeout",
                 done_at=BE.env_done_requests(try_dir),
                 gate_max_retries=CE.api_retries(self.cfg["episode"].get("env") or {}),
-                qwen_wait=CE.qwen_wait_rule(self.cfg["episode"].get("env") or {}),
             )
         else:
             result = HE.check_escalation(
@@ -2266,7 +1515,6 @@ class FinalTest(C.Stage):
             Path(self.cfg["paths"].get("runs_dir") or self.layout.root.parent),
             Path(self.cfg["paths"]["cloud_corpus"]),
             *(Path(v) for v in self.cfg["final_test"]["products"].values() if v),
-            *(Path(p["product"]) for p in self.inputs.get("s2_products", {}).values()),
         ]
         return {
             "job_id": job.job_id,
@@ -2446,12 +1694,6 @@ def make_manifest(
         "split": SPLIT,
         "run_arms": ft["run_arms"],
         "arms": {a: ft["arms"][a] for a in ft["run_arms"]},
-        # Which stage-2 product each rule-"s2" arm reads, once an arm names its own (s2_product).
-        **(
-            {"arm_s2_products": arm_s2_sources(ft, inputs, ft["run_arms"])}
-            if inputs.get("s2_products")
-            else {}
-        ),
         "seeds": ft["seeds"],
         "repeats": ft["repeats"],
         "timeout_s_by_split": timeouts(cfg),
@@ -2537,13 +1779,7 @@ def _probe_inputs(inputs: Mapping[str, Any]) -> dict[str, Any]:
             for label, info in inputs["memory"].items()
         },
         "rules": dict(inputs["rules"]),
-        "corrections": {
-            t: {**c, "snapshot": f"<run>/inputs/corrections/{t}.md"}
-            for t, c in inputs["corrections"].items()
-        },
     }
-    if inputs.get("s2_products"):
-        out["s2_products"] = copy.deepcopy(inputs["s2_products"])
     return out
 
 
@@ -2552,41 +1788,6 @@ def _per_rung(rules: Mapping[str, Mapping[str, Any]]) -> str:
     for rule in rules.values():
         rungs[str(rule["rung"])] = rungs.get(str(rule["rung"]), 0) + 1
     return ", ".join(f"{k}: {v}" for k, v in sorted(rungs.items()))
-
-
-def baseline_line(base: Mapping[str, Any]) -> str:
-    """One baseline job's method in the dry run: its frozen parameters and hashes."""
-    name = base["name"]
-    if name == "cope":
-        return (
-            f"cope (Qwen's 4 samples and gate, GPT-6 selects on the gate's other paths; spec "
-            f"{json.dumps(base['spec'], sort_keys=True)}; gate template "
-            f"{base['gate_template_sha256'][:16]})"
-        )
-    if name == "routellm":
-        return (
-            f"routellm (router decision {base.get('decision')!r}; router spec {base.get('router_spec')} "
-            f"sha256 {(base.get('router_spec_sha256') or 'NOT FROZEN')[:16]})"
-        )
-    return (
-        f"{name} (worker executes, senior plans; params "
-        f"{json.dumps(base['params'], sort_keys=True)}; prompts {base['prompts_sha256'][:16]}"
-        + (
-            f", domain {base['domain_sha256'][:16]}"
-            if base.get("domain_sha256")
-            else ""
-        )
-        + ")"
-    )
-
-
-def arm_credentials(ft: Mapping[str, Any]) -> dict[str, Path]:
-    """Credential overrides for the arms selected after CLI or resume settings."""
-    return {
-        name: Path(path)
-        for name in ft["run_arms"]
-        if (path := ft["arms"][name].get("launcher_env", {}).get("ECC_RC_CRED_FILE"))
-    }
 
 
 def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
@@ -2614,28 +1815,6 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
             f"  s2 rules {inputs['sources']['s2']['folder']} ({inputs['sources']['s2']['kind']}): "
             f"{len(inputs['rules'])} tasks; per rung {_per_rung(inputs['rules'])}"
         )
-    for name, product in (inputs.get("s2_products") or {}).items():
-        print(
-            f"  s2 rules {product['folder']} ({product['kind']} s2_products.{name}): "
-            f"{len(product['rules'])} tasks; per rung {_per_rung(product['rules'])}"
-        )
-    if inputs.get("s2_products"):
-        for arm, src in arm_s2_sources(ft, inputs, arms).items():
-            print(
-                f"  s2 product of arm {arm}: {src['from']} = {src.get('product') or src['folder']}"
-                + (
-                    f" (RULES.json sha256 {src['product_json_sha256'][:16]})"
-                    if src.get("product_json_sha256")
-                    else ""
-                )
-            )
-    if inputs["corrections"]:
-        chars = [c["chars"] for c in inputs["corrections"].values()]
-        print(
-            f"  s3 corrections {inputs['sources']['s3']['folder']} ({inputs['sources']['s3']['kind']}): "
-            f"{len(chars)} tasks, {chars.count(0)} empty, "
-            f"chars median {statistics.median(chars):.0f}, max {max(chars)}"
-        )
     for problem in inputs["chain_problems"]:
         print(f"  WARNING  {problem} (accepted: allow_product_mismatch)")
     jobs = build_jobs(run_cfg, arms, tasks)
@@ -2643,11 +1822,7 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
     by_split: dict[str, int] = {}
     for split, _ in tasks:
         by_split[split] = by_split.get(split, 0) + 1
-    n_cells = (
-        len({(j.task, j.seed, j.meta["rep"]) for j in jobs})
-        if any("cells" in ft["arms"][a] for a in arms)
-        else len(jobs) // len(arms)
-    )
+    n_cells = len(jobs) // len(arms)
     print(
         f"  cells    {len(tasks)} tasks ({', '.join(f'{k} {v}' for k, v in by_split.items())}) x seeds {ft['seeds']} x "
         f"{ft['repeats']} repeat(s) = {n_cells} cells; {len(arms)} arms; {len(jobs)} episodes; "
@@ -2658,29 +1833,11 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
     print(f"  timeouts {timeouts(run_cfg)} s, {run_cfg['episode']['max_turns']} turns")
     for arm in arms:
         print(f"  arm {arm}: {json.dumps(ft['arms'][arm], sort_keys=True)}")
-    first = {
-        a: sum(1 for j in jobs if j.meta["arm"] == a and j.meta["arm_position"] == 0)
-        for a in arms
-    }
-    print(f"  first in its cell: {first}")
-    narrowed = [a for a in arms if "cells" in ft["arms"][a]]
-    if narrowed:
-        played = {(j.task, j.seed, j.meta["rep"]) for j in jobs}
-        print(
-            f"  arms with cells: {len(played)} cells played; episodes per arm "
-            + ", ".join(
-                f"{a} {sum(1 for j in jobs if j.meta['arm'] == a)}" for a in arms
-            )
-        )
     sched = run_cfg["scheduler"]
     ceiling = C.launch_ceiling(
         sched, len(jobs), len(jobs), ft["infra_retries"], ft["render_retries"]
     )
-    print(
-        f"  guards   infra {ft['infra_retries']} / render {ft['render_retries']} retries per episode; launch ceiling "
-        f"{ceiling}; infra breaker {sched['infra_breaker']}; cost ceiling "
-        f"{'$%.0f' % sched['cost_ceiling_usd'] if sched['cost_ceiling_usd'] else 'off'}; evidence {ft['evidence_policy']}"
-    )
+    runner.print_resources(run_cfg, args, ceiling)
     script = launcher_script(run_cfg)
     print(
         f"  launcher {' '.join(cell_argv(run_cfg))} ({'exists' if script.is_file() else 'MISSING'})"
@@ -2692,13 +1849,6 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
         print(
             f"  WARNING  arms {missing} run one planner alone, but the launcher lacks the "
             f"{QWEN_SWITCH} / {ALONE_SWITCH} switch: --go refuses"
-        )
-    takeover_arms = vla_takeover_arms(run_cfg, arms)
-    if takeover_arms:
-        print(
-            f"  VLA takeover arms {takeover_arms}: launcher switch {VLA_TAKEOVER_SWITCH} "
-            f"{'present' if VLA_TAKEOVER_SWITCH in switches else 'MISSING (--go refuses)'}; "
-            f"escalation wrapper {'has it' if vla_takeover_supported() else 'LACKS it (--go refuses)'}"
         )
     base_arms = baseline_arms(run_cfg, arms)
     if base_arms:
@@ -2720,121 +1870,21 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
         )
     else:
         layout = C.RunLayout(Path(run_cfg["paths"]["runs_dir"]) / "<run-id>")
-    try:
-        usage = C.gpu_usage(run_cfg)
-    except Exception as exc:  # noqa: BLE001 - dry run reports and goes on
-        usage = None
-        print(f"  GPUs     query failed: {exc}")
-    procs = None
-    if ft["share_own_gpus"] and usage is not None:
-        try:
-            procs = gpu_processes(run_cfg)
-        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-            print(f"  GPUs     process query failed: {exc}")
-    servers = run_cfg["servers"]
-    for ep in C.endpoints_from_config(run_cfg):
-        free = (
-            C.gpu_free(run_cfg, ep.gpu, usage)[1]
-            if usage is not None
-            else "not checked"
-        )
-        if procs is not None and not C.gpu_free(run_cfg, ep.gpu, usage)[0]:
-            need = int(servers["fit_margin_mb"]) + sum(
-                int(servers["server_mb"]) + e.slots * int(servers["cell_mb"])
-                for e in C.endpoints_from_config(run_cfg)
-                if e.gpu == ep.gpu
-            )
-            free += (
-                "; share_own_gpus: "
-                + shared_gpu_room(run_cfg, ep.gpu, need, usage, procs)[1]
-            )
-        print(f"  endpoint {ep.name}: port {ep.port}, {ep.slots} slots; {free}")
-    cred = Path(run_cfg["credentials"].get("file") or "")
-    if cred.name:
-        print(
-            f"  credentials file {cred} ({'exists' if cred.is_file() else 'MISSING'}; never read by the runner)"
-        )
-    credentials = arm_credentials(ft)
-    for arm in arms:
-        own = ft["arms"][arm].get("launcher_env")
-        if own:
-            path = credentials.get(arm)
-            note = (
-                f"; credentials file {path} ({'exists' if path.is_file() else 'MISSING'})"
-                if path
-                else ""
-            )
-            print(f"  arm {arm} launcher_env: {json.dumps(own, sort_keys=True)}{note}")
     stage = FinalTest(run_cfg, layout, jobs, _probe_inputs(inputs))
-    print("  first episodes:")
-    for job in jobs[: max(2, len(arms))]:
-        k = stage.knobs[job.job_id]
-        corr = k["corrections"]
-        if k["planner"] == "gpt6":
-            print(
-                f"    {job.job_id}: GPT-6 alone ({k['model']}, effort {k['reasoning_effort']}, at most "
-                f"{k['max_images']} images per request, reasoning ids {'sent' if k['reasoning_ids'] else 'off'}), "
-                f"memory {k['memory']}, timeout {k['timeout_s']} s"
-            )
-            continue
-        if k.get("baseline"):
-            print(
-                f"    {job.job_id}: baseline {baseline_line(k['baseline'])}, memory "
-                f"{k['memory']}, timeout {k['timeout_s']} s"
-            )
-            continue
-        named = f" of s2_products.{k['s2_product']}" if k.get("s2_product") else ""
-        takeover = k.get("vla_takeover")
-        print(
-            f"    {job.job_id}: senior {'on' if k['escalation'] else 'off'}, plan {k['plan']}, K {k['checkin']}, "
-            f"N {k['errors']} (rung {k['rung']}, {k['rule_source']}{named}), memory {k['memory']}, corrections "
-            f"{'%d chars' % corr['chars'] if corr else 'none'}, timeout {k['timeout_s']} s"
-            + (
-                f", VLA takeover tmax {takeover['tmax']} max {takeover['max']} trigger "
-                f"{takeover.get('trigger', 'vla_fail')}"
-                + (f" p {takeover['p']!r}" if "p" in takeover else "")
-                if takeover
-                else ""
-            )
-        )
-    eps = C.endpoints_from_config(run_cfg)
-    endpoint = eps[0] if eps else C.Endpoint("gpuN", -1, 0, 0)
-    argv, env = stage.launch(jobs[0], 1, endpoint)
-    print(f"  first launch: {' '.join(argv)}")
-    for key in sorted(k for k in env if k.startswith(("ECC_RC_", "RC_", "VLA_"))):
-        print(f"    {key}={env[key]}")
-    for arm in takeover_arms:
-        job = next(j for j in jobs if j.meta["arm"] == arm)
-        _, env = stage.launch(job, 1, endpoint)
-        shown = " ".join(
-            f"{k}={env[k]}" for k in sorted(env) if k.startswith(VLA_TAKEOVER_SWITCH)
-        )
-        print(
-            f"  first launch of VLA takeover arm {arm} ({job.job_id}): {shown}; config row must show "
-            f"{json.dumps(stage.expected(job)['vla_takeover'], sort_keys=True)}"
-        )
+    runner.print_launch(run_cfg, stage, jobs[0])
     for arm in base_arms:
         job = next(j for j in jobs if j.meta["arm"] == arm)
-        _, env = stage.launch(job, 1, endpoint)
-        method_env = " ".join(
-            f"{k}={env[k]}"
-            for k in (
-                "ECC_RC_BRACE_SLO_MS",
-                "ECC_RC_COPE_GATE_RETRY",
-                "ECC_RC_ROUTER_SPEC",
-                "ECC_RC_ROUTER_SPEC_SHA256",
-            )
-            if k in env
+        _, env = stage.launch(job, 1, runner.preview_endpoint(run_cfg))
+        flags = (
+            "ECC_RC_BRACE_SLO_MS",
+            "ECC_RC_COPE_GATE_RETRY",
+            "ECC_RC_ROUTER_SPEC",
+            "ECC_RC_ROUTER_SPEC_SHA256",
         )
-        print(
-            f"  first launch of baseline arm {arm} ({job.job_id}): {BE.SWITCH}={env.get(BE.SWITCH)} "
-            f"ECC_RC_ESCALATION={env.get(QWEN_SWITCH)} ECC_RC_SENIOR_EFFORT={env.get('ECC_RC_SENIOR_EFFORT')}"
-            f"{' ' + method_env if method_env else ''}; "
-            f"config row must show {json.dumps(stage.expected(job), sort_keys=True)}"
-        )
+        print(f"  {arm}", *(f"{key}={env[key]}" for key in flags if key in env))
         if problems := routellm_problems(stage.knobs[job.job_id]):
             print(
-                f"  baseline arm {arm} cannot launch (--go refuses): {'; '.join(problems)}"
+                f"  WARNING  {arm} cannot launch (--go refuses): {'; '.join(problems)}"
             )
     return 0
 
@@ -2851,9 +1901,6 @@ def cmd_run(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
     else:
         run_cfg = stage_cfg(apply_cli(cfg, args))
     ft = run_cfg["final_test"]
-    for name, path in arm_credentials(ft).items():
-        if not path.is_file():
-            raise SystemExit(f"arm {name}: launcher_env credentials file missing")
     if not launcher_script(run_cfg).is_file():
         raise SystemExit(
             f"the cell launcher {launcher_script(run_cfg)} does not exist (final_test.launcher)"
@@ -2867,12 +1914,6 @@ def cmd_run(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
         raise SystemExit(
             f"arms {missing} run one planner alone, but {launcher_script(run_cfg)} lacks the {QWEN_SWITCH} / "
             f"{ALONE_SWITCH} switch (it would run them as hybrid episodes)"
-        )
-    takeover_arms = vla_takeover_arms(run_cfg, ft["run_arms"])
-    if takeover_arms and VLA_TAKEOVER_SWITCH not in switches:
-        raise SystemExit(
-            f"arms {takeover_arms} take over after VLA calls, but {launcher_script(run_cfg)} lacks the "
-            f"{VLA_TAKEOVER_SWITCH} switch"
         )
     base_arms = baseline_arms(run_cfg, ft["run_arms"])
     if base_arms and BE.SWITCH not in switches:
@@ -2891,11 +1932,6 @@ def cmd_run(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
                 raise SystemExit(
                     f"arm {arm} (RouteLLM) cannot run: {'; '.join(problems)}"
                 )
-    if takeover_arms and not vla_takeover_supported():
-        raise SystemExit(
-            f"arms {takeover_arms} take over after VLA calls, but this code's escalation wrapper has no "
-            "VLA takeover"
-        )
     if (
         len(alone_arms) < len(ft["run_arms"])
         and ft["require_config_row"]
@@ -2942,7 +1978,7 @@ def cmd_run(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
         )
         manifest.update(origins)
         runner.save_new(run_cfg, layout, manifest)
-    result = runner.run(stage, args, ft, FinalScheduler, FinalServerPool)
+    result = runner.run(stage, args, ft, FinalScheduler)
     return 0 if result in ("done", "stopped") else 1
 
 

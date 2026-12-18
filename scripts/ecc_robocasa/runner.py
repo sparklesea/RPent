@@ -104,7 +104,10 @@ def launch_env(
         ECC_RC_SENIOR_EFFORT=str(senior["reasoning_effort"]),
         ECC_RC_MAX_SHARE=str(senior["max_share"]),
         ECC_RC_MAX_TURNS=str(cfg["episode"]["max_turns"]),
-        ECC_RC_LLVMPIPE_SCRIPT=str(cfg["paths"].get("llvmpipe_index_script") or ""),
+        ECC_RC_LLVMPIPE_SCRIPT=str(
+            cfg["paths"].get("llvmpipe_index_script")
+            or Path(__file__).with_name("llvmpipe_index.sh")
+        ),
         ECC_RC_MESA_EGL_VENDOR=str(cfg["paths"]["mesa_egl_vendor_json"]),
     )
     return env
@@ -178,7 +181,6 @@ def require_runtime(cfg: Mapping[str, Any], *extra: str) -> None:
         "paths.assets",
         "paths.hf_home",
         "paths.rldx_checkpoint",
-        "paths.llvmpipe_index_script",
         "credentials.file",
         "credentials.worker_key_var",
         "credentials.senior_base_url_var",
@@ -234,9 +236,12 @@ def print_resources(
     )
 
 
+def preview_endpoint(cfg: Mapping[str, Any]) -> C.Endpoint:
+    return next(iter(C.endpoints_from_config(cfg)), C.Endpoint("gpuN", -1, 0, 0))
+
+
 def print_launch(cfg: Mapping[str, Any], stage: C.Stage, job: C.Job) -> None:
-    eps = C.endpoints_from_config(cfg)
-    argv, env = stage.launch(job, 1, eps[0] if eps else C.Endpoint("gpuN", -1, 0, 0))
+    argv, env = stage.launch(job, 1, preview_endpoint(cfg))
     print(f"  first launch: {' '.join(argv)}")
     for k in sorted(env):
         if k.startswith(("ECC_RC_", "RC_", "VLA_")) or k in cfg["episode"]["env"]:
@@ -308,11 +313,10 @@ def run(
     args: argparse.Namespace,
     settings: Mapping[str, Any],
     scheduler_type: type[C.Scheduler] = C.Scheduler,
-    pool_type: type[C.ServerPool] = C.ServerPool,
 ) -> str:
     """Restore finished records, run pending jobs and release only idle servers."""
     cfg, layout = stage.cfg, stage.layout
-    servers = pool_type(
+    servers = C.ServerPool(
         cfg, layout, base_env(cfg), lambda row: C.append_jsonl(layout.progress, row)
     )
     scheduler = scheduler_type(
@@ -353,19 +357,7 @@ def run(
             f"down: {[(ep.name, ep.note) for ep in servers.endpoints if not ep.up]}",
             flush=True,
         )
-        waiting = (
-            pending
-            and not up
-            and settings.get("share_own_gpus")
-            and servers.restart_after
-        )
-        if waiting:
-            print(
-                f"no endpoint up yet: waiting for GPU room (a refused server is tried again every "
-                f"{cfg['servers']['retry_busy_s']} s, at most {cfg['servers']['max_refusals']} times)",
-                flush=True,
-            )
-        if up or scheduler.running(states) or waiting:
+        if up or scheduler.running(states):
             # A running episode must not be able to list its siblings.
             folder.chmod(0o311)
             result = scheduler.run()

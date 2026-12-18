@@ -59,7 +59,7 @@ from rpent.dashboard.events import (
 from rpent.dashboard.interaction import DashboardInteractionPort, DashboardMessage
 from rpent.dashboard.planner_control import DashboardPlannerControl
 from rpent.planner.base import REASONING_EFFORTS, PlannerResult
-from rpent.planner.timing import ActiveClock, WallCapReached, run_with_active_timeout
+from rpent.planner.timing import ActiveClock, run_with_active_timeout
 from rpent.session import EnvState
 from rpent.tools.toolkit import Toolkit
 from rpent.utils.logging import get_logger
@@ -193,16 +193,6 @@ class ApiAgentLoop:
                 messages=[{"role": "user", "content": user_message}],
                 stats=clock.stats(),
                 error=f"API planner timed out after {self._timeout_s}s",
-            )
-        except (
-            WallCapReached
-        ) as exc:  # the Qwen API-wait rule's safety net (RPENT_QWEN_WAIT=1)
-            toolkit.cancel_active_and_wait()
-            return PlannerResult(
-                finish_result=None,
-                messages=[{"role": "user", "content": user_message}],
-                stats=clock.stats(),
-                error=str(exc),
             )
 
     async def _solve(
@@ -425,9 +415,6 @@ class ApiAgentLoop:
             )
         except asyncio.TimeoutError:
             error = f"API planner timed out after {self._timeout_s}s"
-            control.end()
-        except WallCapReached as exc:
-            error = str(exc)
             control.end()
         except Exception as exc:
             error = _api_error_text(exc, no_images=self._no_images)

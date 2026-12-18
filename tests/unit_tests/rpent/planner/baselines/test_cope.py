@@ -12,15 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""COPE baseline on the RoboCasa worker/senior pair: a scripted episode through the real wrapper.
-
-The worker answers its 4 parallel samples and its gate from a script per step;
-the senior answers the selections. One episode walks every decision path: a
-gate pick, a gate 0, an unparsable gate reply, a gate API error, a rescued
-single-quoted reply, a selection out of range, a selection after a tool
-error, a step whose samples all failed and a step without candidates. Its log
-must pass the evidence check, and edited logs must not.
-"""
+"""COPE gate, fallback, cancellation and evidence replay."""
 
 from __future__ import annotations
 
@@ -30,21 +22,15 @@ import json
 import pytest
 from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import (
-    BinaryContent,
-    ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
-    UserPromptPart,
 )
-from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from rpent.planner import cope, spec_steps, spec_verify
-from rpent.planner.baselines import baseline_model
+from rpent.planner import cope
 from scripts.ecc_robocasa import baseline_evidence as BE
 from scripts.ecc_robocasa import common as C
-from scripts.ecc_robocasa import cope_evidence as CE
 from tests.unit_tests.rpent.planner.baselines.world import (
     AGENT_TOOLS,
     TASK,
@@ -275,41 +261,6 @@ def test_every_decision_path_and_its_evidence(tmp_path):
     assert usage["worker_calls"] == 24 + 5 + 1  # samples that returned, gates, fallback
 
 
-def test_the_requests_each_model_sees(tmp_path):
-    model, worker, senior, _, _ = _episode(tmp_path)
-    # The gate: the samples' request plus the gate message, without tools or a tool choice.
-    messages, info = worker.gate_requests[0]
-    message = note_of(messages)
-    assert message.startswith(spec_steps.GATE_HEADER)
-    assert "Candidate 1: rationale for" in message and "Candidate 4:" in message
-    assert info.function_tools == [] and "tool_choice" not in (
-        info.model_settings or {}
-    )
-    assert info.model_settings["extra_body"] == {"enable_thinking": False}
-    # GPT-6: choose_draft (A-D) only, required, the qg4 window header after the gate's pick.
-    messages, info = senior.seen[0]
-    assert [t.name for t in info.function_tools] == ["choose_draft"]
-    enum = info.function_tools[0].parameters_json_schema["properties"]["code"]["enum"]
-    assert enum == ["A", "B", "C", "D"]
-    assert info.model_settings["tool_choice"] == "required"
-    assert info.model_settings["openai_reasoning_effort"] == "high"
-    assert "extra_body" not in info.model_settings
-    note = note_of(messages)
-    assert note.startswith(spec_steps.SELECT_ROLE)
-    assert spec_steps.QG4_SELECT_HEADER in note and spec_steps.SELECT_FOOTER in note
-    # The tool error after a code not offered, without "or act as usual".
-    retry = senior.seen[2][0]
-    error = retry[-1].parts[0].content
-    assert error.startswith("Code 'Z' was not offered.") and "act as usual" not in error
-
-
-def test_the_first_selection_of_an_episode_has_the_no_calls_line(tmp_path):
-    worker = Worker([([LOOK, NAV, NAV, LOOK], '{"selection": 0}')])
-    senior = Senior(["A"])
-    drive(_model(tmp_path, worker, senior), World(), 1)
-    assert spec_steps.SELECT_FIRST in note_of(senior.seen[0][0])
-
-
 def test_tampered_logs_are_mismatches(tmp_path):
     _episode(tmp_path)
     genuine = rows(tmp_path / "escalation.jsonl")
@@ -322,6 +273,8 @@ def test_tampered_logs_are_mismatches(tmp_path):
         assert not result["ok"]
         return " ".join(result["problems"])
 
+    wrong = [dict(r, model="wrong") if r.get("role") == "gate" else r for r in genuine]
+    assert "gate model" in problems(wrong)
     # a gate row removed
     first_gate = next(i for i, r in enumerate(genuine) if r.get("role") == "gate")
     assert "gate rows" in problems(genuine[:first_gate] + genuine[first_gate + 1 :])
@@ -380,78 +333,3 @@ def test_a_cancelled_step_replays(tmp_path):
     assert log[-1]["spec"]["verdict"] == "ERROR"
     check = BE.check(tmp_path / "escalation.jsonl", _expected())
     assert check["ok"], check["problems"]
-
-
-def test_the_senior_keeps_its_newest_images(tmp_path):
-    worker = Worker([([LOOK, NAV, NAV, LOOK], '{"selection": 0}')])
-    senior = Senior(["A"])
-    model = _model(tmp_path, worker, senior, senior_max_images=2)
-    png = BinaryContent(data=b"\x89PNG\r\n\x1a\nx", media_type="image/png")
-    messages = [
-        ModelRequest(parts=[UserPromptPart("task"), UserPromptPart([png, png, png])]),
-    ]
-    asyncio.run(model.request(messages, None, ModelRequestParameters()))
-    sent = senior.seen[0][0]
-    images = [
-        x
-        for m in sent
-        if isinstance(m, ModelRequest)
-        for p in m.parts
-        if isinstance(p, UserPromptPart) and isinstance(p.content, list)
-        for x in p.content
-        if isinstance(x, BinaryContent)
-    ]
-    assert len(images) == 2
-    # The worker's samples and gate see every image.
-    assert (
-        len(
-            [
-                x
-                for m in worker.gate_requests[0][0]
-                if isinstance(m, ModelRequest)
-                for p in m.parts
-                if isinstance(p, UserPromptPart) and isinstance(p.content, list)
-                for x in p.content
-            ]
-        )
-        == 3
-    )
-
-
-def test_the_switch_needs_the_gate_retry(tmp_path, monkeypatch):
-    worker, senior = Worker([]), Senior([])
-
-    def build():
-        return baseline_model(
-            "cope",
-            worker.model,
-            senior.model,
-            worker_settings={},
-            senior_settings={"openai_reasoning_effort": "high"},
-            log_path=tmp_path / "escalation.jsonl",
-            task=TASK,
-            senior_max_images=40,
-        )
-
-    monkeypatch.delenv("RPENT_COPE_GATE_RETRY", raising=False)
-    with pytest.raises(ValueError, match="RPENT_COPE_GATE_RETRY"):
-        build()
-    monkeypatch.setenv("RPENT_COPE_GATE_RETRY", "sometimes")
-    with pytest.raises(ValueError, match="RPENT_COPE_GATE_RETRY"):
-        build()
-    monkeypatch.setenv("RPENT_COPE_GATE_RETRY", "wrapper")
-    model = build()
-    assert isinstance(model, cope.CopeModel) and model.spec.gate_retry == "wrapper"
-
-
-def test_the_evidence_mirrors_the_runtime_settings():
-    assert CE.spec_config(CE.QG4, choice_enum="fixed", gate_retry="wrapper") == (
-        cope.cope_spec("wrapper").as_row()
-    )
-    assert CE.gate_template_sha256() == spec_steps.gate_template_sha256()
-    assert CE.GATE_REPLY_CHARS == spec_steps.GATE_REPLY_CHARS
-    assert CE.SPEC_CHOICE_ERRORS == spec_verify.MAX_CHOICE_ERRORS
-    assert CE.ACT_TOOLS == BE_ACT_TOOLS
-
-
-BE_ACT_TOOLS = __import__("robots.robocasa.baselines", fromlist=["ACT_TOOLS"]).ACT_TOOLS

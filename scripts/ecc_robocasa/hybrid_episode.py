@@ -18,7 +18,7 @@
   errors) and the ECC rule's six-rung ladder;
 - the environment ``hybrid_cell.sh`` needs (it sources the credentials file itself);
 - the escalation evidence check: a finished episode's ``escalation.jsonl`` must
-  show the plan on or off, K, N and the cloud corrections it was launched with;
+  show the configured plan, K and N;
 - the per-episode record: outcome, GPT-6 calls by reason, how often the errors
   trigger fired, Qwen and GPT-6 tokens and list-price cost.
 """
@@ -38,24 +38,7 @@ from scripts.ecc_robocasa import runner
 from scripts.ecc_robocasa.common import read_rows as read_rows
 
 SPLIT = "target"
-#: The senior's routing reasons (``rpent/planner/escalation.py``); ``control`` needs takeover.
 SENIOR_REASONS = ("plan", "stall", "errors", "checkin", "giveup")
-#: The senior's reason of a timed replanning turn (``RPENT_ESCALATION_TIME_REPLAN_S``).
-TIME_REPLAN = "time_replan"
-#: Its clock with the Qwen API-wait rule on (``rpent/planner/escalation.py`` TIME_REPLAN_CLOCK).
-TIME_REPLAN_CLOCK = "active_new"
-#: The stall trigger's lengths (``rpent/planner/escalation.py`` STALL_WINDOW, STALL_SPAN_M).
-STALL_WINDOW, STALL_SPAN_M = 4, 0.01
-#: The senior's reason in a VLA takeover (``RPENT_ESCALATION_VLA_TAKEOVER=1``).
-VLA_TAKEOVER = "vla_takeover"
-#: The senior's reason in a takeover of the random trigger (its timing control).
-RANDOM_TAKEOVER = "random_takeover"
-#: The takeover triggers and their routing reasons.
-TAKEOVER_TRIGGERS = {"vla_fail": VLA_TAKEOVER, "random": RANDOM_TAKEOVER}
-#: The escalation log's VLA-takeover rows: a takeover's start, its end, a finish in it.
-VLA_ROWS = ("vla_takeover", "vla_takeover_end", "vla_takeover_finish")
-#: How a VLA takeover ends (``vla_takeover_end.why``).
-VLA_END_REASONS = ("progress", "tmax")
 #: The plan turn comes at this request at the latest (``PLAN_FALLBACK_REQUEST``).
 PLAN_FALLBACK_REQUEST = 6
 #: The Target50 protocol's planner time per episode (the ported cell launcher).
@@ -147,13 +130,6 @@ def hybrid_env(
     endpoint: C.Endpoint,
     rule: Rule,
     timeout_s: int,
-    corrections: Path | None = None,
-    corrections_sha256: str = "",
-    stop_verdict: int = 0,
-    takeover: int = 0,
-    max_takeovers: int = 4,
-    worker_corrections: bool = False,
-    adaptive_think: bool = False,
     parent: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Everything ``hybrid_cell.sh`` needs; it sources the credentials file itself."""
@@ -165,121 +141,33 @@ def hybrid_env(
         ECC_RC_PLAN="1" if rule.plan else "0",
         ECC_RC_CHECKIN=str(rule.checkin),
         ECC_RC_ERRORS=str(rule.errors),
-        ECC_RC_CORRECTIONS=str(corrections or ""),
-        ECC_RC_CORRECTIONS_SHA256=corrections_sha256 if corrections else "",
         ECC_RC_TIMEOUT_S=str(int(timeout_s)),
     )
     for key in ("stall", "max_vetoes"):
         if key in senior:
             env[f"ECC_RC_{key.upper()}"] = str(senior[key])
-    if stop_verdict > 0:
-        env["ECC_RC_STOP_VERDICT"] = str(int(stop_verdict))
-    if takeover > 0:
-        env["ECC_RC_TAKEOVER"] = str(int(takeover))
-        env["ECC_RC_MAX_TAKEOVERS"] = str(int(max_takeovers))
-    if worker_corrections:
-        env["ECC_RC_WORKER_CORRECTIONS"] = "1"
-    if adaptive_think:
-        env["ECC_RC_ADAPTIVE_THINK"] = "1"
     return env
 
 
 def expected_routing(
     cfg: Mapping[str, Any],
     rule: Rule,
-    *,
-    corrections_text: str = "",
-    vla_takeover: Mapping[str, Any] | None = None,
-    lite: Mapping[str, Any] | None = None,
-    stop_verdict: int = 0,
-    takeover: int = 0,
-    max_takeovers: int = 4,
-    worker_corrections: bool = False,
-    adaptive_think: bool = False,
 ) -> dict[str, Any]:
-    """What a finished episode's escalation log must show for ``rule``.
-
-    ``vla_takeover`` (``{"tmax", "max", "task"}``, optionally ``"trigger"``,
-    default ``vla_fail``, and for the random trigger ``"p"`` and ``"key"``) is the
-    takeover the episode was launched with, the grasp rule on; without it the log
-    must show none. ``lite`` (``final_test.lite_knobs``: ``max_share``,
-    ``max_vetoes``, ``stall``, ``time_replan_s``, each optional) is a
-    lightweight-trigger arm's settings; its keys appear only when set.
-    """
-    import hashlib
-
-    stripped = corrections_text.strip()
+    """Expected launcher and routing parameters for the recorded run."""
     out: dict[str, Any] = {
         "plan": rule.plan,
         "checkin": rule.checkin,
         "errors": rule.errors,
         "max_share": float(cfg["senior"]["max_share"]),
-        "corrections_chars": len(stripped),
-        "corrections_sha256": hashlib.sha256(stripped.encode("utf-8")).hexdigest()
-        if stripped
-        else None,
+        "corrections_chars": 0,
+        "corrections_sha256": None,
         "worker": model_name(str(cfg["worker"]["model"])),
         "senior": model_name(str(cfg["senior"]["model"])),
     }
     for key in ("stall", "max_vetoes"):
         if key in cfg["senior"]:
             out[key] = cfg["senior"][key]
-    if vla_takeover is not None:
-        trigger = str(vla_takeover.get("trigger") or "vla_fail")
-        if trigger not in TAKEOVER_TRIGGERS:
-            raise ValueError(f"unknown takeover trigger {trigger!r}")
-        out["vla_takeover"] = {
-            "tmax": int(vla_takeover["tmax"]),
-            "max": int(vla_takeover["max"]),
-            "task": str(vla_takeover["task"]),
-            "trigger": trigger,
-            "grasp": True,
-        }
-        if trigger == "random":
-            out["vla_takeover"].update(
-                p=float(vla_takeover["p"]), key=str(vla_takeover["key"])
-            )
-    for key, value in (lite or {}).items():  # only for a lightweight-trigger arm
-        out[key] = float(value) if key in ("max_share", "time_replan_s") else value
-    # The Qwen API-wait rule (the episode env's RPENT_QWEN_WAIT=1) puts the timed replan on the budget's
-    # new-rule active time; only then does the row name the clock.
-    if "time_replan_s" in out and qwen_wait_on(cfg):
-        out["time_replan_clock"] = TIME_REPLAN_CLOCK
-    if stop_verdict > 0:
-        out["stop_verdict"] = int(stop_verdict)
-    if takeover > 0:
-        out["takeover"] = int(takeover)
-        out["max_takeovers"] = int(max_takeovers)
-    if worker_corrections:
-        out["worker_corrections"] = True
-    if adaptive_think:
-        out["worker_adaptive_think"] = True
     return out
-
-
-def qwen_wait_on(cfg: Mapping[str, Any]) -> bool:
-    """Whether the config's episodes run with the Qwen API-wait rule (``RPENT_QWEN_WAIT=1`` in ``episode.env``)."""
-    return (
-        str(((cfg.get("episode") or {}).get("env") or {}).get("RPENT_QWEN_WAIT", ""))
-        == "1"
-    )
-
-
-def takeover_draw(key: str, request: int) -> float:
-    """``rpent.planner.escalation.takeover_draw``, recomputed here from its definition.
-
-    The first 8 bytes of ``sha256("<key>|<request>")`` as a big-endian integer,
-    divided by 2**64.
-    """
-    import hashlib
-
-    digest = hashlib.sha256(f"{key}|{request}".encode()).digest()
-    return int.from_bytes(digest[:8], "big") / 2**64
-
-
-# ---------------------------------------------------------------------------
-# escalation evidence
-# ---------------------------------------------------------------------------
 
 
 def config_row_problems(
@@ -301,15 +189,12 @@ def config_row_problems(
             f"config row max_share={config.get('max_share')!r}, expected {expected['max_share']}"
         )
     if expected.get("corrections_sha256") != config.get("corrections_sha256"):
-        problems.append(
-            "config row corrections_sha256 differs from the corrections file"
-        )
+        problems.append("config row has unexpected cloud corrections")
     for key in ("worker", "senior"):
         if expected.get(key) and config.get(key) != expected[key]:
             problems.append(
                 f"config row {key}={config.get(key)!r}, expected {expected[key]!r}"
             )
-    # The lightweight triggers: a row without them (and an arm without them) is the earlier row.
     if "max_vetoes" in expected and config.get("max_vetoes") != expected["max_vetoes"]:
         problems.append(
             f"config row max_vetoes={config.get('max_vetoes')!r}, expected {expected['max_vetoes']!r}"
@@ -318,70 +203,19 @@ def config_row_problems(
         problems.append(
             f"config row stall={config.get('stall')!r}, expected {expected.get('stall')!r}"
         )
-    if config.get("time_replan_clock") != expected.get("time_replan_clock"):
-        problems.append(
-            f"config row time_replan_clock={config.get('time_replan_clock')!r}, "
-            f"expected {expected.get('time_replan_clock')!r}"
-        )
-    want_t, got_t = expected.get("time_replan_s"), config.get("time_replan_s")
-    if (want_t is None) != (got_t is None) or (
-        want_t is not None and not math.isclose(float(got_t), float(want_t))
+    for key in (
+        "takeover",
+        "vla_takeover",
+        "worker_corrections",
+        "worker_adaptive_think",
+        "time_replan_s",
+        "time_replan_clock",
+        "stop_verdict",
     ):
-        problems.append(f"config row time_replan_s={got_t!r}, expected {want_t!r}")
-    want_takeover = int(expected.get("takeover") or 0)
-    got_takeover = int(config.get("takeover") or 0)
-    if want_takeover == 0:
-        if got_takeover:
-            problems.append(f"takeover is on (K={got_takeover}); ECC runs without it")
-    else:
-        if got_takeover != want_takeover:
-            problems.append(
-                f"config row takeover={got_takeover!r}, expected {want_takeover!r}"
-            )
-        want_mt = int(expected.get("max_takeovers") or 4)
-        if config.get("max_takeovers") != want_mt:
-            problems.append(
-                f"config row max_takeovers={config.get('max_takeovers')!r}, expected {want_mt!r}"
-            )
-    if bool(expected.get("worker_corrections")) != bool(
-        config.get("worker_corrections")
-    ):
-        problems.append(
-            f"config row worker_corrections={bool(config.get('worker_corrections'))!r}, "
-            f"expected {bool(expected.get('worker_corrections'))!r}"
-        )
-    if bool(expected.get("worker_adaptive_think")) != bool(
-        config.get("worker_adaptive_think")
-    ):
-        problems.append(
-            f"config row worker_adaptive_think={bool(config.get('worker_adaptive_think'))!r}, "
-            f"expected {bool(expected.get('worker_adaptive_think'))!r}"
-        )
+        if config.get(key):
+            problems.append(f"unexpected archived setting {key}")
     if config.get("plan_memory_chars"):
         problems.append("the plan turn is memory-fed; ECC uses the plain plan turn")
-    want, got = expected.get("vla_takeover"), config.get("vla_takeover")
-    if want is None:
-        if got:
-            problems.append(f"the VLA takeover is on ({got}); this arm runs without it")
-    elif not isinstance(got, Mapping):
-        problems.append("the VLA takeover is off; this arm runs with it")
-    else:
-        for key in ("tmax", "max", "task", "trigger", "grasp", "key"):
-            if key in want and got.get(key) != want.get(key):
-                problems.append(
-                    f"config row vla_takeover.{key}={got.get(key)!r}, expected {want.get(key)!r}"
-                )
-        if "p" in want:
-            try:
-                same = math.isclose(float(got.get("p")), float(want["p"]))
-            except (TypeError, ValueError):
-                same = False
-            if not same:
-                problems.append(
-                    f"config row vla_takeover.p={got.get('p')!r}, expected {want['p']!r}"
-                )
-        elif "p" in got or "key" in got:
-            problems.append("config row vla_takeover has random-trigger settings")
     return problems
 
 
@@ -403,30 +237,10 @@ def check_escalation(
     it is the only record of N. Every senior row must carry the expected
     ``corrections_chars`` (absent when there are none). Episodes that ended
     without a valid result may have no log at all.
-
-    With ``expected["vla_takeover"]`` the VLA takeover is replayed too: a takeover
-    starts (its start row) only after the plan turn, at most ``max`` times and not
-    at the request where the previous one ended; its requests all go to the
-    senior with the trigger's reason (``vla_takeover``, ``random_takeover``), are
-    exempt from the share cap and restart the check-in count, and it ends (its
-    end row) at progress or after exactly ``tmax`` requests, or with the episode.
-    With the random trigger every eligible request's draw is recomputed
-    (:func:`takeover_draw` of the arm's key): a takeover must start exactly where
-    it is below ``p``. Without the takeover, any takeover row or turn is a
-    mismatch.
-
     Returns ``{"ok", "problems", "evidence", "counts"}``.
     """
     problems: list[str] = []
-    vla = expected.get("vla_takeover")
-    trigger = str(vla.get("trigger") or "vla_fail") if vla else None
-    takeover_reason = TAKEOVER_TRIGGERS[trigger] if trigger else None
-    replan_s = expected.get("time_replan_s")
-    reasons = (
-        SENIOR_REASONS
-        + ((takeover_reason,) if vla else ())
-        + ((TIME_REPLAN,) if replan_s is not None else ())
-    )
+    reasons = SENIOR_REASONS
     counts: dict[str, Any] = {
         "requests": 0,
         "worker_calls": 0,
@@ -438,17 +252,6 @@ def check_escalation(
         "vetoes": 0,
         "after_guidance_calls": 0,
     }
-    if vla:
-        counts["vla_takeover"] = {
-            "trigger": trigger,
-            "takeovers": 0,
-            "turns": 0,
-            "ends": dict.fromkeys(VLA_END_REASONS, 0),
-            "end_events": {},
-            "finishes": 0,
-            "finish_status": {},
-            "open_at_end": False,
-        }
     evidence: dict[str, Any] = {"log": path.is_file(), "config_row": None}
     if not path.is_file():
         if result_valid:
@@ -479,50 +282,11 @@ def check_escalation(
         )
 
     by_request: dict[int, dict[str, list[dict[str, Any]]]] = {}
-    vla_marks: dict[int, dict[str, dict[str, Any]]] = {}
-    expected_sv = int(expected.get("stop_verdict") or 0)
-    logged_sv = [
-        r["stop_verdict_from_checkin"] for r in rows if "stop_verdict_from_checkin" in r
-    ]
-    if expected_sv == 0 and logged_sv:
-        problems.append(f"stop_verdict is on ({logged_sv[0]}), expected off")
-    elif expected_sv > 0 and logged_sv != [expected_sv]:
-        problems.append(
-            f"stop_verdict_from_checkin={logged_sv!r}, expected [{expected_sv}]"
-        )
-    stop_verdict_enabled = expected_sv > 0 or bool(logged_sv)
-    expected_takeover = int(expected.get("takeover") or 0)
-    expected_max_takeovers = int(expected.get("max_takeovers") or 4)
-    takeover_enabled = expected_takeover > 0
-    takeover_reqs: set[int] = set()
-    hand_back_reqs: set[int] = set()
-    audit_written_reqs: set[int] = set()
     for row in rows:
-        if (
-            ("stop_verdict" in row or "stop_finish" in row)
-            and row.get("audit_written")
-            and isinstance(row.get("request"), int)
+        if any(
+            k in row for k in ("stop_verdict_from_checkin", "vla_takeover", "takeover")
         ):
-            audit_written_reqs.add(row["request"])
-            continue
-        if "takeover" in row or "hand_back" in row:
-            if not takeover_enabled:
-                problems.append(f"takeover row at request {row.get('request')}")
-            elif isinstance(row.get("request"), int):
-                if "takeover" in row:
-                    takeover_reqs.add(row["request"])
-                if "hand_back" in row:
-                    hand_back_reqs.add(row["request"])
-            continue
-        mark = next((key for key in VLA_ROWS if key in row), None)
-        if mark is not None:
-            if not vla:
-                problems.append(
-                    f"VLA takeover row at request {row.get('request')}, but this arm runs without it"
-                )
-            elif isinstance(row.get("request"), int):
-                vla_marks.setdefault(row["request"], {})[mark] = row
-            continue
+            problems.append("log contains an archived intervention")
         if "veto" in row:
             counts["vetoes"] += 1
             if "max_vetoes" in expected and counts["vetoes"] > int(
@@ -543,11 +307,6 @@ def check_escalation(
             counts["senior_errors" if failed else "senior_calls"] += 1
             if not failed and row.get("reason") in reasons:
                 counts["senior_by_reason"][row["reason"]] += 1
-            elif not failed and row.get("reason") in ("stop_finish", "control"):
-                rk = str(row["reason"])
-                counts["senior_by_reason"][rk] = (
-                    counts["senior_by_reason"].get(rk, 0) + 1
-                )
             if row.get("corrections_chars", 0) != want_chars:
                 problems.append(
                     f"senior request {request}: corrections_chars "
@@ -568,10 +327,8 @@ def check_escalation(
     counts["errors_trigger"] = counts["senior_by_reason"]["errors"]
     counts["requests"] = max(by_request) if by_request else 0
 
-    planned, seniors, since, control_left, takeovers_seen = not plan, 0, 0, 0, 0
+    planned, seniors, since = not plan, 0, 0
     k_low, k_high, plan_at = 0, None, None
-    # When the last timed replanning fired (elapsed seconds).
-    replan_at: float | None = None
     numbers = sorted(by_request)
     missing = sorted(set(range(1, counts["requests"] + 1)) - set(numbers))
     if missing:
@@ -594,139 +351,14 @@ def check_escalation(
             )
         k_low = max(k_low, since + 1)
 
-    # The VLA takeover: running, requests in the current one, takeovers started.
-    active, turns, started = False, 0, 0
-    tmax, most = (int(vla["tmax"]), int(vla["max"])) if vla else (0, 0)
-    key, p = (
-        (str(vla.get("key") or ""), float(vla.get("p") or 0.0)) if vla else ("", 0.0)
-    )
-    draws = {"eligible": 0, "below_p": 0}
-
-    def vla_marks_at(request: int) -> None:
-        nonlocal active, turns, started
-        marks = vla_marks.get(request, {})
-        end = marks.get("vla_takeover_end")
-        start = marks.get("vla_takeover")
-        if end is not None:
-            why = end.get("why")
-            if not active:
-                problems.append(
-                    f"VLA takeover end at request {request} without a running takeover"
-                )
-            elif why not in VLA_END_REASONS:
-                problems.append(
-                    f"VLA takeover end at request {request} with reason {why!r}"
-                )
-            elif why == "tmax" and turns != tmax:
-                problems.append(
-                    f"VLA takeover ended for tmax at request {request} after {turns} "
-                    f"requests (tmax={tmax})"
-                )
-            if why in VLA_END_REASONS:
-                counts["vla_takeover"]["ends"][why] += 1
-            if why == "progress":
-                events = counts["vla_takeover"]["end_events"]
-                events[str(end.get("event"))] = events.get(str(end.get("event")), 0) + 1
-            active = False
-        if trigger == "random":
-            # Where the wrapper draws: after the plan turn, outside a takeover, not
-            # where one just ended, while the budget lasts.
-            eligible = planned and not active and end is None and started < most
-            if eligible:
-                draws["eligible"] += 1
-                draw = takeover_draw(key, request)
-                due = draw < p
-                draws["below_p"] += due
-                if due and start is None:
-                    problems.append(
-                        f"request {request}: draw {draw:.6f} < p={p} but no random takeover started"
-                    )
-                if start is not None:
-                    after = (
-                        start.get("after")
-                        if isinstance(start.get("after"), Mapping)
-                        else {}
-                    )
-                    try:
-                        logged = float(after.get("draw"))
-                    except (TypeError, ValueError):
-                        logged = float("nan")
-                    if not due:
-                        problems.append(
-                            f"random takeover at request {request} with draw {draw:.6f} >= p={p}"
-                        )
-                    if not math.isclose(logged, draw, rel_tol=0, abs_tol=1e-12):
-                        problems.append(
-                            f"random takeover at request {request} logged draw {after.get('draw')!r}, "
-                            f"recomputed {draw!r}"
-                        )
-        if start is not None:
-            started += 1
-            if active:
-                problems.append(
-                    f"VLA takeover started at request {request} while one was running"
-                )
-            if not planned:
-                problems.append(
-                    f"VLA takeover started at request {request} before the plan turn"
-                )
-            if end is not None:
-                problems.append(
-                    f"VLA takeover started at request {request}, where the previous one ended"
-                )
-            if started > most:
-                problems.append(
-                    f"VLA takeover {started} at request {request} exceeds max={most}"
-                )
-            active, turns = True, 0
-        finish = marks.get("vla_takeover_finish")
-        if finish is not None:
-            counts["vla_takeover"]["finishes"] += 1
-            status = counts["vla_takeover"]["finish_status"]
-            status[str(finish.get("status"))] = (
-                status.get(str(finish.get("status")), 0) + 1
-            )
-
     for request in numbers:
         entry = by_request[request]
         after_senior = int(any(w.get("counts_toward_checkin") for w in entry["worker"]))
-        if vla:
-            vla_marks_at(request)
         capped = seniors >= max_share * request
         plain = [w for w in entry["worker"] if not w.get("reason")]
-        if (
-            entry["senior"]
-            and vla
-            and entry["senior"][0].get("reason") == takeover_reason
-        ):
-            if not active:
-                problems.append(
-                    f"VLA takeover request {request} outside a running takeover"
-                )
-            if "error" in entry["senior"][0]:
-                break  # the senior call failed: the episode ended here
-            turns += 1
-            if turns > tmax:
-                problems.append(
-                    f"VLA takeover request {request} is the takeover's {turns}th (tmax={tmax})"
-                )
-            since = after_senior  # VLA takeovers are exempt from the share cap.
-            continue
-        if active:
-            role = "the senior" if entry["senior"] else "the worker"
-            problems.append(f"request {request} went to {role} during a VLA takeover")
-        must_stop_finish = (request - 1) in audit_written_reqs
         if entry["senior"]:
             senior = entry["senior"][0]
             reason = senior.get("reason")
-            if must_stop_finish and reason != "stop_finish":
-                problems.append(
-                    f"request {request} after a stop-verdict audit write used reason {reason!r}, expected 'stop_finish'"
-                )
-            elif not must_stop_finish and control_left > 0 and reason != "control":
-                problems.append(
-                    f"request {request} during active takeover used reason {reason!r}, expected 'control'"
-                )
             if reason == "plan":
                 if not plan:
                     problems.append(
@@ -737,46 +369,6 @@ def check_escalation(
                 plan_at = request
             elif reason == "giveup":
                 worker_turn(request, capped)  # the trigger chose the worker first
-            elif reason == TIME_REPLAN and replan_s is not None:
-                seen = senior.get("seen") or {}
-                due = (
-                    float(replan_s)
-                    if replan_at is None
-                    else replan_at + float(replan_s)
-                )
-                if not planned:
-                    problems.append(
-                        f"time_replan turn at request {request} before the plan turn"
-                    )
-                try:
-                    elapsed, logged_due = float(seen["elapsed_s"]), float(seen["due_s"])
-                except (KeyError, TypeError, ValueError):
-                    problems.append(
-                        f"time_replan turn at request {request} without its times"
-                    )
-                else:
-                    if elapsed + 1e-6 < logged_due or abs(logged_due - due) > 0.01:
-                        problems.append(
-                            f"time_replan at request {request}: at {elapsed} s, due {logged_due} s, "
-                            f"replayed due {round(due, 3)} s (every {replan_s} s)"
-                        )
-                    replan_at = elapsed
-                clock = expected.get("time_replan_clock")
-                if seen.get("clock") != clock:
-                    problems.append(
-                        f"time_replan at request {request} on clock {seen.get('clock')!r}, expected {clock!r}"
-                    )
-                elif (
-                    clock is not None
-                ):  # the active clock: its wall time is logged and never behind it
-                    wall = seen.get("wall_s")
-                    if not isinstance(wall, (int, float)) or wall + 0.01 < float(
-                        seen.get("elapsed_s") or 0
-                    ):
-                        problems.append(
-                            f"time_replan at request {request}: wall time {wall!r} behind its active time "
-                            f"{seen.get('elapsed_s')!r}"
-                        )
             elif reason in ("stall", "errors", "checkin"):
                 if not planned:
                     problems.append(
@@ -790,66 +382,22 @@ def check_escalation(
                     problems.append(
                         f"stall turn at request {request} with the stall trigger off"
                     )
-                if reason == "stall" and expected.get("stall") == "first_frame":
-                    seen = senior.get("seen") or {}
-                    if seen.get("frames") != STALL_WINDOW or not (
-                        isinstance(seen.get("max_disp_m"), (int, float))
-                        and seen["max_disp_m"] < STALL_SPAN_M
-                    ):
-                        problems.append(
-                            f"stall turn at request {request}: its window {seen!r} is not "
-                            f"{STALL_WINDOW} frames within {STALL_SPAN_M} m"
-                        )
                 if reason == "checkin":
                     if since < checkin:
                         problems.append(
                             f"check-in at request {request} after {since} worker requests (K={checkin})"
                         )
                     k_high = since if k_high is None else min(k_high, since)
-            elif reason == "stop_finish":
-                if not stop_verdict_enabled or (request - 1) not in audit_written_reqs:
-                    problems.append(
-                        f"stop_finish turn at request {request} without a preceding stop-verdict audit write"
-                    )
-            elif reason == "control":
-                if not takeover_enabled or control_left <= 0:
-                    problems.append(
-                        f"control turn at request {request} without an active takeover"
-                    )
             else:
                 problems.append(
                     f"senior turn with reason {reason!r} at request {request}"
                 )
             if "error" in senior:
                 break  # the senior call failed: the episode ended here
-            if reason == "control":
-                control_left = (
-                    0 if request in hand_back_reqs else max(0, control_left - 1)
-                )
-            else:
-                seniors += 1
-                if request in takeover_reqs:
-                    if reason not in ("stall", "errors", "checkin", "giveup"):
-                        problems.append(
-                            f"takeover at request {request} after disallowed senior reason {reason!r}"
-                        )
-                    takeovers_seen += 1
-                    if takeovers_seen > expected_max_takeovers:
-                        problems.append(
-                            f"takeover #{takeovers_seen} at request {request} exceeds max_takeovers={expected_max_takeovers}"
-                        )
-                    control_left = expected_takeover
+            seniors += 1
             since = after_senior
             planned = True
         elif plain:
-            if must_stop_finish:
-                problems.append(
-                    f"worker turn at request {request} after a stop-verdict audit write (expected senior 'stop_finish')"
-                )
-            elif control_left > 0:
-                problems.append(
-                    f"worker turn at request {request} during active takeover (expected senior 'control')"
-                )
             worker_turn(request, capped)
             if "error" in plain[0]:
                 break
@@ -859,14 +407,6 @@ def check_escalation(
         checkin_bounds=[k_low, k_high],
         checkin_gaps_seen=k_high is not None,
     )
-    if vla:
-        counts["vla_takeover"].update(
-            takeovers=started,
-            turns=counts["senior_by_reason"][takeover_reason],
-            open_at_end=active,
-        )
-        if trigger == "random":
-            evidence["random_draws"] = draws
     return {
         "ok": not problems,
         "problems": problems,
@@ -927,10 +467,6 @@ def episode_record(
         "gpt_errors": counts.get("senior_errors", 0),
         "errors_trigger": counts.get("errors_trigger", 0),
         "vetoes": counts.get("vetoes", 0),
-        # Only for an arm with the VLA takeover (other records keep their keys).
-        **(
-            {"vla_takeover": counts["vla_takeover"]} if "vla_takeover" in counts else {}
-        ),
         # Only for a baseline arm (baseline_evidence.check): the method's replayed events.
         **({"baseline": counts["baseline"]} if "baseline" in counts else {}),
         "qwen": {

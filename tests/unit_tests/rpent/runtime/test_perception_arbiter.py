@@ -161,6 +161,14 @@ def test_polling_closes_its_connections(tmp_path):
     waiting = waiter._insert_ticket("libero_sim")
 
     def open_db_fds() -> int:
+        if sys.platform == "darwin":
+            files = subprocess.check_output(
+                ["lsof", "-nP", "-p", str(os.getpid()), "-Fn"], text=True
+            )
+            return sum(
+                line.startswith("n" + str(path.resolve()))
+                for line in files.splitlines()
+            )
         fd_dir = "/proc/self/fd"
         return sum(
             1

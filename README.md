@@ -21,6 +21,8 @@
   <sub>RPent: Agentic Infrastructure for the Physical World</sub>
 </h1>
 
+> See the [APXInf-RACE experiment guide](scripts/README.md) for routing search and evaluation on LIBERO-Pro, RoboCasa365 and RoboTwin.
+
 **RPent (Recursive Physical Agent)** is an open framework for building embodied agents that continuously evolve through recursive interaction with the physical world. Rather than prescribing a single foundation model, RPent provides a recursive agent framework that harnesses heterogeneous intelligence, including perception, reasoning, memory, execution, and self-evolution, into a unified physical agent. Through continuous interaction, reflection, and adaptation, RPent enables physical agents to acquire new capabilities and evolve beyond their initial design. We build RPent upon a foundation of **service-oriented**, **standardized**, and **composable** design principles, ensuring the framework remains highly extensible.
 
 <div align="center">
@@ -115,7 +117,7 @@ RPent is built for four kinds of users:
 **1. Choose an environment and install RPent.**
 
 ```bash
-git clone https://github.com/RLinf/RPent rpent && cd rpent
+git clone https://github.com/sparklesea/RPent rpent && cd rpent
 pip install -e ".[libero-pro]"  # Recommended default (LIBERO-PRO)
 
 # Other environment configurations:
@@ -202,8 +204,6 @@ rpent --robot libero --dashboard --dashboard-language zh-cn \
 For a complete list of CLI options, see the [Key CLI options](https://rpent.readthedocs.io/en/latest/rst_source/quickstart.html#key-cli-options) table in the Quick Start docs. RoboCasa and RoboTwin use their own entrypoints and CLI — see the [RoboCasa](https://rpent.readthedocs.io/en/latest/rst_source/usage/robocasa.html) and [RoboTwin](https://rpent.readthedocs.io/en/latest/rst_source/usage/robotwin.html) docs.
 
 For more detailed documentation, see the [RPent documentation](https://rpent.readthedocs.io/en/latest/).
-
-See the [APXInf-RACE experiment guide](scripts/README.md) for routing search and evaluation on LIBERO-Pro, RoboCasa365 and RoboTwin.
 
 ## Contributing
 

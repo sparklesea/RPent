@@ -93,9 +93,7 @@ directory. Use `--memory-profile local` for a custom Stage 1 corpus.
 
 [Replanning and random search](../docs/robotwin_brace_hsp_plan_ablation.md)
 use the same task split. Search shares the conversation between models. Evaluation
-also renders a separate GPT memory for the senior. The optional Qwen router and
-candidate verifier follow `RACE_WORKER_MODEL` and implement separate experiments
-from RouteLLM and COPE.
+also renders a separate GPT memory for the senior.
 
 The LIBERO-Pro and RoboTwin rule launchers reject a matching search and evaluation
 seed for the same task. A warning means a legacy rule lacks that seed. New RoboTwin

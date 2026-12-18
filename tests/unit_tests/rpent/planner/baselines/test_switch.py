@@ -77,7 +77,7 @@ def test_off_builds_the_escalation_wrapper_unchanged(tmp_path, senior_env):
         3,
         False,
     )
-    assert model.senior_max_images == 40 and model.vla_takeover is None
+    assert model.senior_max_images == 40
     assert model.worker_settings == {"extra_body": {"enable_thinking": False}}
     assert model.senior_settings == {
         "openai_reasoning_effort": "high",
@@ -97,8 +97,6 @@ def test_off_builds_the_escalation_wrapper_unchanged(tmp_path, senior_env):
         "corrections_sha256": None,
         "senior_max_images": 40,
         "plan_memory_chars": 0,
-        "takeover": 0,
-        "max_takeovers": 4,
     }
 
 

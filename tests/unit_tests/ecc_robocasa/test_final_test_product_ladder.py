@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -136,3 +137,44 @@ def test_search_seed_metadata_must_agree(tmp_path):
     path.write_text(json.dumps({**_rule_file(K63, 1), "search_seed": True}))
     with pytest.raises(SystemExit, match="invalid search seed"):
         FT.read_rules(source, tasks, allow_off_ladder=False)
+
+
+def test_first_valid_success_and_held_out_seed(tmp_path):
+    from scripts.ecc_robocasa import common as C
+    from scripts.ecc_robocasa import hybrid_episode as H
+    from scripts.ecc_robocasa import stage2 as S2
+
+    task = "CloseFridge"
+    cfg = S2.stage2_config(
+        C.load_config(Path(S2.__file__).with_name("config.example.toml"))
+    )
+    stage = S2.Stage2(
+        cfg, C.RunLayout(tmp_path), [("atomic", task)], {"corpus": str(tmp_path)}
+    )
+    assert [(r.plan, r.checkin, r.errors) for r in stage.ladder] == [
+        (False, 12, 4),
+        (True, 12, 4),
+        (False, 6, 4),
+        (True, 6, 4),
+        (True, 6, 3),
+        (True, 6, 2),
+    ]
+    jobs = stage.jobs()
+    states = {job.job_id: {} for job in jobs}
+    first = states[jobs[0].job_id]
+    assert stage.decision(task, states) is None and not stage.eligible(jobs[1], states)
+    first["final"] = {"class": "infra_exhausted"}
+    assert stage.decision(task, states) == ("blocked", 1)
+    for job in jobs:
+        assert stage.eligible(job, states)
+        states[job.job_id]["final"] = {"class": "valid", "success": False}
+    assert stage.decision(task, states) == ("fallback_all_failed", 6)
+    first["final"]["success"] = True
+    assert stage.decision(task, states) == ("first_success", 1)
+    assert not stage.eligible(jobs[1], states)
+    expected = H.expected_routing(cfg, stage.ladder[0])
+    assert H.config_row_problems({**expected, "time_replan_s": 5}, expected)
+    ft = {"arms": {"race": {"rule": "s2"}}}
+    job = C.Job("eval", task, "atomic", 11, 0, meta={"arm": "race"})
+    with pytest.raises(SystemExit, match="reuse search seed 11"):
+        FT.check_search_seeds(ft, {"rules": {task: {"search_seed": 11}}}, [job])

@@ -271,21 +271,6 @@ def _routed(model, requests):
     return [ask(model, messages).parts[-1].tool_name for messages in requests]
 
 
-def _senior_marking(markers):
-    """Senior reply that opens with ``markers[key]`` when the note contains ``key``."""
-
-    def reply(messages):
-        note = " ".join(
-            p.content
-            for p in messages[-1].parts
-            if isinstance(p, UserPromptPart) and isinstance(p.content, str)
-        )
-        text = next((m for key, m in markers.items() if key in note), "guidance")
-        return ModelResponse(parts=[TextPart(text), ToolCallPart("segment", {})])
-
-    return reply
-
-
 def test_plan_turn_can_be_switched_off():
     model, _, senior = build(
         lambda m: call("move_to"), lambda m: call("segment"), plan=False
@@ -306,65 +291,6 @@ def test_plan_note_carries_the_task_memory():
 
     assert "open the drawer first" in senior.notes[0]
     assert "numbered steps" in senior.notes[0]
-
-
-def test_checkin_takeover_keeps_the_senior_for_k_requests():
-    model, _, senior = build(
-        lambda m: call("move_to"),
-        _senior_marking({"periodic review": "[TAKE CONTROL] the grasp keeps missing"}),
-        checkin=1,
-        max_share=1.0,
-        takeover=2,
-    )
-
-    routed = _routed(model, [START, READY, READY, READY, READY, READY, READY])
-
-    assert routed == [
-        "move_to",  # worker reads memory
-        "segment",  # plan
-        "move_to",
-        "segment",  # check-in takes control
-        "segment",  # control 1 of 2
-        "segment",  # control 2 of 2
-        "move_to",  # back to the worker
-    ]
-    assert "start your reply" in senior.notes[1] and "[TAKE CONTROL]" in senior.notes[1]
-    assert "control turn 1 of 2" in senior.notes[2]
-    assert (model.takeovers, model.control_requests, model.senior_requests) == (1, 2, 2)
-
-
-def test_hand_back_ends_the_takeover_early():
-    model, _, _ = build(
-        lambda m: call("move_to"),
-        _senior_marking(
-            {
-                "periodic review": "[TAKE CONTROL] off track",
-                "control turn": "[HAND BACK] ok",
-            }
-        ),
-        checkin=1,
-        max_share=1.0,
-        takeover=3,
-    )
-
-    routed = _routed(model, [START, READY, READY, READY, READY, READY])
-
-    assert routed == ["move_to", "segment", "move_to", "segment", "segment", "move_to"]
-    assert model.control_requests == 1
-
-
-def test_take_control_marker_is_ignored_when_takeover_is_off():
-    model, _, senior = build(
-        lambda m: call("move_to"),
-        _senior_marking({"periodic review": "[TAKE CONTROL] off track"}),
-        checkin=1,
-        max_share=1.0,
-    )
-
-    routed = _routed(model, [START, READY, READY, READY, READY])
-
-    assert routed == ["move_to", "segment", "move_to", "segment", "move_to"]
-    assert all("[TAKE CONTROL]" not in note for note in senior.notes)
 
 
 def test_load_plan_memory_reads_files_in_full_and_marks_missing_ones(tmp_path):
@@ -416,24 +342,6 @@ def test_corrections_reach_every_senior_note_but_not_the_worker():
     assert not any("lift 8 cm" in note for note in worker.notes)
 
 
-def test_corrections_also_reach_control_turns():
-    model, worker, senior = build(
-        lambda m: call("move_to"),
-        _senior_marking({"periodic review": "[TAKE CONTROL] off track"}),
-        checkin=1,
-        max_share=1.0,
-        takeover=1,
-        corrections="- plate slips on carry: lift 8 cm before moving",
-    )
-
-    _routed(model, [START, READY, READY, READY, READY])
-
-    assert "control turn 1 of 1" in senior.notes[-1]
-    assert len(senior.notes) == 3
-    assert all("lift 8 cm" in note for note in senior.notes)
-    assert not any("lift 8 cm" in note for note in worker.notes)
-
-
 def test_action_errors_count_once_and_reading_a_previous_step_breaks_the_streak():
     def action(i):
         return {
@@ -472,3 +380,31 @@ def test_text_guidance_counts_the_immediate_worker_request():
     assert (len(worker.notes), len(senior.notes)) == (3, 1)
     ask(model, READY)
     assert len(senior.notes) == 2
+
+
+def test_paper_settings_disable_stall_and_veto():
+    model, _, _ = build(
+        lambda m: call("finish", status="failure", summary="stuck"),
+        lambda m: call("segment"),
+        max_share=1.0,
+        stall="off",
+        max_vetoes=0,
+    )
+    model.planned = True
+    stalled = READY + [
+        result("move_to", {"state": {"robot0_eef_pos": [0.1, 0.2, 1.0]}}, i)
+        for i in range(3, 7)
+    ]
+    assert ask(model, stalled).parts[0].tool_name == "finish"
+    assert model.senior_requests == model.vetoes == 0
+
+
+def test_worker_settings_only_disable_qwen_thinking_at_effort_none():
+    from rpent.planner.escalation import worker_settings_for
+
+    qwen = FunctionModel(lambda m, i: ModelResponse(parts=[]), model_name="qwen")
+    other = FunctionModel(lambda m, i: ModelResponse(parts=[]), model_name="glm")
+    assert worker_settings_for(qwen, "none") == {
+        "extra_body": {"enable_thinking": False}
+    }
+    assert worker_settings_for(qwen, "low") == worker_settings_for(other, "none") == {}

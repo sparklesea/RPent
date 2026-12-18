@@ -65,8 +65,6 @@ def test_config_row_is_written_once_at_construction(tmp_path):
                 "corrections_sha256": hashlib.sha256(b"fix A").hexdigest(),
                 "senior_max_images": 40,
                 "plan_memory_chars": 0,
-                "takeover": 0,
-                "max_takeovers": 4,
             }
         }
     ]
@@ -84,6 +82,8 @@ def test_config_row_reflects_the_environment_switches(tmp_path, monkeypatch):
         "RPENT_ESCALATION_CHECKIN": "12",
         "RPENT_ESCALATION_ERRORS": "4",
         "RPENT_ESCALATION_PLAN": "0",
+        "RPENT_ESCALATION_STALL": "off",
+        "RPENT_ESCALATION_MAX_VETOES": "0",
         "RPENT_CLOUD_CORRECTIONS": str(corrections),
     }.items():
         monkeypatch.setenv(name, value)
@@ -94,6 +94,7 @@ def test_config_row_reflects_the_environment_switches(tmp_path, monkeypatch):
     config = row["config"]
     assert (config["plan"], config["checkin"], config["errors"]) == (False, 12, 4)
     assert config["senior"] == "gpt-6-astra"
+    assert (config["stall"], config["max_vetoes"]) == ("off", 0)
     assert config["corrections_chars"] == len("- entry one")
     assert config["corrections_sha256"] == hashlib.sha256(b"- entry one").hexdigest()
 

@@ -12,184 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The final-test runner's pure parts: arms, rules, corrections, cell order, statistics, error runs."""
+"""Evaluation schedule, scoring and model costs."""
 
 from __future__ import annotations
 
-import hashlib
 import itertools
-import json
-import math
 import statistics
 
 import pytest
 
 from scripts.ecc_robocasa import final_test as FT
-from scripts.ecc_robocasa import hybrid_episode as HE
-
-# -- arms --------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "arm",
-    [
-        {"planner": "hybrid", "memory": "s1", "rule": "s2"},
-        {"planner": "hybrid", "memory": "s1", "rule": "s2", "corrections": "s3"},
-        {
-            "planner": "hybrid",
-            "memory": "cloud",
-            "rule": "fixed",
-            "plan": True,
-            "checkin": 5,
-            "errors": 2,
-        },
-        {"planner": "qwen", "memory": "cloud", "note": "Target50 Qwen-only"},
-        {
-            "planner": "hybrid",
-            "memory": "/abs/corpus",
-            "rule": "fixed",
-            "plan": False,
-            "checkin": 12,
-            "errors": 4,
-        },
-    ],
-)
-def test_valid_arms(arm):
-    FT.validate_arm("arm_1", arm)
-
-
-@pytest.mark.parametrize(
-    "arm, message",
-    [
-        ({"planner": "qwen", "memory": "cloud", "rule": "s2"}, "no senior"),
-        ({"planner": "qwen", "memory": "cloud", "corrections": "s3"}, "no senior"),
-        ({"planner": "hybrid", "memory": "s1"}, "needs rule"),
-        ({"planner": "hybrid", "memory": "s1", "rule": "s2", "checkin": 6}, "drop"),
-        (
-            {
-                "planner": "hybrid",
-                "memory": "s1",
-                "rule": "fixed",
-                "plan": True,
-                "checkin": 6,
-            },
-            "needs plan, checkin and errors",
-        ),
-        (
-            {
-                "planner": "hybrid",
-                "memory": "s1",
-                "rule": "fixed",
-                "plan": 1,
-                "checkin": 6,
-                "errors": 2,
-            },
-            "plan must be",
-        ),
-        (
-            {
-                "planner": "hybrid",
-                "memory": "s1",
-                "rule": "fixed",
-                "plan": True,
-                "checkin": 0,
-                "errors": 2,
-            },
-            "positive",
-        ),
-        (
-            {"planner": "hybrid", "memory": "relative/path", "rule": "s2"},
-            "memory must be",
-        ),
-        (
-            {"planner": "hybrid", "memory": "s1", "rule": "s2", "unknown_knob": 6},
-            "unknown keys",
-        ),
-        ({"planner": "codex", "memory": "s1"}, "planner must be"),
-    ],
-)
-def test_invalid_arms(arm, message):
-    with pytest.raises(ValueError, match=message):
-        FT.validate_arm("arm_1", arm)
-
-
-def test_arm_names_cannot_break_job_ids():
-    for name in ("a__b", "", "-x", "x" * 41, "a/b"):
-        with pytest.raises(ValueError, match="arm name"):
-            FT.validate_arm(name, {"planner": "qwen", "memory": "cloud"})
-
-
-# -- stage-2 rules -------------------------------------------------------------
-
-
-def _rule_doc(rung: int, **extra):
-    rule = HE.LEADER_LADDER[rung - 1]
-    return {
-        "task": "CloseFridge",
-        "rule": rule.as_json(),
-        "config": rule.config_name(rung),
-        **extra,
-    }
-
-
-@pytest.mark.parametrize("rung", range(1, 7))
-def test_rule_files_in_the_stage2_schema_map_to_their_rung(rung):
-    parsed = FT.parse_rule(_rule_doc(rung, solved_in_search=True))
-    rule = HE.LEADER_LADDER[rung - 1]
-    assert parsed == {
-        "plan": rule.plan,
-        "checkin": rule.checkin,
-        "errors": rule.errors,
-        "rung": rung,
-    }
-
-
-def test_rule_files_that_disagree_or_leave_the_ladder_are_refused():
-    doc = _rule_doc(2)
-    doc["config"] = "c6_gptplan_K6_N2"
-    with pytest.raises(ValueError, match="disagrees"):
-        FT.parse_rule(doc)
-    with pytest.raises(ValueError, match="disagrees"):
-        FT.parse_rule({**_rule_doc(3), "rung": 4})
-    off = {"rule": {"gpt_plan": True, "checkin_K": 5, "errors_N": 2}}
-    with pytest.raises(ValueError, match="not a rung"):
-        FT.parse_rule(off)
-    assert FT.parse_rule(off, allow_off_ladder=True)["rung"] is None
-    with pytest.raises(ValueError, match="no"):
-        FT.parse_rule({"rule": {"gpt_plan": True, "checkin_K": 6}})
-    with pytest.raises(ValueError, match="rule"):
-        FT.parse_rule({"gpt_plan": True, "checkin_K": 6, "errors_N": 2})
-    with pytest.raises(ValueError, match="plan must be"):
-        FT.parse_rule({"rule": {"gpt_plan": "yes", "checkin_K": 6, "errors_N": 2}})
-
-
-# -- corrections -------------------------------------------------------------------
-
-
-def test_corrections_info_is_what_rpent_logs():
-    """Length and hash of the stripped text, as the escalation config row records them."""
-    raw = "\n  - [c1] (verified; trigger: checkin) situation: lid | diagnosis: x | fix: y \n\n".encode()
-    info = FT.corrections_info(raw)
-    text = raw.decode().strip()
-    assert info["chars"] == len(text) and info["bytes"] == len(raw)
-    assert info["sha256"] == hashlib.sha256(raw).hexdigest()
-    assert info["text_sha256"] == hashlib.sha256(text.encode()).hexdigest()
-    cfg = {
-        "senior": {"max_share": 0.2, "model": "openai:gpt-6-astra"},
-        "worker": {"model": "openai-chat:qwen3.6-27b"},
-    }
-    routing = HE.expected_routing(
-        cfg, HE.Rule(True, 6, 2), corrections_text=raw.decode()
-    )
-    assert (routing["corrections_chars"], routing["corrections_sha256"]) == (
-        info["chars"],
-        info["text_sha256"],
-    )
-    empty = FT.corrections_info(b" \n")
-    assert (empty["chars"], empty["text_sha256"]) == (0, None)
-
-
-# -- cells and their arm order ---------------------------------------------------------
 
 TASKS = [
     ("atomic", "CloseFridge"),
@@ -203,7 +35,7 @@ def _cfg(**ft):
 
 
 def test_jobs_cover_every_cell_and_arm_with_a_cells_arms_adjacent():
-    arms = ["s2_rules", "s3_rules_corr", "base_hybrid"]
+    arms = ["s2_rules", "fixed_rule", "base_hybrid"]
     cfg = _cfg(seeds=[1, 2, 3], repeats=2)
     jobs = FT.build_jobs(cfg, arms, TASKS)
     assert len(jobs) == len(TASKS) * 3 * 2 * len(arms)
@@ -221,67 +53,12 @@ def test_jobs_cover_every_cell_and_arm_with_a_cells_arms_adjacent():
     assert jobs[0].job_id.split("__")[1] == "CloseFridge_s1_r1"
 
 
-def test_arm_order_is_seeded_reproducible_and_mixed():
-    arms = ["s2_rules", "s3_rules_corr"]
-    a = FT.build_jobs(_cfg(seeds=list(range(1, 41))), arms, TASKS)
-    b = FT.build_jobs(_cfg(seeds=list(range(1, 41))), arms, TASKS)
-    c = FT.build_jobs(_cfg(seeds=list(range(1, 41)), order_seed=7), arms, TASKS)
-    assert [j.job_id for j in a] == [j.job_id for j in b]
-    assert [j.job_id for j in a] != [j.job_id for j in c]
-    first = [j.meta["arm"] for j in a if j.meta["arm_position"] == 0]
-    assert (
-        0.3 < first.count("s2_rules") / len(first) < 0.7
-    )  # 120 cells, each arm first about half the time
-    assert FT.arm_order(20261027, arms, "CloseFridge", 1, 1) == FT.arm_order(
-        20261027, list(reversed(arms)), "CloseFridge", 1, 1
-    )
-
-
-def test_shuffled_cell_order_is_a_permutation():
-    arms = ["a", "b"]
-    seed_major = FT.build_jobs(_cfg(seeds=[1, 2]), arms, TASKS)
-    shuffled = FT.build_jobs(_cfg(seeds=[1, 2], cell_order="shuffled"), arms, TASKS)
-    assert sorted(j.job_id for j in seed_major) == sorted(j.job_id for j in shuffled)
-    assert [j.meta["cell"] for j in seed_major] != [j.meta["cell"] for j in shuffled]
-
-
-# -- statistics ------------------------------------------------------------------------------
-
-
 def test_exact_mcnemar_values():
     assert FT.binom_two_sided(0, 0) == 1.0
     assert FT.binom_two_sided(0, 5) == pytest.approx(2 / 32)
     assert FT.binom_two_sided(1, 8) == pytest.approx(2 * (1 + 9) / 512)
     assert FT.binom_two_sided(8, 1) == FT.binom_two_sided(1, 8)
     assert FT.binom_two_sided(5, 5) == 1.0
-
-
-def _brute_force(diffs):
-    stat = abs(statistics.fmean(diffs))
-    hits = total = 0
-    for signs in itertools.product((1, -1), repeat=len(diffs)):
-        total += 1
-        hits += (
-            abs(statistics.fmean(s * d for s, d in zip(signs, diffs))) >= stat - 1e-12
-        )
-    return hits / total
-
-
-def test_sign_flip_test_is_exact_for_few_tasks_and_close_by_monte_carlo():
-    diffs = [1.0, 0.5, 0.0, 1.0, -0.5, 1.0, 0.0, 0.5]
-    exact = FT.sign_flip_test(diffs, permutations=1000, seed=1)
-    assert exact["method"] == "exact" and exact["tasks_differing"] == 6
-    assert exact["p"] == pytest.approx(_brute_force(diffs))
-    assert exact["stat"] == pytest.approx(statistics.fmean(diffs))
-    many = [1.0] * 14 + [-1.0] * 6 + [0.0] * 10
-    mc = FT.sign_flip_test(many, permutations=20000, seed=3)
-    assert mc["method"] == "monte_carlo_20000"
-    # the null distribution of sum of 20 +-1 signs: P(|sum| >= 8) = 2 * P(Binom(20, .5) >= 14)
-    want = 2 * sum(math.comb(20, k) for k in range(14, 21)) / 2**20
-    assert mc["p"] == pytest.approx(want, abs=0.01)
-    assert FT.sign_flip_test(many, permutations=20000, seed=3) == mc
-    assert FT.sign_flip_test([0.0, 0.0], permutations=10, seed=1)["p"] == 1.0
-    assert FT.sign_flip_test([], permutations=10, seed=1)["p"] is None
 
 
 def test_task_weighted_rates_follow_target50():
@@ -313,6 +90,17 @@ def _record(arm, task, seed, success, split="atomic", **extra):
         "success": success,
         **extra,
     }
+
+
+def _brute_force(diffs):
+    stat = abs(statistics.fmean(diffs))
+    hits = total = 0
+    for signs in itertools.product((1, -1), repeat=len(diffs)):
+        total += 1
+        hits += (
+            abs(statistics.fmean(s * d for s, d in zip(signs, diffs))) >= stat - 1e-12
+        )
+    return hits / total
 
 
 def test_paired_comparison_on_constructed_cells():
@@ -425,74 +213,6 @@ def test_arm_summary_counts_gpt6_calls_errors_and_cost():
         )
     )
     assert "A vs B: 1 cells scored in both" in text and "McNemar p = " in text
-
-
-# -- transcripts: error runs ---------------------------------------------------------------
-
-
-def test_tool_categories_match_how_the_trigger_reads_results():
-    assert FT.tool_category(json.dumps({"step": 3, "error": "bad arguments"})) == "err"
-    assert (
-        FT.tool_category(json.dumps({"step": 3, "log": {"result": {"ok": False}}}))
-        == "ok"
-    )
-    retry = [{"type": "json_invalid", "loc": [], "msg": "Invalid JSON", "input": "{"}]
-    assert FT.tool_category(json.dumps(retry)) == "retry"
-    assert (
-        FT.tool_category("Unknown tool name: ''. Available tools: 'finish'")
-        == "unknown"
-    )
-    assert FT.tool_category(json.dumps([{"error": "x"}])) == "err"
-
-
-def test_error_runs_count_nested_action_errors_once(tmp_path):
-    failure = {"log": {"result": {"error": "IK failed"}}}
-    messages = [{"role": "assistant", "content": []}]
-    for name, content in [
-        ("move_to", failure),
-        ("move_to", [json.dumps(failure)]),
-        ("view_env_state", failure),
-        ("move_to", {"error": None}),
-        ("move_to", {"success": False}),
-    ]:
-        messages.append({"role": "tool", "name": name, "content": json.dumps(content)})
-    (tmp_path / "transcript_1.json").write_text(json.dumps({"messages": messages}))
-    assert FT.error_runs(tmp_path) == {"errored_results": 2, "max_run": 2}
-
-
-def test_error_runs_skip_validation_retries_and_need_turns(tmp_path):
-    def tool(content):
-        return {
-            "role": "tool",
-            "name": "scripted_grasp",
-            "content": json.dumps(content),
-        }
-
-    retry = [{"type": "json_invalid", "loc": [], "msg": "Invalid JSON", "input": "{"}]
-    messages = [
-        {"role": "user", "content": "go"},
-        {"role": "assistant", "content": []},
-        tool({"step": 1, "error": "bad"}),
-        tool(retry),
-        tool({"step": 2, "error": "bad"}),
-        tool({"step": 3}),
-        tool({"step": 4, "error": "bad"}),
-    ]
-    (tmp_path / "transcript_X_target_s1.json").write_text(
-        json.dumps({"messages": messages})
-    )
-    assert FT.error_runs(tmp_path) == {"errored_results": 3, "max_run": 2}
-    (tmp_path / "transcript_X_target_s1.json").write_text(
-        json.dumps({"messages": messages[:1]})
-    )
-    assert FT.error_runs(tmp_path) is None
-
-
-def test_a_qwen_alone_launch_must_not_leave_an_escalation_log(tmp_path):
-    assert FT.qwen_alone_evidence(tmp_path)["ok"]
-    (tmp_path / "escalation.jsonl").write_text('{"config": {}}\n')
-    result = FT.qwen_alone_evidence(tmp_path)
-    assert not result["ok"] and "Qwen alone" in result["problems"][0]
 
 
 def test_the_example_config_section_is_valid():

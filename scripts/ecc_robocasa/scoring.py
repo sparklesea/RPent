@@ -233,13 +233,6 @@ def arm_summary(
             if any((r.get("file_tool_audit") or {}).get(k) for k in audit_keys)
         ),
     }
-    takeovers = [
-        t
-        for r in valid
-        if isinstance(t := (r.get("episode") or {}).get("vla_takeover"), Mapping)
-    ]
-    if takeovers:  # only arms with the VLA takeover: other summaries keep their keys
-        summary["vla_takeover"] = takeover_summary(takeovers, n)
     bases = [
         b
         for r in valid
@@ -272,30 +265,6 @@ def baseline_summary(counts: list[Mapping[str, Any]], episodes: int) -> dict[str
         if isinstance(v, (int, float)) and episodes
     }
     return totals
-
-
-def takeover_summary(counts: list[Mapping[str, Any]], episodes: int) -> dict[str, Any]:
-    """Takeovers, their turns, endings and unreviewed finishes over an arm's scored episodes."""
-
-    def tally(key: str) -> dict[str, int]:
-        out: dict[str, int] = {}
-        for c in counts:
-            for k, v in (c.get(key) or {}).items():
-                out[k] = out.get(k, 0) + int(v or 0)
-        return dict(sorted(out.items()))
-
-    return {
-        "trigger": sorted({str(c.get("trigger") or "vla_fail") for c in counts}),
-        "takeovers_per_episode": sum(int(c.get("takeovers") or 0) for c in counts)
-        / episodes,
-        "turns_per_episode": sum(int(c.get("turns") or 0) for c in counts) / episodes,
-        "episodes_with_takeover": sum(1 for c in counts if c.get("takeovers")),
-        "ends": tally("ends"),
-        "end_events": tally("end_events"),
-        "open_at_end": sum(1 for c in counts if c.get("open_at_end")),
-        "unreviewed_finishes": sum(int(c.get("finishes") or 0) for c in counts),
-        "finish_status": tally("finish_status"),
-    }
 
 
 def score(
@@ -378,14 +347,6 @@ def format_score(doc: Mapping[str, Any]) -> str:
             shown = {k: round(v, 2) for k, v in b["per_episode"].items()}
             lines.append(
                 f"    baseline {'/'.join(b['name'])} per episode: {json.dumps(shown, sort_keys=True)}"
-            )
-        t = s.get("vla_takeover")
-        if t:
-            lines.append(
-                f"    takeovers ({'/'.join(t['trigger'])}): {t['takeovers_per_episode']:.2f}/ep, "
-                f"{t['turns_per_episode']:.2f} GPT-6 turns/ep, {t['episodes_with_takeover']} episodes "
-                f"with one; ends {t['ends']} (events {t['end_events']}), open at the end "
-                f"{t['open_at_end']}; unreviewed finishes {t['unreviewed_finishes']} {t['finish_status']}"
             )
     for p in doc["pairs"]:
         lines.append(f"{p['a']} vs {p['b']}: {p['cells']} cells scored in both")

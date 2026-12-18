@@ -145,9 +145,7 @@ class BRACEEventModel(EscalationModel):
             return "periodic_checkin"
         return None
 
-    def _senior_note(
-        self, reason: str, proposal: dict | None = None, *, write_failed: bool = False
-    ) -> str:
+    def _senior_note(self, reason: str, proposal: dict | None = None) -> str:
         why = {
             "plan": "the task memory and initial scene are ready; set the plan",
             "tool_errors": "several consecutive tool calls returned errors",
@@ -155,7 +153,7 @@ class BRACEEventModel(EscalationModel):
             "periodic_checkin": "a periodic progress check-in is due",
         }.get(reason)
         if why is None:
-            return super()._senior_note(reason, proposal, write_failed=write_failed)
+            return super()._senior_note(reason, proposal)
 
         note = (
             "[harness] You are the senior planner in an event-triggered BRACE-style "

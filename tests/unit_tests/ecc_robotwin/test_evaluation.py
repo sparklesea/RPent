@@ -154,7 +154,7 @@ echo '{"role":"senior"}' > "$OUTPUT_DIR/escalation.jsonl"
 
 @pytest.mark.parametrize(
     "method",
-    ["collab", "qwen", "gpt", "brace", "plan_timed", "candidate_verify", "qwen_router"],
+    ["collab", "qwen", "gpt", "brace", "plan_timed"],
 )
 def test_retry_only_when_environment_result_missing(
     method, offline, tmp_path, monkeypatch

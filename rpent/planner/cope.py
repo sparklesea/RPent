@@ -43,21 +43,10 @@ selection helpers live in :mod:`rpent.planner.spec_steps` and
 The samples', the gate's and the senior's time all count toward the planner
 budget, as in qg4 (the gate's retry backoff, like the worker's, is excluded).
 
-With the Qwen API-wait rule on (``RPENT_QWEN_WAIT=1``, :mod:`rpent.planner.timing`),
-a step's 4 drafts are one batched edge inference: inside
-:func:`~rpent.planner.timing.qwen_wait_batch` their per-request exclusion is off,
-and the batch excludes ``max(0, wall - max_i F_i)`` once
-(:func:`~rpent.planner.timing.exclude_qwen_wait`; ``F_i`` from each returned
-draft's usage; none returned: the whole wall, as a failed request). A
-``cope_batch`` row (no ``request`` key) logs the batch's wall time, every
-returned draft's ``F``, the maximum and the excluded seconds; the config row then
-names the rule (``qwen_wait_batch``). The gate and the fallback are ordinary Qwen
-requests under the per-request rule. With the rule off nothing changes.
 """
 
 from __future__ import annotations
 
-import contextlib
 import os
 import time
 from pathlib import Path
@@ -74,7 +63,6 @@ from pydantic_ai.settings import ModelSettings
 
 from rpent.planner import spec_steps as steps_
 from rpent.planner import spec_verify as spec_
-from rpent.planner import timing as timing_
 from rpent.planner.model_io import (
     LoggedModel,
     label_guidance,
@@ -90,10 +78,6 @@ SAMPLE = "cope_sample"
 GATE = "cope_gate"
 #: The key of the step rows (qg4's ``spec`` row, unchanged, under ``spec``).
 STEP_KEY = "cope_step"
-#: The key of a step's draft-batch row (the Qwen API-wait rule only; no ``request`` key).
-BATCH_KEY = "cope_batch"
-#: The config row's name of the batch rule (``max(0, wall - max_i F_i)``), present only with the rule on.
-BATCH_RULE = "max_F"
 GATE_RETRY_ENV = "RPENT_COPE_GATE_RETRY"
 
 
@@ -140,8 +124,6 @@ class CopeModel(LoggedModel):
         self.window_from = 0
         # The selections so far, the gate's picks included (the first one has no earlier window).
         self.selections = 0
-        # The Qwen API-wait rule (RPENT_QWEN_WAIT=1): the drafts are one batch (the module docstring).
-        self.qwen_batch = timing_.qwen_wait_enabled()
         config: dict[str, Any] = {
             "baseline": NAME,
             "worker": worker.model_name,
@@ -152,8 +134,6 @@ class CopeModel(LoggedModel):
             "spec": spec.as_row(),
             "gate_template_sha256": steps_.gate_template_sha256(),
         }
-        if self.qwen_batch:  # only with the rule on, so the row is otherwise unchanged
-            config["qwen_wait_batch"] = BATCH_RULE
         self._log({"config": config})
 
     def _sampler(self) -> Model:
@@ -187,22 +167,14 @@ class CopeModel(LoggedModel):
         )
         row.update(candidates=None, gate=None, path=None, ran_vote=None)
         try:
-            batch = (
-                timing_.qwen_wait_batch()
-                if self.qwen_batch
-                else contextlib.nullcontext()
+            entries, latency = await spec_.send_samples(
+                self._sampler(),
+                label_guidance(messages, self.senior.model_name),
+                merge_settings(model_settings, self.worker_settings),
+                params,
+                spec.samples,
+                spec.sample_timeout_s,
             )
-            with batch:
-                entries, latency = await spec_.send_samples(
-                    self._sampler(),
-                    label_guidance(messages, self.senior.model_name),
-                    merge_settings(model_settings, self.worker_settings),
-                    params,
-                    spec.samples,
-                    spec.sample_timeout_s,
-                )
-                if self.qwen_batch:  # inside the block: the budget never sees the drafts' wait unexcluded
-                    self._exclude_batch(request, entries, latency)
             self._sample_rows(request, entries, latency)
             drafts, replies = steps_.record_samples(row, entries, latency, spec)
             if drafts:
@@ -240,45 +212,6 @@ class CopeModel(LoggedModel):
         self.requests += 1
         self._log({STEP_KEY: request, "spec": row})
         return reply
-
-    def _exclude_batch(
-        self, request: int, entries: list[dict[str, Any]], latency: float
-    ) -> None:
-        """Exclude the drafts' batch wait, ``max(0, wall - max_i F_i)``, and log its ``cope_batch`` row."""
-        fs = [
-            [
-                entry["i"],
-                timing_.qwen_f_s(
-                    entry.get("input_tokens") or 0,
-                    entry.get("cached_input_tokens") or 0,
-                    entry.get("output_tokens") or 0,
-                ),
-            ]
-            for entry in entries
-            if not entry.get("error")
-        ]
-        max_f = max((f for _, f in fs), default=0.0)
-        excluded = max(0.0, latency - max_f)
-        timing_.exclude_qwen_wait(
-            excluded,
-            source=BATCH_KEY,
-            request=request,
-            wall_s=latency,
-            max_F_s=round(max_f, 4),
-            drafts=len(entries),
-            returned=len(fs),
-        )
-        self._log(
-            {
-                BATCH_KEY: request,
-                "wall_s": latency,
-                "F_s": [[i, round(f, 4)] for i, f in fs],
-                "max_F_s": round(max_f, 4),
-                "excluded_s": round(excluded, 3),
-                "drafts": len(entries),
-                "returned": len(fs),
-            }
-        )
 
     def _sample_rows(
         self, request: int, entries: list[dict[str, Any]], latency: float

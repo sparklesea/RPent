@@ -28,12 +28,7 @@ router call is a ``router`` row and every routed call a ``worker`` or ``senior``
 row (reason ``routed``) in the escalation row schema; each request also gets a
 ``routellm`` decision row (no ``request`` key).
 
-The decision function comes from a router specification file
-(``RPENT_ROUTER_SPEC``, a JSON object whose ``decision`` names a factory in
-:data:`DECISIONS`). Without a file the wrapper refuses to start. Two decisions
-exist: ``placeholder`` refuses to decide, and ``llm_router_v1`` is the shared
-RouteLLM design (``ROUTELLM_DESIGN.md``, an untrained LLM-as-router; see
-:func:`llm_router_v1`).
+Use a JSON spec with decision llm_router_v1, a calibrated tau and the router prompt hash.
 """
 
 from __future__ import annotations
@@ -147,18 +142,6 @@ class RouterContext:
 DecisionFn = Callable[[RouterContext], Awaitable[RouterDecision]]
 
 
-async def placeholder_decision(ctx: RouterContext) -> RouterDecision:
-    """Refuses: RouteLLM's decision rule is not specified yet."""
-    raise RouterSpecRequired(
-        "RouteLLM's router is not specified: its prompt, what one decision covers, the "
-        "decision rule or threshold and what the router sees are needed (the leader's "
-        "RoboTwin router); give them in a router specification file"
-    )
-
-
-# -- llm_router_v1: the shared design (ROUTELLM_DESIGN.md, sha256 febade2c...) -------------
-
-#: The decision name of the shared design.
 LLM_ROUTER = "llm_router_v1"
 #: The router prompt, verbatim from the design.
 ROUTER_PROMPT = (
@@ -363,13 +346,6 @@ async def router_score(ctx: RouterContext, text: str) -> dict[str, Any]:
     return info
 
 
-#: Decision factories by the name a router specification's ``decision`` gives.
-DECISIONS: dict[str, Callable[[Mapping[str, Any]], DecisionFn]] = {
-    "placeholder": lambda spec: placeholder_decision,
-    LLM_ROUTER: llm_router_v1,
-}
-
-
 def load_router_spec(path: str | os.PathLike[str] | None) -> tuple[dict[str, Any], str]:
     """The router specification (a JSON object) at ``path`` and its file's sha256.
 
@@ -396,14 +372,12 @@ def load_router_spec(path: str | os.PathLike[str] | None) -> tuple[dict[str, Any
 
 
 def decision_for(spec: Mapping[str, Any]) -> DecisionFn:
-    """The decision function a router specification names (:data:`DECISIONS`)."""
     name = spec.get("decision")
-    if name not in DECISIONS:
+    if name != LLM_ROUTER:
         raise RouterSpecRequired(
-            f"the router specification names decision {name!r}; this code implements "
-            f"{sorted(DECISIONS)}"
+            f"Unknown router decision {name!r}, expected {LLM_ROUTER}"
         )
-    return DECISIONS[name](spec)
+    return llm_router_v1(spec)
 
 
 class RouterModel(LoggedModel):
@@ -535,16 +509,7 @@ def router_model(
     """
     spec, digest = load_router_spec(os.environ.get(SPEC_ENV))
     decide = decision_for(spec)
-    decision_config = (
-        {"tau": spec["tau"], "prompt_sha256": spec["prompt_sha256"]}
-        if spec.get("decision") == LLM_ROUTER
-        else None
-    )
-    if decide is placeholder_decision:
-        raise RouterSpecRequired(
-            "the router specification names the placeholder decision, which refuses to "
-            "route; implement the specified decision first"
-        )
+    decision_config = {"tau": spec["tau"], "prompt_sha256": spec["prompt_sha256"]}
     return RouterModel(
         worker,
         senior,

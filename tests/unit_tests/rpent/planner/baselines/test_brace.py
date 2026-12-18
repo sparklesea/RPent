@@ -12,22 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""BRACE without E-RECAP on the RoboCasa worker/senior pair: the controller, a scripted episode, the evidence.
-
-The controller cases follow the repository's ``docs/CONTROLLER.md`` (mode
-priority, budgets, state update). The episode runs through the real wrapper
-with scripted models; its log is replayed by the evidence check, which
-recomputes every controller decision.
-"""
+"""BRACE triggers, progress and evidence replay."""
 
 from __future__ import annotations
 
 import json
-import math
 import time
 
 import pytest
-from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import (
     BinaryContent,
     ModelRequest,
@@ -38,15 +30,9 @@ from pydantic_ai.messages import (
 )
 
 from robots.robocasa import baselines as lb
-from rpent.planner import brace
-from rpent.planner.baselines import PLANNER_LABEL, baseline_model
 from rpent.planner.brace import (
-    BraceController,
-    BraceHyperparams,
     BraceModel,
     BraceParams,
-    BraceState,
-    StructuredOutput,
 )
 from scripts.ecc_robocasa import baseline_evidence as BE
 from tests.unit_tests.rpent.planner.baselines.world import (
@@ -61,81 +47,6 @@ from tests.unit_tests.rpent.planner.baselines.world import (
     rows,
     tool_defs,
 )
-
-# -- the controller (docs/CONTROLLER.md) -------------------------------------------------------
-
-
-def _step(hp, state, *, trigger=None, telemetry=None, budget=450):
-    return BraceController(hp).step(
-        state=state,
-        trigger=trigger or {"periodic": True},
-        telemetry=telemetry or {},
-        remaining_budget=budget,
-    )
-
-
-def test_mode_priority_and_budgets():
-    hp = BraceHyperparams(
-        slo_ms=250,
-        cooldown_steps=3,
-        min_commit_window=2,
-        partial_budget_ratio=0.6,
-        deadlock_window=3,
-    )
-    d, s = _step(hp, BraceState())
-    assert (d.mode, d.reason, d.token_budget, d.time_budget_ms) == (
-        "partial_replan",
-        "default",
-        270,
-        238,
-    )
-    assert s.commit_timer == 2
-    d, s = _step(hp, s)
-    assert (d.mode, d.reason, d.token_budget, d.time_budget_ms) == (
-        "reuse_subplan",
-        "commit_window",
-        0,
-        0,
-    )
-    d, _ = _step(hp, BraceState(), trigger={"deadlock": True})
-    assert (d.mode, d.token_budget) == ("full_replan", 450)
-    d, s = _step(hp, BraceState(), telemetry={"churn": True})
-    assert (d.mode, d.reason, d.rollback_flag) == ("defer_replan", "churn", True)
-    assert s.cooldown_timer == 3 and s.consecutive_defers == 1
-    d, _ = _step(hp, s)
-    assert (d.mode, d.reason) == ("defer_replan", "cooldown")
-    d, _ = _step(hp, BraceState(), telemetry={"lat_total_ms": 300.0})
-    assert (d.mode, d.reason, d.hazard_slo) == ("partial_replan", "slo", True)
-    # No progress for deadlock_window decisions: a full replan.
-    state = BraceState()
-    for _ in range(3):
-        d, state = _step(hp, state, telemetry={"progress": 0.0})
-    assert (d.mode, d.reason, d.hazard_deadlock) == ("full_replan", "deadlock", True)
-
-
-def test_the_defer_guard_forces_a_replan():
-    hp = BraceHyperparams(slo_ms=0, max_consecutive_defers=2)
-    state = BraceState(consecutive_defers=2)
-    d, _ = _step(hp, state, telemetry={"churn": True})
-    assert (d.mode, d.reason) == ("partial_replan", "churn+defer_guard")
-
-
-def test_structured_output_parsing():
-    out = StructuredOutput.parse("Here:\n" + PLAN_JSON)
-    assert out.plan_patches == [
-        "navigate to the counter",
-        "rldx_skill the whole task",
-    ]
-    out = StructuredOutput.parse(
-        "Observations: cucumber on the counter\nConflicts: none\nPlan patches: grasp it\n"
-    )
-    assert out.observations == ["cucumber on the counter"] and out.plan_patches == [
-        "grasp it"
-    ]
-    assert StructuredOutput.parse("just text").observations == ["just text"]
-
-
-# -- the runner ----------------------------------------------------------------------------------
 
 
 def _model(tmp_path, worker, senior, params=None):
@@ -313,161 +224,6 @@ def test_tampered_decisions_are_mismatches(tmp_path):
     assert "without a planner decision" in problems(extra_call)
 
 
-def test_params_and_templates_are_frozen():
-    config = BE.method_config("brace")
-    assert config["params"] == BraceParams().config()
-    assert config["params"]["hparams"] == {
-        "slo_ms": 250,
-        "recovery_horizon": 5,
-        "progress_epsilon": 0.02,
-        "deadlock_window": 10,
-        "cooldown_steps": 0,
-        "min_commit_window": 0,
-        "churn_threshold": 0.35,
-        "churn_ema_alpha": 0.2,
-        "slo_guard_ratio": 0.95,
-        "partial_budget_ratio": 1.0,
-        "max_consecutive_defers": 0,
-    }
-    assert config["prompts_sha256"] == brace.templates_sha256(lb.BRACE_TEMPLATES)
-
-
-@pytest.mark.parametrize("interval", [10])
-def test_the_periodic_schedule_counts_executor_steps(interval):
-    assert [
-        t
-        for t in range(31)
-        if brace.periodic_trigger(t=t, interval_steps=interval, last_replan_step=-1)
-    ] == [
-        0,
-        10,
-        20,
-        30,
-    ]
-
-
-def test_a_replanning_call_may_read_files_first(tmp_path):
-    """The planner's reads go to the agent at the same controller step; their results
-    (here an error) are not the executor's, and the call's latency is the sum of its requests'."""
-    senior = Scripted(
-        [("read_text_file", {"path": "global/missing.md"}), f"text:{PLAN_JSON}"],
-        name="gpt6",
-        default=f"text:{PLAN_JSON}",
-    )
-    worker = Scripted([*START], name="qwen", default="move_to")
-    model = _model(tmp_path, worker, senior)
-    _, responses = drive(
-        model, World(error_at=(1,)), 15, params=tool_defs(*AGENT_TOOLS)
-    )
-    assert responses[2].parts[0] == TextPart(PLANNER_LABEL)
-    assert [p.tool_name for p in responses[2].parts[1:]] == ["read_text_file"]
-    assert any(
-        "[BRACE plan update 1" in p.content
-        for p in responses[3].parts
-        if isinstance(p, TextPart)
-    )
-    decisions = _marks(tmp_path, "decision")
-    # Act 1 failed at t=0; had the planner's failed read counted, t=1 would be a failure trigger.
-    assert [(d["t"], d["trigger_type"]) for d in decisions] == [
-        (0, "periodic"),
-        (10, "periodic"),
-    ]
-    sen = [r for r in rows(tmp_path / "escalation.jsonl") if r.get("role") == "senior"]
-    assert [(r["reason"], r["planner_round"], r["reads"]) for r in sen[:2]] == [
-        ("brace_partial", 0, 1),
-        ("brace_partial", 1, 0),
-    ]
-    assert math.isclose(
-        decisions[1]["telemetry"]["lat_total_ms"],
-        (sen[0]["latency_s"] + sen[1]["latency_s"]) * 1000.0,
-        abs_tol=1e-9,
-    )
-    assert _marks(tmp_path, "plan")[0]["requests"] == 2
-    assert (
-        model.worker_steps == model.requests - 1
-    )  # the read round is no executor step
-    check = BE.check(tmp_path / "escalation.jsonl", _expected())
-    assert check["ok"], check["problems"]
-    assert check["counts"]["baseline"]["read_rounds"] == 1
-
-
-def test_the_slo_comes_from_the_environment(tmp_path, monkeypatch):
-    senior = Scripted([], name="gpt-6-astra", default=f"text:{PLAN_JSON}")
-    worker = Scripted([*START], name="qwen3.6-27b", default="move_to")
-
-    def build(path):
-        return baseline_model(
-            "brace",
-            worker.model,
-            senior.model,
-            worker_settings={},
-            senior_settings={},
-            log_path=path,
-            task=TASK,
-        )
-
-    monkeypatch.setenv("RPENT_BRACE_SLO_MS", "18500")
-    model = build(tmp_path / "escalation.jsonl")
-    assert model.p.slo_ms == 18500 and model.controller.hparams.slo_ms == 18500
-    drive(model, World(), 8)
-    want = BE.expected_for(
-        "brace", worker="qwen3.6-27b", senior="gpt-6-astra", task=TASK, slo_ms=18500
-    )
-    assert BE.check(tmp_path / "escalation.jsonl", want)["ok"]
-    default = BE.expected_for(
-        "brace", worker="qwen3.6-27b", senior="gpt-6-astra", task=TASK
-    )
-    assert not BE.check(tmp_path / "escalation.jsonl", default)["ok"]
-    for bad in ("0", "-5", "12.5", "fast", "3600001"):
-        monkeypatch.setenv("RPENT_BRACE_SLO_MS", bad)
-        with pytest.raises(ValueError, match="RPENT_BRACE_SLO_MS"):
-            build(tmp_path / f"bad_{bad}.jsonl")
-    with pytest.raises(ValueError, match="BRACE arms only"):
-        BE.method_config("hsp_plan", slo_ms=100)
-
-
-def test_a_death_on_a_model_call_still_replays(tmp_path):
-    def boom(messages):
-        raise ModelHTTPError(status_code=502, model_name="qwen", body="bad gateway")
-
-    senior = Scripted([], name="gpt6", default=f"text:{PLAN_JSON}")
-    worker = Scripted([*START, "move_to", "move_to", boom], name="qwen")
-    with pytest.raises(ModelHTTPError):
-        drive(_model(tmp_path, worker, senior), World(), 9)
-    check = BE.check(tmp_path / "escalation.jsonl", _expected())
-    assert check["ok"], check["problems"]
-    assert check["counts"]["baseline"]["died"] is True
-    assert check["counts"]["worker_errors"] == 1
-
-
-def test_only_action_failures_raise_the_failure_trigger(tmp_path):
-    """File and perception errors between two failed actions neither count nor reset."""
-    senior = Scripted([], name="gpt6", default=f"text:{PLAN_JSON}")
-    worker = Scripted(
-        [
-            *START,
-            "move_to",
-            ("read_text_file", {"path": "global/missing.md"}),
-            ("back_project_batch", {"pixels": [[1, 2]], "note": "missing"}),
-            "move_to",
-            ("back_project_batch", {"pixels": [[1, 2]], "note": "missing"}),
-            ("read_text_file", {"path": "global/missing.md"}),
-        ],
-        name="qwen",
-        default="move_to",
-    )
-    drive(_model(tmp_path, worker, senior), World(error_at=(1, 2)), 10)
-    decisions = _marks(tmp_path, "decision")
-    # The two failed move_to calls (acts 1 and 2, at t=0 and t=3) trigger at t=4;
-    # the four query errors alone would have triggered at t=2 and t=6.
-    assert [(d["t"], d["trigger_type"]) for d in decisions] == [
-        (0, "periodic"),
-        (4, "failure"),
-    ]
-    check = BE.check(tmp_path / "escalation.jsonl", _expected())
-    assert check["ok"], check["problems"]
-
-
 def test_a_planner_call_cut_by_the_planner_timeout_replays(tmp_path):
     """The planner timeout cancels the run during a GPT-6 call: the wrapper logs it, the replay ends there."""
     import asyncio
@@ -516,21 +272,3 @@ def test_task_progress_feeds_the_controller(tmp_path):
         tmp_path / "escalation.jsonl", _expected(BraceParams(slo_ms=10**6))
     )
     assert check["ok"], check["problems"]
-
-
-def test_the_robocasa_scorer_counts_required_predicates():
-    obs = lb.observe(
-        {
-            "step": 3,
-            "state": {},
-            "task_progress": {"obj_inside_cab": True},
-            "success": True,
-        }
-    )
-    assert lb.progress_scorer(TASK)(obs) == 2.0
-    assert (
-        lb.progress_scorer(TASK)(
-            lb.observe({"step": 3, "state": {}, "task_progress": {}, "success": False})
-        )
-        == 0.0
-    )

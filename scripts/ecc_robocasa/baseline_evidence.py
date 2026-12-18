@@ -177,7 +177,7 @@ def method_config(
             )
         return {
             "spec": CE.spec_config(CE.QG4, choice_enum="fixed", gate_retry=gate_retry),
-            "gate_template_sha256": CE.gate_template_sha256(),
+            "gate_template_sha256": CE.GATE_TEMPLATE_SHA256,
         }
     if name == "routellm":
         if not router_spec_sha256 or not router_decision:
@@ -223,17 +223,6 @@ def expected(
         "senior_max_images": SENIOR_MAX_IMAGES,
         "task": task,
     }
-    # COPE with the Qwen API-wait rule on (the episode env's RPENT_QWEN_WAIT=1): its drafts are one batch.
-    if (
-        base["name"] == "cope"
-        and str(
-            ((cfg.get("episode") or {}).get("env") or {}).get("RPENT_QWEN_WAIT", "")
-        )
-        == "1"
-    ):
-        from scripts.ecc_robocasa import cope_evidence as CE
-
-        out["qwen_wait_batch"] = CE.BATCH_RULE
     return out
 
 
@@ -324,15 +313,12 @@ def check(
     timed_out: bool = False,
     done_at: set[int] | None = None,
     gate_max_retries: int | None = None,
-    qwen_wait: Any = None,
 ) -> dict[str, Any]:
     """Replay one baseline episode's ``escalation.jsonl`` against its arm (see the module docstring).
 
     ``done_at`` holds the requests whose latest observation showed the task done
     (:func:`env_done_requests`); ``gate_max_retries`` bounds a COPE gate's retries
-    (the episode's ``RPENT_API_RETRIES``, default 8); ``qwen_wait`` is the Qwen
-    API-wait rule's F when the episode runs with it (COPE's draft batches,
-    ``cope_evidence.qwen_wait_rule``), else None.
+    (the episode setting RPENT_API_RETRIES, default 8).
     """
     name = str(want["baseline"])
     if name == "cope":
@@ -346,7 +332,6 @@ def check(
             gate_max_retries=CE.API_RETRIES
             if gate_max_retries is None
             else gate_max_retries,
-            qwen_wait=qwen_wait,
         )
     counts = _empty_counts(name)
     problems: list[str] = []

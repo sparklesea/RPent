@@ -23,8 +23,6 @@
 #   - the call rule: ECC_RC_PLAN=0 exports RPENT_ESCALATION_PLAN=0 (the launcher's ABL_PLAN=0; with 1 it stays
 #     unset, i.e. on), ECC_RC_CHECKIN is the launcher's CHECKIN argument, ECC_RC_ERRORS becomes
 #     RPENT_ESCALATION_ERRORS (the launcher leaves it at RPent's default 2);
-#   - optional cloud corrections: ECC_RC_CORRECTIONS names a file that must exist (RPent silently ignores a
-#     missing one) and, with ECC_RC_CORRECTIONS_SHA256, must have that sha256; it becomes RPENT_CLOUD_CORRECTIONS;
 #   - optional ECC_RC_ESCALATION=0 (final-test Qwen-alone arms only): no senior at all, as the launcher's
 #     ABL_ESCALATION=0; unset or 1 keeps the hybrid planner;
 #   - optional ECC_RC_SENIOR_ALONE=1 with ECC_RC_ESCALATION=0 (final-test GPT-6-alone arms only): the senior's
@@ -33,23 +31,12 @@
 #     becomes RPENT_MAX_HISTORY_IMAGES, since the gateway rejects requests above 64-80 images; with
 #     ECC_RC_REASONING_IDS=0 (the default) RPENT_SEND_REASONING_IDS=0, as the senior's requests;
 #     ECC_RC_SENIOR_ALONE unset or 0 keeps the worker as the planner;
-#   - optional ECC_RC_VLA_TAKEOVER=1 (final-test arms with vla_takeover only, senior on): exports
-#     RPENT_ESCALATION_VLA_TAKEOVER=1, ECC_RC_VLA_TAKEOVER_TMAX / ECC_RC_VLA_TAKEOVER_MAX (positive integers) as
-#     RPENT_ESCALATION_VLA_TAKEOVER_TMAX / _MAX, TASK as RPENT_ESCALATION_VLA_TAKEOVER_TASK (its progress table) and
-#     ECC_RC_VLA_TAKEOVER_TRIGGER (vla_fail, the default, or random) as RPENT_ESCALATION_VLA_TAKEOVER_TRIGGER; with
-#     random also ECC_RC_VLA_TAKEOVER_P (a decimal in (0, 1]) and ECC_RC_VLA_TAKEOVER_KEY (the job id) as
-#     RPENT_ESCALATION_VLA_TAKEOVER_P / _KEY; unset or 0 exports none of them (and an inherited one is removed);
-#   - optional ECC_RC_BASELINE=hsp_plan|brace|cope|routellm (final-test baseline arms only: senior on, no takeover,
-#     no corrections): exports RPENT_BASELINE and RPENT_BASELINE_TASK=TASK, so that a published method
+#   - optional ECC_RC_BASELINE=hsp_plan|brace|cope|routellm (final-test baseline arms only: senior on): exports RPENT_BASELINE and RPENT_BASELINE_TASK=TASK, so that a published method
 #     (rpent/planner/baselines.py) replaces the escalation routing of the same worker and senior; brace takes
 #     ECC_RC_BRACE_SLO_MS (optional, whole milliseconds) as RPENT_BRACE_SLO_MS, cope needs ECC_RC_COPE_GATE_RETRY
 #     (wrapper|none) as RPENT_COPE_GATE_RETRY, routellm needs ECC_RC_ROUTER_SPEC (an existing file) with
 #     ECC_RC_ROUTER_SPEC_SHA256 (its sha256) as RPENT_ROUTER_SPEC; each is refused for any other cell; unset or
 #     empty exports none of them (and an inherited one is removed);
-#   - optional lightweight triggers (final-test hybrid arms with max_vetoes / stall / time_replan_frac, senior on,
-#     no baseline): ECC_RC_MAX_VETOES (a whole number) as RPENT_ESCALATION_MAX_VETOES, ECC_RC_STALL (off|first_frame) as
-#     RPENT_ESCALATION_STALL, ECC_RC_TIME_REPLAN_S (positive seconds) as RPENT_ESCALATION_TIME_REPLAN_S; unset or empty
-#     exports none of them (and an inherited one is removed);
 #   - PYTHONPATH and RPENT_REPO_ROOT point at the ECC checkout, which is also the working directory;
 #   - --memory-dir is a frozen corpus that must not be writable (evaluation reads memory read-only anyway),
 #     --planner-timeout-s is ECC_RC_TIMEOUT_S, the RLDX server is always a shared endpoint.
@@ -78,30 +65,10 @@ if [ "$ALONE" = 1 ]; then
   case "${ECC_RC_REASONING_IDS:-0}" in 0|1) ;; *) echo "hybrid_cell: ECC_RC_REASONING_IDS must be 0 or 1" >&2; exit 2 ;; esac
   NOTE="$NOTE planner=$ECC_RC_SENIOR_MODEL effort=$ECC_RC_SENIOR_EFFORT images=$ECC_RC_MAX_IMAGES reasoning_ids=${ECC_RC_REASONING_IDS:-0}"
 fi
-case "${ECC_RC_VLA_TAKEOVER:-0}" in 0|1) ;; *) echo "hybrid_cell: ECC_RC_VLA_TAKEOVER must be 0 or 1" >&2; exit 2 ;; esac
-VLA_TAKEOVER=${ECC_RC_VLA_TAKEOVER:-0}
-if [ "$VLA_TAKEOVER" = 1 ]; then
-  [ "$SENIOR" = on ] || { echo "hybrid_cell: ECC_RC_VLA_TAKEOVER=1 needs the senior (ECC_RC_ESCALATION=1)" >&2; exit 2; }
-  for v in ECC_RC_VLA_TAKEOVER_TMAX ECC_RC_VLA_TAKEOVER_MAX; do
-    [[ "${!v:-}" =~ ^[1-9][0-9]*$ ]] || { echo "hybrid_cell: $v must be a positive integer" >&2; exit 2; }
-  done
-  TRIGGER=${ECC_RC_VLA_TAKEOVER_TRIGGER:-vla_fail}
-  case "$TRIGGER" in
-    vla_fail) [ -z "${ECC_RC_VLA_TAKEOVER_P:-}${ECC_RC_VLA_TAKEOVER_KEY:-}" ] || { echo "hybrid_cell: ECC_RC_VLA_TAKEOVER_P/KEY need the random trigger" >&2; exit 2; } ;;
-    random)
-      [[ "${ECC_RC_VLA_TAKEOVER_P:-}" =~ ^(0\.[0-9]*[1-9][0-9]*|1(\.0*)?)$ ]] || { echo "hybrid_cell: ECC_RC_VLA_TAKEOVER_P must be a decimal in (0, 1]" >&2; exit 2; }
-      [[ "${ECC_RC_VLA_TAKEOVER_KEY:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo "hybrid_cell: ECC_RC_VLA_TAKEOVER_KEY must be a job id" >&2; exit 2; } ;;
-    *) echo "hybrid_cell: ECC_RC_VLA_TAKEOVER_TRIGGER must be vla_fail or random" >&2; exit 2 ;;
-  esac
-  NOTE="$NOTE vla_takeover=tmax$ECC_RC_VLA_TAKEOVER_TMAX,max$ECC_RC_VLA_TAKEOVER_MAX"
-  [ "$TRIGGER" = random ] && NOTE="$NOTE,random,p$ECC_RC_VLA_TAKEOVER_P"
-fi
 case "${ECC_RC_BASELINE:-}" in ""|hsp_plan|hsp_plan_sens|brace|cope|routellm) ;; *) echo "hybrid_cell: ECC_RC_BASELINE must be hsp_plan, hsp_plan_sens, brace, cope or routellm" >&2; exit 2 ;; esac
 BASELINE=${ECC_RC_BASELINE:-}
 if [ -n "$BASELINE" ]; then
   [ "$SENIOR" = on ] || { echo "hybrid_cell: ECC_RC_BASELINE needs the senior (ECC_RC_ESCALATION=1)" >&2; exit 2; }
-  [ "$VLA_TAKEOVER" = 0 ] || { echo "hybrid_cell: ECC_RC_BASELINE and ECC_RC_VLA_TAKEOVER are exclusive" >&2; exit 2; }
-  [ -z "${ECC_RC_CORRECTIONS:-}" ] || { echo "hybrid_cell: ECC_RC_BASELINE takes no cloud corrections" >&2; exit 2; }
   [ -z "${ECC_RC_BRACE_SLO_MS:-}" ] || [ "$BASELINE" = brace ] || { echo "hybrid_cell: ECC_RC_BRACE_SLO_MS is BRACE's" >&2; exit 2; }
   [[ "${ECC_RC_BRACE_SLO_MS:-}" =~ ^([1-9][0-9]*)?$ ]] || { echo "hybrid_cell: ECC_RC_BRACE_SLO_MS must be whole milliseconds" >&2; exit 2; }
   if [ "$BASELINE" = cope ]; then
@@ -119,14 +86,12 @@ if [ -n "$BASELINE" ]; then
 elif [ -n "${ECC_RC_BRACE_SLO_MS:-}${ECC_RC_COPE_GATE_RETRY:-}${ECC_RC_ROUTER_SPEC:-}${ECC_RC_ROUTER_SPEC_SHA256:-}" ]; then
   echo "hybrid_cell: ECC_RC_BRACE_SLO_MS, ECC_RC_COPE_GATE_RETRY and ECC_RC_ROUTER_SPEC need ECC_RC_BASELINE" >&2; exit 2
 fi
-case "${ECC_RC_STALL:-}" in ""|off|first_frame) ;; *) echo "hybrid_cell: ECC_RC_STALL must be off or first_frame" >&2; exit 2 ;; esac
+case "${ECC_RC_STALL:-}" in ""|off) ;; *) echo "hybrid_cell: ECC_RC_STALL must be off" >&2; exit 2 ;; esac
 [[ "${ECC_RC_MAX_VETOES:-}" =~ ^([0-9]+)?$ ]] || { echo "hybrid_cell: ECC_RC_MAX_VETOES must be a whole number" >&2; exit 2; }
-[[ "${ECC_RC_TIME_REPLAN_S:-}" =~ ^([0-9]*[1-9][0-9]*(\.[0-9]+)?|[0-9]+\.[0-9]*[1-9][0-9]*)?$ ]] || \
-  { echo "hybrid_cell: ECC_RC_TIME_REPLAN_S must be positive seconds" >&2; exit 2; }
-if [ -n "${ECC_RC_STALL:-}${ECC_RC_MAX_VETOES:-}${ECC_RC_TIME_REPLAN_S:-}" ]; then
+if [ -n "${ECC_RC_STALL:-}${ECC_RC_MAX_VETOES:-}" ]; then
   [ "$SENIOR" = on ] || { echo "hybrid_cell: the lightweight triggers need the senior (ECC_RC_ESCALATION=1)" >&2; exit 2; }
   [ -z "$BASELINE" ] || { echo "hybrid_cell: the lightweight triggers are hybrid settings, not a baseline's" >&2; exit 2; }
-  NOTE="$NOTE lite=vetoes${ECC_RC_MAX_VETOES:--},stall${ECC_RC_STALL:--},replan${ECC_RC_TIME_REPLAN_S:--}"
+  NOTE="$NOTE lite=vetoes${ECC_RC_MAX_VETOES:--},stall${ECC_RC_STALL:--}"
 fi
 for v in ECC_RC_CHECKIN ECC_RC_ERRORS ECC_RC_TIMEOUT_S ECC_RC_MAX_TURNS; do
   [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || { echo "hybrid_cell: $v must be a positive integer" >&2; exit 2; }
@@ -136,17 +101,10 @@ done
   { echo "hybrid_cell: memory dir $MEMORY_DIR is writable; pass the frozen read-only corpus" >&2; exit 2; }
 [ -f "$ECC_RC_CRED_FILE" ] || { echo "hybrid_cell: credentials file not found" >&2; exit 2; }
 CODE=$ECC_RC_CODE_DIR; VENV=$ECC_RC_VENV
-CORRECTIONS=${ECC_RC_CORRECTIONS:-}
+[ -z "${ECC_RC_CORRECTIONS:-}" ] || { echo "Stage 3 requires revision 0780c23" >&2; exit 2; }
 if [ "$BASELINE" = routellm ]; then
   got=$("$VENV/bin/python" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$ECC_RC_ROUTER_SPEC")
   [ "$got" = "$ECC_RC_ROUTER_SPEC_SHA256" ] || { echo "hybrid_cell: router spec sha256 $got, expected $ECC_RC_ROUTER_SPEC_SHA256" >&2; exit 2; }
-fi
-if [ -n "$CORRECTIONS" ]; then
-  [ -f "$CORRECTIONS" ] || { echo "hybrid_cell: corrections file $CORRECTIONS not found" >&2; exit 2; }
-  if [ -n "${ECC_RC_CORRECTIONS_SHA256:-}" ]; then
-    got=$("$VENV/bin/python" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$CORRECTIONS")
-    [ "$got" = "$ECC_RC_CORRECTIONS_SHA256" ] || { echo "hybrid_cell: corrections file sha256 $got, expected $ECC_RC_CORRECTIONS_SHA256" >&2; exit 2; }
-  fi
 fi
 set -a; . "$ECC_RC_CRED_FILE"; set +a
 export OPENAI_API_KEY="${!ECC_RC_WORKER_KEY_VAR}" OPENAI_BASE_URL="$ECC_RC_WORKER_BASE_URL"
@@ -164,24 +122,11 @@ export RPENT_ESCALATION_SENIOR_MAX_IMAGES=40
 # The call rule. Plan on = RPENT_ESCALATION_PLAN unset, as in the Target50 launcher.
 [ "$ECC_RC_PLAN" = 0 ] && export RPENT_ESCALATION_PLAN=0
 export RPENT_ESCALATION_ERRORS="$ECC_RC_ERRORS"
-[ -n "$CORRECTIONS" ] && export RPENT_CLOUD_CORRECTIONS="$CORRECTIONS"
-# The VLA takeover: only a takeover arm's cells have it, none inherits it.
-unset RPENT_ESCALATION_VLA_TAKEOVER RPENT_ESCALATION_VLA_TAKEOVER_TMAX RPENT_ESCALATION_VLA_TAKEOVER_MAX \
-      RPENT_ESCALATION_VLA_TAKEOVER_TASK RPENT_ESCALATION_VLA_TAKEOVER_TRIGGER RPENT_ESCALATION_VLA_TAKEOVER_P \
-      RPENT_ESCALATION_VLA_TAKEOVER_KEY
-if [ "$VLA_TAKEOVER" = 1 ]; then
-  export RPENT_ESCALATION_VLA_TAKEOVER=1 RPENT_ESCALATION_VLA_TAKEOVER_TMAX="$ECC_RC_VLA_TAKEOVER_TMAX" \
-         RPENT_ESCALATION_VLA_TAKEOVER_MAX="$ECC_RC_VLA_TAKEOVER_MAX" RPENT_ESCALATION_VLA_TAKEOVER_TASK="$TASK" \
-         RPENT_ESCALATION_VLA_TAKEOVER_TRIGGER="$TRIGGER"
-  if [ "$TRIGGER" = random ]; then
-    export RPENT_ESCALATION_VLA_TAKEOVER_P="$ECC_RC_VLA_TAKEOVER_P" RPENT_ESCALATION_VLA_TAKEOVER_KEY="$ECC_RC_VLA_TAKEOVER_KEY"
-  fi
-fi
+unset RPENT_CLOUD_CORRECTIONS
 # The lightweight triggers: only such an arm's cells have them, none inherits them.
-unset RPENT_ESCALATION_MAX_VETOES RPENT_ESCALATION_STALL RPENT_ESCALATION_TIME_REPLAN_S
+unset RPENT_ESCALATION_MAX_VETOES RPENT_ESCALATION_STALL
 if [ -n "${ECC_RC_MAX_VETOES:-}" ]; then export RPENT_ESCALATION_MAX_VETOES="$ECC_RC_MAX_VETOES"; fi
 if [ -n "${ECC_RC_STALL:-}" ]; then export RPENT_ESCALATION_STALL="$ECC_RC_STALL"; fi
-if [ -n "${ECC_RC_TIME_REPLAN_S:-}" ]; then export RPENT_ESCALATION_TIME_REPLAN_S="$ECC_RC_TIME_REPLAN_S"; fi
 # A published baseline: only a baseline arm's cells have it, none inherits it.
 unset RPENT_BASELINE RPENT_BASELINE_TASK RPENT_BRACE_SLO_MS RPENT_COPE_GATE_RETRY RPENT_ROUTER_SPEC
 if [ -n "$BASELINE" ]; then
@@ -192,7 +137,6 @@ if [ -n "$BASELINE" ]; then
 fi
 # Qwen alone (final-test arms): no senior at all, as the launcher's ABL_ESCALATION=0.
 if [ "$SENIOR" = off ]; then
-  [ -z "$CORRECTIONS" ] || { echo "hybrid_cell: cloud corrections need the senior (ECC_RC_ESCALATION=0)" >&2; exit 2; }
   export RPENT_ESCALATION=0
 fi
 # GPT-6 alone (final-test arms): the senior's model is the only planner, on the senior's route and key; Qwen's
@@ -216,54 +160,6 @@ if [ "${ECC_RC_EPISODE_VIDEO:-1}" = 0 ]; then
   NOTE="$NOTE video=0"
 else
   unset RPENT_EPISODE_VIDEO
-fi
-case "${ECC_RC_STOP_VERDICT:-0}" in
-  ''|*[!0-9]*) echo "hybrid_cell: ECC_RC_STOP_VERDICT must be a nonnegative integer" >&2; exit 2 ;;
-esac
-if [ "${ECC_RC_STOP_VERDICT:-0}" -gt 0 ]; then
-  export RPENT_ESCALATION_STOP_VERDICT="$ECC_RC_STOP_VERDICT"
-  NOTE="$NOTE stop_verdict=$ECC_RC_STOP_VERDICT"
-else
-  unset RPENT_ESCALATION_STOP_VERDICT
-fi
-case "${ECC_RC_TAKEOVER:-0}" in
-  ''|*[!0-9]*) echo "hybrid_cell: ECC_RC_TAKEOVER must be a nonnegative integer" >&2; exit 2 ;;
-esac
-case "${ECC_RC_MAX_TAKEOVERS:-4}" in
-  ''|*[!0-9]*) echo "hybrid_cell: ECC_RC_MAX_TAKEOVERS must be a positive integer" >&2; exit 2 ;;
-esac
-if [ "${ECC_RC_TAKEOVER:-0}" -gt 0 ]; then
-  if [ "$SENIOR" = off ] || [ "$ALONE" = 1 ]; then
-    echo "hybrid_cell: ECC_RC_TAKEOVER requires hybrid escalation" >&2; exit 2
-  fi
-  if [ "${ECC_RC_MAX_TAKEOVERS:-4}" -lt 1 ]; then
-    echo "hybrid_cell: ECC_RC_MAX_TAKEOVERS must be >= 1" >&2; exit 2
-  fi
-  export RPENT_ESCALATION_TAKEOVER="$ECC_RC_TAKEOVER"
-  export RPENT_ESCALATION_MAX_TAKEOVERS="${ECC_RC_MAX_TAKEOVERS:-4}"
-  NOTE="$NOTE takeover=${ECC_RC_TAKEOVER}x${ECC_RC_MAX_TAKEOVERS:-4}"
-else
-  unset RPENT_ESCALATION_TAKEOVER RPENT_ESCALATION_MAX_TAKEOVERS
-fi
-case "${ECC_RC_WORKER_CORRECTIONS:-0}" in 0|1) ;; *) echo "hybrid_cell: ECC_RC_WORKER_CORRECTIONS must be 0 or 1" >&2; exit 2 ;; esac
-if [ "${ECC_RC_WORKER_CORRECTIONS:-0}" = 1 ]; then
-  if [ "$SENIOR" = off ] || [ "$ALONE" = 1 ] || [ -z "$CORRECTIONS" ]; then
-    echo "hybrid_cell: ECC_RC_WORKER_CORRECTIONS=1 requires hybrid escalation and a corrections file" >&2; exit 2
-  fi
-  export RPENT_ESCALATION_WORKER_CORRECTIONS=1
-  NOTE="$NOTE w_corr=1"
-else
-  unset RPENT_ESCALATION_WORKER_CORRECTIONS
-fi
-case "${ECC_RC_ADAPTIVE_THINK:-0}" in 0|1) ;; *) echo "hybrid_cell: ECC_RC_ADAPTIVE_THINK must be 0 or 1" >&2; exit 2 ;; esac
-if [ "${ECC_RC_ADAPTIVE_THINK:-0}" = 1 ]; then
-  if [ "$SENIOR" = off ] || [ "$ALONE" = 1 ]; then
-    echo "hybrid_cell: ECC_RC_ADAPTIVE_THINK=1 requires hybrid escalation" >&2; exit 2
-  fi
-  export RPENT_WORKER_ADAPTIVE_THINK=1
-  NOTE="$NOTE athink=1"
-else
-  unset RPENT_WORKER_ADAPTIVE_THINK
 fi
 case "${ECC_RC_HISTORY_IMAGE_BLOCK:-0}" in
   ''|*[!0-9]*) echo "hybrid_cell: ECC_RC_HISTORY_IMAGE_BLOCK must be a nonnegative integer" >&2; exit 2 ;;
@@ -298,7 +194,7 @@ PY
 TIMEOUT=$ECC_RC_TIMEOUT_S; TURNS=$ECC_RC_MAX_TURNS; MODEL=$ECC_RC_WORKER_MODEL; EFFORT=$ECC_RC_WORKER_EFFORT
 [ "$ALONE" = 1 ] && MODEL=$ECC_RC_SENIOR_MODEL EFFORT=$ECC_RC_SENIOR_EFFORT
 echo "hybrid_cell: $TASK seed $SEED plan=$ECC_RC_PLAN checkin=$ECC_RC_CHECKIN errors=$ECC_RC_ERRORS" \
-     "corrections=${CORRECTIONS:-none} timeout=${TIMEOUT}s turns=$TURNS$NOTE"
+     "timeout=${TIMEOUT}s turns=$TURNS$NOTE"
 mkdir -p "$OUT"
 cd "$CODE"
 unset "${!ECC_RC_@}"

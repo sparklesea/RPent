@@ -12,30 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""RouteLLM's routing hook: the placeholder refuses; the plumbing routes and logs a test decision."""
+"""RouteLLM score parsing, calibration and evidence replay."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 
 import pytest
-from pydantic_ai.messages import (
-    ModelRequest,
-    ModelResponse,
-    RetryPromptPart,
-    TextPart,
-    ToolCallPart,
-    ToolReturnPart,
-    UserPromptPart,
-)
-from pydantic_ai.models import ModelRequestParameters
 
 from rpent.planner import routellm
 from rpent.planner.routellm import (
-    RouterContext,
-    RouterDecision,
-    RouterModel,
     RouterSpecRequired,
 )
 from scripts.ecc_robocasa import baseline_evidence as BE
@@ -52,172 +38,6 @@ from tests.unit_tests.rpent.planner.baselines.world import (
     rows,
     tool_defs,
 )
-
-
-def test_the_placeholder_refuses():
-    with pytest.raises(RouterSpecRequired, match="not specified"):
-        asyncio.run(routellm.placeholder_decision(None))  # type: ignore[arg-type]
-
-
-def test_the_factory_refuses_until_a_spec_is_implemented(tmp_path, monkeypatch):
-    worker, senior = Scripted([], name="qwen"), Scripted([], name="gpt6")
-
-    def build():
-        return routellm.router_model(
-            worker.model,
-            senior.model,
-            worker_settings={},
-            senior_settings={},
-            log_path=tmp_path / "escalation.jsonl",
-            task=TASK,
-        )
-
-    monkeypatch.delenv(routellm.SPEC_ENV, raising=False)
-    with pytest.raises(RouterSpecRequired, match="RPENT_ROUTER_SPEC"):
-        build()
-    spec = tmp_path / "router.json"
-    monkeypatch.setenv(routellm.SPEC_ENV, str(spec))
-    with pytest.raises(RouterSpecRequired, match="does not exist"):
-        build()
-    spec.write_text("not json")
-    with pytest.raises(RouterSpecRequired, match="not JSON"):
-        build()
-    spec.write_text(json.dumps({"decision": "placeholder"}))
-    with pytest.raises(RouterSpecRequired, match="placeholder"):
-        build()
-    spec.write_text(json.dumps({"decision": "leader_threshold", "threshold": 0.5}))
-    with pytest.raises(RouterSpecRequired, match="leader_threshold"):
-        build()
-    assert not (tmp_path / "escalation.jsonl").exists()
-
-
-async def _every_third_to_the_senior(ctx: RouterContext) -> RouterDecision:
-    """A test decision: ask the router (the worker's model), route every 3rd request to the senior."""
-    reply = await ctx.ask(
-        [ModelRequest(parts=[UserPromptPart("route this request: strong or weak?")])]
-    )
-    text = "".join(p.content for p in reply.parts if isinstance(p, TextPart))
-    route = "senior" if ctx.request % 3 == 0 else "worker"
-    return RouterDecision(
-        route=route, hold=2 if route == "senior" else 1, info={"router": text}
-    )
-
-
-def test_the_plumbing_routes_and_logs(tmp_path):
-    worker = Scripted(
-        [*START, "text:weak", "navigate_to", "text:weak", "move_to"],
-        name="qwen3.6-27b",
-        default="move_to",
-    )
-    # The router's requests go to the worker's model: its script interleaves them.
-    worker.items = [
-        "text:weak",  # router, request 1
-        START[0],
-        "text:weak",  # router, request 2
-        START[1],
-        "text:strong",  # router, request 3 -> the senior answers 3 and 4
-        "text:weak",  # router, request 5
-        "move_to",
-    ]
-    senior = Scripted([], name="gpt-6-astra", default="rldx_skill")
-    model = RouterModel(
-        worker.model,
-        senior.model,
-        decide=_every_third_to_the_senior,
-        decision="test_every_third",
-        spec_sha256="0" * 64,
-        senior_settings={"openai_reasoning_effort": "high"},
-        log_path=tmp_path / "escalation.jsonl",
-        task=TASK,
-        senior_max_images=40,
-    )
-    _, responses = drive(model, World(), 5, params=tool_defs(*AGENT_TOOLS))
-    log = rows(tmp_path / "escalation.jsonl")
-    decisions = [r for r in log if r.get("routellm") == "decision"]
-    assert [(d["at"], d["route"], d["fresh"]) for d in decisions] == [
-        (1, "worker", True),
-        (2, "worker", True),
-        (3, "senior", True),
-        (4, "senior", False),
-        (5, "worker", True),
-    ]
-    calls = [(r["request"], r["role"], r["reason"]) for r in log if "request" in r]
-    assert calls == [
-        (1, "router", "router"),
-        (1, "worker", "routed"),
-        (2, "router", "router"),
-        (2, "worker", "routed"),
-        (3, "router", "router"),
-        (3, "senior", "routed"),
-        (4, "senior", "routed"),
-        (5, "router", "router"),
-        (5, "worker", "routed"),
-    ]
-    # The routed senior request is the agent's request with every tool.
-    assert senior.tools[0] == list(AGENT_TOOLS)
-    assert "route this request" in note_of(worker.seen[0])
-    want = BE.expected_for(
-        "routellm",
-        worker="qwen3.6-27b",
-        senior="gpt-6-astra",
-        task=TASK,
-        senior_effort="high",
-        senior_max_images=40,
-        router_spec_sha256="0" * 64,
-        router_decision="test_every_third",
-    )
-    check = BE.check(tmp_path / "escalation.jsonl", want)
-    assert check["ok"], check["problems"]
-    assert check["counts"]["router_calls"] == 4 and check["counts"]["senior_calls"] == 2
-    assert check["counts"]["baseline"]["by_route"] == {"worker": 3, "senior": 2}
-    # Router calls are the worker's model: priced and counted as Qwen's.
-    usage = C.usage_from_escalation(tmp_path / "escalation.jsonl")
-    assert (usage["worker_calls"], usage["senior_calls"]) == (7, 2)
-    # A routed call without its decision, or a router call on a held decision: mismatches.
-    for edited in (
-        [r for r in log if not (r.get("routellm") and r.get("at") == 2)],
-        log
-        + [
-            {"request": 4, "role": "router", "reason": "router", "model": "qwen3.6-27b"}
-        ],
-    ):
-        path = tmp_path / "edited.jsonl"
-        path.write_text("".join(json.dumps(r) + "\n" for r in edited))
-        assert not BE.check(path, want)["ok"]
-
-
-def test_a_decision_must_name_a_route():
-    with pytest.raises(ValueError, match="route"):
-        RouterDecision(route="gpt5")
-    with pytest.raises(ValueError, match="hold"):
-        RouterDecision(route="worker", hold=0)
-
-
-def test_the_router_call_offers_no_tools(tmp_path):
-    worker = Scripted(["text:weak", "move_to"], name="qwen3.6-27b")
-    senior = Scripted([], name="gpt-6-astra")
-    model = RouterModel(
-        worker.model,
-        senior.model,
-        decide=_every_third_to_the_senior,
-        decision="t",
-        spec_sha256=None,
-        log_path=tmp_path / "escalation.jsonl",
-    )
-    asyncio.run(
-        model.request(
-            [ModelRequest(parts=[UserPromptPart("task")])],
-            None,
-            tool_defs("move_to"),
-        )
-    )
-    assert worker.tools == [[], ["move_to"]]
-    assert isinstance(
-        ModelRequestParameters(allow_text_output=True), ModelRequestParameters
-    )
-
-
-# -- llm_router_v1: the shared design ------------------------------------------------------
 
 
 class Settings(Scripted):
@@ -248,17 +68,6 @@ def _design_spec(tmp_path, monkeypatch, tau=3, **extra):
     return spec
 
 
-def test_the_router_template_is_frozen():
-    # PORT_SPEC_ROBOCASA.md freezes this sha256; a prompt or format edit must change it there too.
-    assert routellm.router_template_sha256() == (
-        "1d1afcc9258dd8ce665bfce00e5cc9b1f60d64a494cbe8bf0641ea44d7a6dbfc"
-    )
-    assert routellm.ROUTER_PROMPT.startswith(
-        "You are a router for a robot-manipulation agent."
-    )
-    assert routellm.ROUTER_PROMPT.endswith("5 = almost surely wrong.")
-
-
 @pytest.mark.parametrize(
     "text,score",
     [("4", 4), (" 3.", 3), ("Score: 5", 5), ("2\n", 2), ("12", 1)],
@@ -270,52 +79,6 @@ def test_the_score_is_the_first_digit(text, score):
 @pytest.mark.parametrize("text", ["", "maybe", "0", "9", "- probably wrong"])
 def test_a_reply_without_a_score_digit_is_unparsable(text):
     assert routellm.parse_score(text) is None
-
-
-def test_the_router_sees_the_task_the_previous_action_and_the_newest_result():
-    long = "x" * 2500
-    messages = [
-        ModelRequest(parts=[UserPromptPart("Task: T, split target, seed 11")]),
-        ModelResponse(parts=[ToolCallPart("view_env_state", {"step": 0})]),
-        ModelRequest(
-            parts=[
-                ToolReturnPart(
-                    "view_env_state",
-                    json.dumps({"step": 0, "task_language": "Open the drawer."}),
-                    tool_call_id="a",
-                )
-            ]
-        ),
-        ModelResponse(
-            parts=[
-                TextPart("moving"),
-                ToolCallPart("move_to", '{"xyz": [0.1, 0.2, 0.3]}'),
-                ToolCallPart("set_gripper", {"open": True}),
-            ]
-        ),
-        ModelRequest(
-            parts=[
-                ToolReturnPart("move_to", long, tool_call_id="b"),
-                RetryPromptPart("bad args", tool_name="set_gripper", tool_call_id="c"),
-            ]
-        ),
-    ]
-    view = routellm.router_view(messages, "T")
-    assert view == {
-        "task": "Open the drawer.",
-        "action": 'move_to({"xyz":[0.1,0.2,0.3]}); set_gripper({"open":true})',
-        "result": "bad args",
-    }
-    text = routellm.router_message(turns=2, **{**view, "result": long})
-    assert text.startswith(routellm.ROUTER_PROMPT + "\n\nTask: Open the drawer.\n")
-    assert "\nTurns so far: 2\n" in text
-    assert text.endswith("Newest tool result: " + "x" * routellm.ROUTER_RESULT_CHARS)
-    # No instruction in any result: the task's name stands in; no reply yet: no action.
-    assert routellm.router_view(messages[:1], "T") == {
-        "task": "T",
-        "action": "(none)",
-        "result": "(none)",
-    }
 
 
 def test_llm_router_v1_scores_routes_and_replays(tmp_path, monkeypatch):

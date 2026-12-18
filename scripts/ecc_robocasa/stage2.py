@@ -17,8 +17,7 @@
 
 The first successful rung wins. A valid failure advances the task, and six
 valid failures select the last rule of the default ladder. Infrastructure
-retries do not advance the ladder. See README.md for custom ladders, round
-ordering and the optional consecutive-success threshold.
+retries do not advance the ladder.
 """
 
 from __future__ import annotations
@@ -109,20 +108,12 @@ def stage2_config(cfg: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"stage2.{key} must be a nonnegative integer")
     if not merged["launcher"]:
         raise ValueError("stage2.launcher must name the cell launcher")
-    # Consecutive valid successes required to accept a rung. Default 1 (first
-    # valid success) is omitted from the normalized dict so default configs hash
-    # identically whether or not ``successes_to_accept = 1`` is written out.
     accept = merged.pop("successes_to_accept", 1)
-    if not isinstance(accept, int) or isinstance(accept, bool) or accept < 1:
-        raise ValueError("stage2.successes_to_accept must be a positive integer")
-    if accept > 1:
-        merged["successes_to_accept"] = accept
+    if type(accept) is not int or accept != 1:
+        raise ValueError(
+            "Stage 2 stops at the first valid success. For multiple successes use revision 0780c23."
+        )
     return cfg
-
-
-def successes_to_accept(cfg: Mapping[str, Any]) -> int:
-    """Valid successes in a row that accept a rung (``stage2.successes_to_accept``, default 1)."""
-    return int(cfg["stage2"].get("successes_to_accept", 1))
 
 
 def experiment_hash(cfg: Mapping[str, Any], s1_corpus_sha256: str) -> str:
@@ -211,14 +202,12 @@ def config_row_supported() -> bool:
 # ---------------------------------------------------------------------------
 
 
-def job_id(task: str, rung: int, attempt: int = 0) -> str:
-    """``<Task>__r<k>``, or ``<Task>__r<k>a<attempt>`` when a rung has one job per attempt."""
-    return f"{task}__r{rung}" + (f"a{attempt}" if attempt else "")
+def job_id(task: str, rung: int) -> str:
+    return f"{task}__r{rung}"
 
 
 class Stage2(C.Stage):
-    """The ladder's jobs: one per (task, rung), or per (task, rung, attempt) when
-    ``successes_to_accept`` = N > 1 (attempts 1..N of every rung)."""
+    """One job per task and rung, in breadth-first order."""
 
     name = "s2"
 
@@ -237,24 +226,20 @@ class Stage2(C.Stage):
         self.seed = int(s2["seed"])
         self.ladder = H.parse_ladder(s2["ladder"])
         self.fallback = int(s2["fallback_rung"]) or len(self.ladder)
-        self.accept = successes_to_accept(cfg)
-        self.accept_source = (
-            "first_success" if self.accept == 1 else "consecutive_successes"
-        )
         self.product = dict(product)
         self.corpus = Path(product["corpus"])
         self.code_dir = Path(cfg["paths"]["code_dir"])
         n = len(tasks)
         self._jobs = [
             C.Job(
-                job_id=self.jid(task, k, a),
+                job_id=job_id(task, k),
                 task=task,
                 split=split,
                 seed=self.seed,
                 order=s * n + i,  # breadth first: every task's step s before step s+1
-                meta={"rung": k} if self.accept == 1 else {"rung": k, "attempt": a},
+                meta={"rung": k},
             )
-            for s, (k, a) in enumerate(self.steps())
+            for s, k in enumerate(self.rungs())
             for i, (split, task) in enumerate(tasks)
         ]
         self.by_id = {job.job_id: job for job in self._jobs}
@@ -264,31 +249,17 @@ class Stage2(C.Stage):
     def jobs(self) -> list[C.Job]:
         return list(self._jobs)
 
-    def steps(self) -> list[tuple[int, int]]:
-        """A task's (rung, attempt) jobs in ladder order."""
-        return [
-            (k, a)
-            for k in range(1, len(self.ladder) + 1)
-            for a in range(1, self.accept + 1)
-        ]
-
-    def jid(self, task: str, rung: int, attempt: int = 1) -> str:
-        return job_id(task, rung, attempt if self.accept > 1 else 0)
-
-    @staticmethod
-    def attempt(job: C.Job) -> int:
-        return int(job.meta.get("attempt", 1))
+    def rungs(self) -> range:
+        return range(1, len(self.ladder) + 1)
 
     def rule(self, rung: int) -> H.Rule:
         return self.ladder[rung - 1]
 
-    def job_dir(self, task: str, rung: int, attempt: int = 1) -> Path:
-        """``tasks/<Task>/r<k>``, or ``r<k>a<attempt>`` with one job per attempt."""
-        name = f"r{rung}" if self.accept == 1 else f"r{rung}a{attempt}"
-        return self.layout.task_dir(task) / name
+    def job_dir(self, task: str, rung: int) -> Path:
+        return self.layout.task_dir(task) / f"r{rung}"
 
     def try_dir(self, job: C.Job, n: int) -> Path:
-        return self.job_dir(job.task, job.meta["rung"], self.attempt(job)) / f"try{n}"
+        return self.job_dir(job.task, job.meta["rung"]) / f"try{n}"
 
     def prepare_try(self, job: C.Job, n: int) -> None:
         if not (self.corpus / "global" / "GLOBAL_MEMORY.md").is_file():
@@ -319,7 +290,7 @@ class Stage2(C.Stage):
         return argv, env
 
     def budget_launches(self) -> int:
-        return len(self.tasks) * len(self.ladder) * self.accept
+        return len(self.tasks) * len(self.ladder)
 
     def on_final(self, job: C.Job, state: dict[str, Any]) -> None:
         """Record the job's episode, then decide the task if this job settles it.
@@ -347,74 +318,28 @@ class Stage2(C.Stage):
         return C.job_state(self.layout, self.by_id[jid])
 
     def eligible(self, job: C.Job, states: Mapping[str, Mapping[str, Any]]) -> bool:
-        """Rung 1 always; rung k once rung k-1 failed validly (at any attempt); attempt
-        a+1 of a rung once attempt a succeeded validly."""
-        rung, attempt = job.meta["rung"], self.attempt(job)
-        if attempt > 1:
-            prev = states[self.jid(job.task, rung, attempt - 1)].get("final") or {}
-            return prev.get("class") == "valid" and bool(prev.get("success"))
+        rung = job.meta["rung"]
         if rung == 1:
             return True
-        return self.rung_result(job.task, rung - 1, states)[0] == "failed"
-
-    def _state(
-        self,
-        task: str,
-        rung: int,
-        attempt: int,
-        states: Mapping[str, Mapping[str, Any]] | None,
-    ) -> Mapping[str, Any]:
-        jid = self.jid(task, rung, attempt)
-        return states[jid] if states is not None and jid in states else self.state(jid)
-
-    def rung_result(
-        self,
-        task: str,
-        rung: int,
-        states: Mapping[str, Mapping[str, Any]] | None = None,
-    ) -> tuple[str, int]:
-        """``(result, attempt)`` of one rung: ``accepted`` (every attempt succeeded
-        validly), ``failed`` (a valid failure at ``attempt``), ``blocked`` (no valid
-        result at ``attempt``), ``open`` (``attempt`` is not final yet) or ``unrun``
-        (``attempt`` is marked skipped or blocked)."""
-        for a in range(1, self.accept + 1):
-            final = self._state(task, rung, a, states).get("final")
-            if not final:
-                return "open", a
-            cls = final.get("class")
-            if cls == "valid" and final.get("success"):
-                continue
-            if cls == "valid":
-                return "failed", a
-            if cls in ("infra_exhausted", "render_exhausted"):
-                return "blocked", a
-            return "unrun", a
-        return "accepted", self.accept
-
-    def decision_step(
-        self, task: str, states: Mapping[str, Mapping[str, Any]] | None = None
-    ) -> tuple[str, int, int] | None:
-        """``(source, rung, attempt)`` once the task's ladder is settled: the accepted
-        rung (``first_success``, or ``consecutive_successes`` when N > 1 successes are
-        needed), ``fallback_all_failed`` (attempt 0) or ``blocked`` (the attempt
-        without a valid result)."""
-        for k in range(1, len(self.ladder) + 1):
-            result, attempt = self.rung_result(task, k, states)
-            if result == "accepted":
-                return self.accept_source, k, attempt
-            if result == "failed":
-                continue
-            if result == "blocked":
-                return "blocked", k, attempt
-            return None  # open, or skipped/blocked marks without a deciding rung before them
-        return "fallback_all_failed", self.fallback, 0
+        previous = states[job_id(job.task, rung - 1)].get("final") or {}
+        return previous.get("class") == "valid" and not previous.get("success")
 
     def decision(
         self, task: str, states: Mapping[str, Mapping[str, Any]] | None = None
     ) -> tuple[str, int] | None:
-        """``(source, rung)`` once the task's ladder is settled (``decision_step``)."""
-        decided = self.decision_step(task, states)
-        return (decided[0], decided[1]) if decided else None
+        for rung in self.rungs():
+            jid = job_id(task, rung)
+            state = (
+                states[jid] if states is not None and jid in states else self.state(jid)
+            )
+            final = state.get("final") or {}
+            if final.get("class") in ("infra_exhausted", "render_exhausted"):
+                return "blocked", rung
+            if final.get("class") != "valid":
+                return None
+            if final.get("success"):
+                return "first_success", rung
+        return "fallback_all_failed", self.fallback
 
     def settle(self, states: Mapping[str, Mapping[str, Any]] | None = None) -> None:
         for _, task in self.tasks:
@@ -433,14 +358,12 @@ class Stage2(C.Stage):
     def mark_unrun(
         self,
         task: str,
-        steps: list[tuple[int, int]],
         cls: str,
         decided: list[Any],
     ) -> None:
-        """Make the never-launched jobs among ``steps`` final as ``skipped`` or ``blocked``."""
-        rung, attempt = decided[1], decided[2]
-        for k, a in steps:
-            jid = self.jid(task, k, a)
+        rung = decided[1]
+        for k in range(rung + 1, len(self.ladder) + 1):
+            jid = job_id(task, k)
             state = self.state(jid)  # fresh from disk: the caller's copy may be stale
             if state.get("final"):
                 continue
@@ -450,7 +373,7 @@ class Stage2(C.Stage):
                     {
                         "event": "ladder_inconsistent",
                         "job": jid,
-                        "decided": decided if self.accept > 1 else decided[:2],
+                        "decided": decided,
                     },
                 )
                 continue
@@ -458,7 +381,6 @@ class Stage2(C.Stage):
                 "class": cls,
                 "success": False,
                 "after_rung": rung,
-                **({"after_attempt": attempt} if self.accept > 1 else {}),
                 "at": C.now_iso(),
             }
             C.atomic_write_json(self.layout.job_state(jid), state)
@@ -466,45 +388,28 @@ class Stage2(C.Stage):
     def settle_task(
         self, task: str, states: Mapping[str, Mapping[str, Any]] | None = None
     ) -> None:
-        """Mark the attempts and rungs a result makes unnecessary, and write the rule
-        (idempotent): the rest of a rung after its valid failure, everything after an
-        accepted rung or after an attempt without a valid result."""
-        if self.accept > 1:
-            for k in range(1, len(self.ladder) + 1):
-                result, attempt = self.rung_result(task, k, states)
-                if result == "failed" and attempt < self.accept:
-                    self.mark_unrun(
-                        task,
-                        [(k, a) for a in range(attempt + 1, self.accept + 1)],
-                        "skipped",
-                        ["valid_failure", k, attempt],
-                    )
-        decided = self.decision_step(task, states)
+        decided = self.decision(task, states)
         if decided is None:
             return
-        source, rung, attempt = decided
+        source, rung = decided
         if source != "fallback_all_failed":
             self.mark_unrun(
                 task,
-                [step for step in self.steps() if step > (rung, attempt)],
                 "blocked" if source == "blocked" else "skipped",
-                [source, rung, attempt],
+                [source, rung],
             )
         if source == "blocked":
             marker = self.layout.task_dir(task) / "blocked.json"
             if not marker.exists():
                 where = {
                     "rung": rung,
-                    **({"attempt": attempt} if self.accept > 1 else {}),
                 }
                 C.atomic_write_json(
                     marker,
                     {
                         "task": task,
                         **where,
-                        "class": self.state(self.jid(task, rung, attempt))["final"][
-                            "class"
-                        ],
+                        "class": self.state(job_id(task, rung))["final"]["class"],
                         "at": C.now_iso(),
                     },
                 )
@@ -542,15 +447,14 @@ class Stage2(C.Stage):
 
     # -- records -------------------------------------------------------------
 
-    def record_path(self, task: str, rung: int, attempt: int = 1) -> Path:
-        return self.job_dir(task, rung, attempt) / "episode.json"
+    def record_path(self, task: str, rung: int) -> Path:
+        return self.job_dir(task, rung) / "episode.json"
 
     def records(self, task: str) -> list[dict[str, Any]]:
-        """The task's episode records in ladder order (one per rung or attempt that ran)."""
         return [
             rec
-            for k, a in self.steps()
-            if (rec := C.read_json(self.record_path(task, k, a))) is not None
+            for k in self.rungs()
+            if (rec := C.read_json(self.record_path(task, k))) is not None
         ]
 
     def rule_path(self, task: str) -> Path:
@@ -581,7 +485,7 @@ class Stage2(C.Stage):
         return check
 
     def write_record(self, job: C.Job, state: dict[str, Any]) -> dict[str, Any]:
-        rung, attempt = job.meta["rung"], self.attempt(job)
+        rung = job.meta["rung"]
         rule = self.rule(rung)
         final = state["final"]
         tries = state["tries"]
@@ -594,7 +498,6 @@ class Stage2(C.Stage):
             "split": job.split,
             "seed": job.seed,
             "rung": rung,
-            **({"attempt": attempt} if self.accept > 1 else {}),
             "config": rule.config_name(rung),
             "rule": rule.as_json(),
             "final_class": final["class"],
@@ -632,17 +535,14 @@ class Stage2(C.Stage):
             ),
             "recorded_at": C.now_iso(),
         }
-        C.atomic_write_json(self.record_path(job.task, rung, attempt), record)
+        C.atomic_write_json(self.record_path(job.task, rung), record)
         return record
 
     def build_rule(self, task: str, source: str, rung: int) -> dict[str, Any]:
-        """The task's call-rule memory (the fields of ``scripts/ecc/run_ecc_stage2.py``'s
-        RULES_DIR/<tag>.json, plus ours; with N > 1, ``successes_required`` and one
-        history row per attempt)."""
+        """Record the selected rule and history of valid episodes."""
         rule = self.rule(rung)
         records = self.records(task)
         valid = [r for r in records if r.get("valid")]
-        several = self.accept > 1
 
         def total(key: str, field: str) -> int:
             return sum(int((r.get(key) or {}).get(field) or 0) for r in valid)
@@ -664,7 +564,6 @@ class Stage2(C.Stage):
             "rung": rung,
             "rule_source": source,
             "solved_in_search": source in ACCEPTED_SOURCES,
-            **({"successes_required": self.accept} if several else {}),
             "episodes": len(valid),
             "launches": sum(int(r.get("launches") or 0) for r in records),
             "gpt_calls_in_search": sum(int(r.get("gpt_calls") or 0) for r in valid),
@@ -689,7 +588,6 @@ class Stage2(C.Stage):
                 {
                     "config": r["config"],
                     "rung": r["rung"],
-                    **({"attempt": r.get("attempt")} if several else {}),
                     "success": r.get("success"),
                     "valid": r.get("valid"),
                     "gpt_calls": r.get("gpt_calls"),
@@ -740,8 +638,7 @@ def _epoch(iso: str | None) -> float | None:
 class LadderScheduler(H.RoutingScheduler):
     """``common.Scheduler`` with the ladder's order and the escalation evidence check.
 
-    - one job of a task at a time; rung k+1 only after rung k failed validly,
-      attempt a+1 of a rung only after attempt a succeeded validly;
+    - one job of a task at a time; rung k+1 only after rung k failed validly.
     - every launch's escalation log is checked: its config row as soon as it
       appears (a wrong cell is stopped at once), the full replay when it ends;
       a mismatch makes the launch an infrastructure error and writes STOP;
@@ -757,9 +654,7 @@ class LadderScheduler(H.RoutingScheduler):
                 "skipped",
                 "blocked",
             ):
-                if not self.stage.record_path(
-                    job.task, job.meta["rung"], self.stage.attempt(job)
-                ).exists():
+                if not self.stage.record_path(job.task, job.meta["rung"]).exists():
                     self.stage.on_final(job, state)
         self.stage.settle()
 
@@ -924,7 +819,6 @@ def freeze(
         "seed": stage.seed,
         "ladder": manifest["ladder"],
         "fallback_rung": stage.fallback,
-        **({"successes_to_accept": stage.accept} if stage.accept > 1 else {}),
         "s1_product": manifest["s1_product"],
         "rules": "rules",
         "rules_tree_sha256": rules_hash,
@@ -1062,23 +956,14 @@ def ladder_rows(stage_or_cfg: Any) -> list[dict[str, Any]]:
 def budget(cfg: Mapping[str, Any]) -> dict[str, Any]:
     s2 = cfg["stage2"]
     ladder = H.parse_ladder(s2["ladder"])
-    accept = successes_to_accept(cfg)
-    if accept == 1:
-        episodes = f"1 per rung, at most {len(ladder)}; stop at the first valid success"
-    else:
-        episodes = (
-            f"up to {accept} per rung, at most {accept * len(ladder)}; {accept} valid "
-            "successes in a row accept a rung, a valid failure moves on to the next rung"
-        )
-    per = "rung" if accept == 1 else "attempt"
+    episodes = f"1 per rung, at most {len(ladder)}, stop at the first valid success"
     return {
         "episodes_per_task": episodes,
-        **({"successes_to_accept": accept} if accept > 1 else {}),
         "fallback_rung": int(s2["fallback_rung"]) or len(ladder),
         "timeout_s_by_split": s2["timeout_s_by_split"],
         "max_turns": cfg["episode"]["max_turns"],
-        f"infra_retries_per_{per}": s2["infra_retries"],
-        f"render_retries_per_{per}": s2["render_retries"],
+        "infra_retries_per_rung": s2["infra_retries"],
+        "render_retries_per_rung": s2["render_retries"],
     }
 
 
@@ -1175,10 +1060,9 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
         f"  budget   {b['episodes_per_task']}; all fail -> rung {b['fallback_rung']}; planner timeout "
         f"{b['timeout_s_by_split']} s, {b['max_turns']} turns per episode"
     )
-    accept = successes_to_accept(cfg)
     print(
         f"  retries  infra {s2['infra_retries']}, render {s2['render_retries']} per "
-        f"{'rung' if accept == 1 else 'attempt'} (never counted as rung failures)"
+        "rung (never counted as rung failures)"
     )
     print(
         f"  evidence escalation.jsonl config row {'required' if s2['require_config_row'] else 'optional'}; "
@@ -1199,7 +1083,7 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
     sched = cfg["scheduler"]
     ceiling = C.launch_ceiling(
         sched,
-        len(tasks) * len(ladder) * accept,
+        len(tasks) * len(ladder),
         len(tasks),
         s2["infra_retries"],
         s2["render_retries"],
@@ -1213,7 +1097,7 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
             tasks,
             product,
         )
-        job = stage.by_id[stage.jid(task, 1)]
+        job = stage.by_id[job_id(task, 1)]
         runner.print_launch(cfg, stage, job)
     return 0
 
@@ -1269,11 +1153,8 @@ def load_stage(
     if manifest is None or manifest.get("stage") != "s2":
         raise SystemExit(f"no stage-2 run at {layout.root}")
     made = int((manifest.get("budget") or {}).get("successes_to_accept", 1))
-    if made != successes_to_accept(cfg):
-        raise SystemExit(
-            f"{layout.root} was made with stage2.successes_to_accept = {made}; the config "
-            f"says {successes_to_accept(cfg)} (its jobs would not be this run's)"
-        )
+    if made != 1:
+        raise SystemExit("Use revision 0780c23 to resume a multi-success run")
     tasks = [(t["split"], t["task"]) for t in manifest["tasks"]]
     product = dict(manifest["s1_product"])
     doc = C.read_json(Path(product["path"]) / "PRODUCT.json") or {}
@@ -1299,22 +1180,10 @@ def job_mark(state: Mapping[str, Any]) -> str:
 def task_view(
     stage: Stage2, states: Mapping[str, Mapping[str, Any]], task: str
 ) -> dict[str, Any]:
-    """Where one task stands: decided (rung, source), blocked, running rung, or queued rung.
-
-    ``rungs`` has one mark per rung (``job_mark``), or with one job per attempt the
-    attempts that ran, rung by rung: ``c1 S F | c2 S S``.
-    """
+    """Where one task stands: decided (rung, source), blocked, running rung, or queued rung."""
     rule = C.read_json(stage.rule_path(task))
-    steps = stage.steps()
-    marks = [job_mark(states[stage.jid(task, k, a)]) for k, a in steps]
-    if stage.accept == 1:
-        shown = "".join(marks)
-    else:
-        shown = " | ".join(
-            f"c{k} " + " ".join(ran)
-            for k in range(1, len(stage.ladder) + 1)
-            if (ran := [m for (r, _), m in zip(steps, marks) if r == k and m in "SFXR"])
-        )
+    marks = [job_mark(states[job_id(task, k)]) for k in stage.rungs()]
+    shown = "".join(marks)
     view: dict[str, Any] = {"rungs": shown, "rule": rule}
     if rule:
         view["status"] = "decided"
@@ -1322,12 +1191,10 @@ def task_view(
         view["status"] = "blocked"
     elif "R" in marks:
         view["status"] = "running"
-        view["rung"], view["attempt"] = steps[marks.index("R")]
+        view["rung"] = marks.index("R") + 1
     else:
         view["status"] = "queued"
-        view["rung"], view["attempt"] = (
-            steps[marks.index(".")] if "." in marks else (None, None)
-        )
+        view["rung"] = marks.index(".") + 1 if "." in marks else None
     return view
 
 
@@ -1366,7 +1233,7 @@ def status_text(
                 else:
                     dist[n_rungs] += 1
         split_states = [
-            states[stage.jid(task, k, a)] for task in names for k, a in stage.steps()
+            states[job_id(task, k)] for task in names for k in stage.rungs()
         ]
         split_tries = [t for s in split_states for t in s["tries"]]
         retries = sum(1 for t in split_tries if t.get("class") in ("infra", "render"))
@@ -1389,13 +1256,8 @@ def status_text(
             for reason, n in (counts_.get("senior_by_reason") or {}).items():
                 by_reason[reason] = by_reason.get(reason, 0) + int(n)
             errors_episodes += int(bool(counts_.get("errors_trigger")))
-    accepted = (
-        "the first success"
-        if stage.accept == 1
-        else f"{stage.accept} valid successes in a row"
-    )
     lines.append(
-        f"  final = the task has its rule; r1..r6 = rule from {accepted} at that rung; "
+        "  final = the task has its rule, r1..r6 = rule from the first success at that rung, "
         "fb = the fallback rung (no rung succeeded)"
     )
     lines.append(
@@ -1436,8 +1298,8 @@ def status_text(
         lines.append(f"  blocked (a rung without a valid result): {', '.join(blocked)}")
     flagged = []
     for _, task in stage.tasks:
-        for k, a in stage.steps():
-            audit = (C.read_json(stage.record_path(task, k, a)) or {}).get(
+        for k in stage.rungs():
+            audit = (C.read_json(stage.record_path(task, k)) or {}).get(
                 "file_tool_audit"
             ) or {}
             kinds = [
@@ -1451,7 +1313,7 @@ def status_text(
                 if audit.get(x)
             ]
             if kinds:
-                where = f"r{k}" if stage.accept == 1 else f"r{k}a{a}"
+                where = f"r{k}"
                 flagged.append(f"{task} {where} ({', '.join(kinds)})")
     if flagged:
         lines.append(
@@ -1461,7 +1323,7 @@ def status_text(
         lines.append(
             f"  product: frozen, rules sha256 {(layout.product / 'FROZEN').read_text().strip()[:16]}"
         )
-    if tasks_table and stage.accept == 1:
+    if tasks_table:
         lines.append(
             f"  {'split':<17} {'task':<26} {'status':<9} rungs({n_rungs})  rule"
         )
@@ -1481,30 +1343,6 @@ def status_text(
         lines.append(
             "  rungs: S success, F valid failure, R running, X no valid result, - skipped, . not run"
         )
-    elif tasks_table:
-        width = max(
-            [len("attempts per rung")] + [len(v["rungs"]) for v in views.values()]
-        )
-        lines.append(
-            f"  {'split':<17} {'task':<26} {'status':<9} {'attempts per rung':<{width}}  rule"
-        )
-        for split, task in stage.tasks:
-            view = views[task]
-            rule = view.get("rule")
-            what = (
-                f"{rule['config']} ({rule['rule_source']})"
-                if rule
-                else f"rung {view['rung']} attempt {view['attempt']}"
-                if view.get("rung")
-                else ""
-            )
-            lines.append(
-                f"  {split:<17} {task:<26} {view['status']:<9} {view['rungs']:<{width}}  {what}"
-            )
-        lines.append(
-            "  attempts: S success, F valid failure, R running, X no valid result (skipped and "
-            f"unrun attempts not shown); {stage.accept} S in a row accept a rung"
-        )
     return "\n".join(lines)
 
 
@@ -1520,7 +1358,7 @@ def cmd_stop(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 
 
 def cmd_unblock(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-    """Give a blocked task's rung (or attempt) a fresh infrastructure budget (the runner
+    """Give a blocked task's rung a fresh infrastructure budget (the runner
     must not be running)."""
     layout, _, stage = load_stage(cfg, args)
     if C.lock_holder(layout) is not None:
@@ -1529,11 +1367,11 @@ def cmd_unblock(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     for task in args.task:
         if task not in stage.split_of:
             raise SystemExit(f"{task} is not in this run")
-        decided = stage.decision_step(task)
+        decided = stage.decision(task)
         if not decided or decided[0] != "blocked":
             raise SystemExit(f"{task} is not blocked")
-        _, rung, attempt = decided
-        jid = stage.jid(task, rung, attempt)
+        _, rung = decided
+        jid = job_id(task, rung)
         state = stage.state(jid)
         state["count_from"] = len(state["tries"])
         state.setdefault("unblocked", []).append(
@@ -1544,10 +1382,8 @@ def cmd_unblock(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         )
         state["final"] = None
         C.atomic_write_json(layout.job_state(jid), state)
-        for step in stage.steps():
-            if step <= (rung, attempt):
-                continue
-            later_id = stage.jid(task, *step)
+        for k in range(rung + 1, len(stage.ladder) + 1):
+            later_id = job_id(task, k)
             later = stage.state(later_id)
             if (later.get("final") or {}).get("class") == "blocked" and not later[
                 "tries"
@@ -1555,10 +1391,10 @@ def cmd_unblock(cfg: dict[str, Any], args: argparse.Namespace) -> int:
                 later["final"] = None
                 C.atomic_write_json(layout.job_state(later_id), later)
         (layout.task_dir(task) / "blocked.json").unlink(missing_ok=True)
-        stage.record_path(task, rung, attempt).unlink(missing_ok=True)
-        where = {"rung": rung, **({"attempt": attempt} if stage.accept > 1 else {})}
+        stage.record_path(task, rung).unlink(missing_ok=True)
+        where = {"rung": rung}
         C.append_jsonl(layout.progress, {"event": "unblocked", "task": task, **where})
-        done.append(f"{task} r{rung}" + (f"a{attempt}" if stage.accept > 1 else ""))
+        done.append(f"{task} r{rung}")
     print(f"unblocked: {', '.join(done)}; resume with run --go")
     return 0
 

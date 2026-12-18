@@ -174,7 +174,7 @@ def safe_name(text: str) -> str:
 DEFAULTS: dict[str, Any] = {
     "paths": {
         # Machine values (code_dir, venv, cloud_corpus, runs_dir, assets, hf_home,
-        # rldx_checkpoint, llvmpipe_index_script) have no default.
+        # rldx_checkpoint) have no default.
         "gpu_status_csv": "",
         # Extra folders whose file-tool access by a cell is flagged as cross-task.
         "audit_watch": [],

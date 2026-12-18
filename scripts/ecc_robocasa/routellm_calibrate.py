@@ -12,42 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""RouteLLM's threshold calibration (``llm_router_v1``, ROUTELLM_DESIGN.md): router scores on non-test turns.
+"""Calibrate RouteLLM on non-test turns from a Stage 2 run.
 
-Three subcommands, run in order:
-
-``contexts``
-    The router's input at every routable turn (request 2 onward: request 1 always
-    goes to the worker) of a Stage-2 search run's episode transcripts, built by
-    the router's own code (:func:`rpent.planner.routellm.router_view` and
-    :func:`~rpent.planner.routellm.router_message`) on the transcript turned back
-    into the conversation, and a sample of at most 400 of them, uniform over
-    episodes (seeded round robin: every episode gives one turn per round, its
-    turns in a seeded random order, until the sample is full). Refuses the test
-    seeds 1-3 and checks every transcript's own seed. Also records each
-    episode's request count from its ``escalation.jsonl`` (the calibration logs'
-    requests per episode; a timed-out episode's transcript holds only its first
-    message, so it gives no turn but still counts here).
-``score``
-    One router call per sampled turn, through the router's own call
-    (:func:`~rpent.planner.routellm.router_score`) on a router wrapper built from
-    the harness's worker construction (``build_api_model`` with
-    ``prompt_cache_from_env`` and ``retry_from_env``, as ``build_planner``) and
-    the escalation's worker settings (Qwen's thinking off at effort ``none``),
-    so the request is the live router's: the message, ``max_tokens`` 4, thinking
-    off, no tools. Every HTTP exchange is recorded (request body without
-    headers, status, usage, reasoning fields); a reply with reasoning stops the
-    calibration, as does an HTTP 401/402/403 or a quota error, or the next call
-    passing ``--max-usd`` at list price. Resumable: scored turns are skipped.
-``summary``
-    The score histogram (the unparsable replies and errors counted as 1, and
-    separately) and, for every tau in 2..5, the GPT-6 share of the calibration
-    turns (score >= tau) and the implied GPT-6 calls per episode, with the
-    arithmetic. It chooses no tau: the design's target (the final Ours row's
-    GPT-6 calls per episode) is not final.
-
-The credential is read only from the environment (the caller sources the
-credentials file by path) and never written.
+Use contexts to sample turns across episodes, score to query the worker,
+and summary to compare thresholds. Freeze the chosen tau before evaluation.
 """
 
 from __future__ import annotations
@@ -481,10 +449,14 @@ def build_router(model_id: str, base_url: str, key_var: str) -> Any:
     if not origin.startswith(str(REPO_ROOT) + os.sep):
         raise SystemExit(f"rpent resolves to {origin}, not this code copy {REPO_ROOT}")
     worker = retry_from_env(prompt_cache_from_env(build_api_model(model_id, None)))
+
+    async def score_only(ctx: R.RouterContext) -> R.RouterDecision:
+        raise RuntimeError("Calibration scores contexts without routing requests")
+
     return _CalibrationRouter(
         worker,
         _NoSenior(),  # type: ignore[arg-type]
-        decide=R.placeholder_decision,
+        decide=score_only,
         decision="calibration",
         spec_sha256=None,
         worker_settings=worker_settings_for(worker, "none"),

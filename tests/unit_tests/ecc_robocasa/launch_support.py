@@ -25,8 +25,8 @@ import pytest
 
 from scripts.ecc_robocasa import common as C
 from scripts.ecc_robocasa import final_test as FT
-from scripts.ecc_robocasa import hybrid_episode as H
-from tests.unit_tests.ecc_robocasa.conftest import REPO
+
+REPO = Path(__file__).resolve().parents[3]
 
 HYBRID = REPO / "scripts" / "ecc_robocasa" / "hybrid_cell.sh"
 
@@ -40,14 +40,11 @@ def _dumper(path: Path) -> Path:
     return path
 
 
-def _venv(root: Path, *, python_dumps: bool = False) -> Path:
+def _venv(root: Path) -> Path:
     (root / "bin").mkdir(parents=True)
     python = root / "bin" / "python"
-    if python_dumps:
-        _dumper(python)
-    else:
-        python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
-        python.chmod(0o755)
+    python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    python.chmod(0o755)
     _dumper(root / "bin" / "rpent")
     return root
 
@@ -84,44 +81,20 @@ def _knobs(planner: str, **extra) -> dict:
     return knobs
 
 
-def arm_environment(ecc, arms, name, *, corrections=None):
-    """Resolve one OpenDrawer final-test arm through the real configuration path."""
-    cfg = C.load_config(ecc.config(tasks=["OpenDrawer"], final_test={"arms": arms}))
-    cfg["episode"]["env"].update(
-        ECC_RC_RLDX_LAZY_RENDER="1",
-        ECC_RC_EPISODE_VIDEO="0",
-        ECC_RC_HISTORY_IMAGE_BLOCK="20",
-    )
-    inputs = {"memory": {"s1": {"snapshot": str(ecc.root)}}}
-    if corrections:
-        inputs["corrections"] = {"OpenDrawer": corrections}
-    job = C.Job(
-        job_id=f"{name}__OpenDrawer_s1_r1",
-        task="OpenDrawer",
-        split="atomic",
-        seed=1,
-        order=0,
-        meta={"arm": name},
-    )
-    knobs = FT.resolve_knobs(cfg, inputs, job, H.TARGET50_TIMEOUT_S)
-    ep = C.endpoints_from_config(cfg)[0]
-    return cfg, knobs, FT.cell_env(cfg, job, 1, ep, knobs, parent={})
-
-
-def launcher_config(ecc, tmp_path):
+def launcher_files(tmp_path):
+    cfg = C.load_config(REPO / "scripts/ecc_robocasa/config.example.toml")
     venv = _venv(tmp_path / "fakevenv")
     llvmpipe = tmp_path / "llvmpipe.sh"
     llvmpipe.write_text("echo 8\n")
-    config = ecc.config(tasks=["CloseFridge"], endpoints=((4, 2),))
-    raw = json.loads(config.read_text())
-    raw["paths"].update(venv=str(venv), llvmpipe_index_script=str(llvmpipe))
-    raw["episode"]["env"] = {"HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "1"}
-    config.write_text(json.dumps(raw))
-    return C.load_config(config), venv
-
-
-def launcher_files(ecc, tmp_path):
-    cfg, venv = launcher_config(ecc, tmp_path)
+    credentials = tmp_path / "credentials.env"
+    credentials.write_text(
+        "WORKER_API_KEY=test\nSENIOR_BASE_URL=https://senior.invalid\nSENIOR_API_KEY=test\n"
+    )
+    cfg["credentials"]["file"] = str(credentials)
+    cfg["paths"].update(
+        code_dir=str(REPO), venv=str(venv), llvmpipe_index_script=str(llvmpipe)
+    )
+    cfg["worker"]["base_url"] = "https://worker.invalid/v1"
     return cfg, venv, _frozen_corpus(tmp_path / "corpus")
 
 
@@ -140,8 +113,8 @@ def record_launch(root, script, split, task, seed, corpus, env, overrides):
 
 
 @pytest.fixture
-def launch(ecc, tmp_path):
-    cfg, venv, corpus = launcher_files(ecc, tmp_path)
+def launch(tmp_path):
+    cfg, venv, corpus = launcher_files(tmp_path)
     job = C.Job(
         job_id="a__CloseFridge_s1_r1",
         task="CloseFridge",
@@ -150,29 +123,12 @@ def launch(ecc, tmp_path):
         order=0,
     )
 
-    def run(knobs, *, overrides=None, script=HYBRID, corrections=None, stage_rule=None):
+    def run(knobs, *, overrides=None):
         endpoint = C.endpoints_from_config(cfg)[0]
         parent = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
-        if stage_rule is not None:
-            env = H.hybrid_env(
-                cfg,
-                split="atomic",
-                try_n=1,
-                endpoint=endpoint,
-                rule=stage_rule,
-                timeout_s=1800,
-                corrections=corrections,
-                corrections_sha256=C.sha256_file(corrections) if corrections else "",
-                parent=parent,
-            )
-        else:
-            if corrections:
-                knobs = dict(
-                    knobs, corrections={"file": str(corrections), "sha256": ""}
-                )
-            env = FT.cell_env(cfg, job, 1, endpoint, knobs, parent=parent)
+        env = FT.cell_env(cfg, job, 1, endpoint, knobs, parent=parent)
         proc, dump, _ = record_launch(
-            tmp_path, script, "atomic", "CloseFridge", 1, corpus, env, overrides
+            tmp_path, HYBRID, "atomic", "CloseFridge", 1, corpus, env, overrides
         )
         return proc, dump
 
