@@ -18,7 +18,7 @@ a worker acting immediately after a text-only senior reply.
 
 Run from the repository root with the robot dependencies installed. Use absolute paths.
 Export `INFINI_BASE_URL`, `INFINI_API_KEY`, `RPENT_BASE_URL` and `RPENT_API_KEY` in the
-calling shell for LIBERO-Pro and RoboTwin. The launchers use the exported values directly.
+calling shell for LIBERO-Pro and RoboTwin. RoboTwin uses explicit endpoint flags first and otherwise reads these variables.
 Set `OUT` to a fresh directory for each benchmark, model, routing policy and memory snapshot.
 Use the same directory only to resume the same settings.
 
@@ -27,6 +27,15 @@ It isolates the three routing controls by disabling stall and give-up interventi
 and setting the senior share limit to 1. This is an explicit interpretation of the
 routing equations. The model server determines the actual weights and precision.
 The scripts cannot establish the settings of historical runs.
+
+Evaluation summaries contain a `paper` section. Table II averages cloud calls,
+cloud USD and end-to-end seconds over successful episodes. Table III includes
+failures. Success rate uses the full evaluation set. Missing measurements or
+incomplete batches produce null averages. For LIBERO-Pro and RoboTwin the
+estimated USD rates per million GPT-6 tokens are 10 for uncached input, 1 for
+cached input and 50 for output, matching the RoboCasa pricing defaults.
+RoboTwin search summaries report `cloud_usd` and cumulative `worker_elapsed_s`.
+Random search also reports the original provider estimate as `provider_cost_usd`.
 
 ## LIBERO-Pro
 
@@ -61,7 +70,7 @@ RUNNER_SCRIPT=run_ecc_rules.sh scripts/race_paper.sh --libero-fast \
 The summary counts only the selected cells. A launch that never reached turn 1
 stays pending after retries and returns a nonzero batch exit code. Started failures
 remain in the denominator. For older correction runs, the standalone rule launcher
-still reads `CORR_DIR`. The retired Stage 3 generator is available at commit `2946b30`.
+still reads `CORR_DIR`. Use a fresh directory when earlier results lack policy metadata.
 
 ## RoboTwin
 

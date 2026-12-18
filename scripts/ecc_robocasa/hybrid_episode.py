@@ -303,7 +303,7 @@ def check_escalation(
             continue
         entry = by_request.setdefault(request, {"worker": [], "senior": []})
         entry[role].append(row)
-        failed = "error" in row
+        failed = "error" in row or bool(row.get("cancelled"))
         if role == "senior":
             counts["senior_errors" if failed else "senior_calls"] += 1
             if not failed and row.get("reason") in reasons:
@@ -401,14 +401,14 @@ def check_escalation(
                 problems.append(
                     f"senior turn with reason {reason!r} at request {request}"
                 )
-            if "error" in senior:
+            if "error" in senior or senior.get("cancelled"):
                 break  # the senior call failed: the episode ended here
             seniors += 1
             since = after_senior
             planned = True
         elif plain:
             worker_turn(request, capped)
-            if "error" in plain[0]:
+            if "error" in plain[0] or plain[0].get("cancelled"):
                 break
             since += 1
     evidence.update(

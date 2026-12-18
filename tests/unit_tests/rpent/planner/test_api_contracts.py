@@ -90,7 +90,7 @@ def solve_with_model(
     toolkit: FakeToolkit,
     sink: RecordingSink,
     *,
-    timeout_s: float = 5,
+    timeout_s: float | None = 5,
 ):
     planner = ApiAgentLoop(
         FunctionModel(function),
@@ -106,7 +106,8 @@ def solve_with_model(
     )
 
 
-def test_successful_finish_waits_for_its_tool_result() -> None:
+@pytest.mark.parametrize("timeout_s", [None, 5])
+def test_successful_finish_waits_for_its_tool_result(timeout_s) -> None:
     seen_instructions: list[str | None] = []
 
     def model(messages: list[Any], info: Any) -> ModelResponse:
@@ -130,7 +131,7 @@ def test_successful_finish_waits_for_its_tool_result() -> None:
 
     toolkit = FakeToolkit()
     sink = RecordingSink()
-    result = solve_with_model(model, toolkit, sink)
+    result = solve_with_model(model, toolkit, sink, timeout_s=timeout_s)
 
     assert seen_instructions == ["Use tools carefully."]
     assert toolkit.calls == [("finish", {"status": "success", "summary": "done"})]

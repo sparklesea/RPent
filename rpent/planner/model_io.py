@@ -258,6 +258,9 @@ class LoggedModel(ReplayModel):
     senior_settings: dict[str, Any]
     worker_settings: dict[str, Any]
 
+    def _request_fields(self, role: str, reason: Any) -> dict[str, Any]:
+        return {}
+
     async def _call(
         self,
         role: str,
@@ -287,6 +290,7 @@ class LoggedModel(ReplayModel):
             "role": role,
             "reason": reason,
             "model": model.model_name,
+            **self._request_fields(role, reason),
         }
         if attempt is not None:
             record["attempt"] = attempt

@@ -24,6 +24,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -35,6 +36,10 @@ else:
     from rule import evaluation_rule
 
 ROOT = Path(__file__).resolve().parent
+if not __package__:
+    sys.path.insert(0, str(ROOT.parents[1]))
+from scripts.race_metrics import cloud_usage, paper_metrics  # noqa: E402
+
 SUITES = [
     "libero_10_swap",
     "libero_10_task",
@@ -72,7 +77,7 @@ def prune_npz(out: Path) -> None:
             path.rmdir()
 
 
-def outcome(out: Path) -> dict:
+def outcome(out: Path, mode: str = "escalation") -> dict:
     log = out / "run.log"
     text = log.read_text(errors="replace") if log.exists() else ""
     transcripts = sorted(out.glob("transcript_*.json"))
@@ -90,7 +95,8 @@ def outcome(out: Path) -> dict:
         "success": bool(recipe) and "not written" not in recipe[-1],
         "finish_status": (tr.get("finish") or {}).get("status"),
         "turns": stats.get("turns_used"),
-        "elapsed_s": stats.get("elapsed_s"),
+        "elapsed_s": tr.get("elapsed_s"),
+        **cloud_usage(stats, out / "escalation.jsonl", mode),
         "active_elapsed_s": stats.get("active_elapsed_s"),
         "excluded_wait_s": stats.get("excluded_wait_s"),
         "api_retries": text.count("[api_retry]"),
@@ -119,7 +125,7 @@ def run_one(
     path = out / "result.json"
     if path.is_file():
         cached = json.loads(path.read_text())
-        if cached.get("policy", policy) != policy:
+        if not policy or cached.get("policy") != policy:
             raise ValueError(
                 f"Different evaluation policy in {path}. Use a new run directory."
             )
@@ -198,7 +204,12 @@ def launch(
             "returncode": rc,
             "attempt": attempt,
             "wall_s": round(time.time() - started, 1),
-            **outcome(out),
+            **outcome(
+                out,
+                "escalation"
+                if Path(runner).name == "run_ecc_rules.sh"
+                else environment.get("PLANNER_MODE") or "escalation",
+            ),
         }
         if res["started"] or attempt == INFRA_RETRIES:
             break
@@ -246,6 +257,24 @@ def main() -> None:
                 "runner": runner,
                 "planner": args.planner_label,
                 "mode": os.getenv("PLANNER_MODE"),
+                "settings": {
+                    key: os.environ[key]
+                    for key in (
+                        "MEMORY_DIR",
+                        "CORR_DIR",
+                        "RACE_WORKER_MODEL",
+                        "RPENT_CLOUD_CORRECTIONS",
+                        "RPENT_ESCALATION_PLAN",
+                        "RPENT_ESCALATION_CHECKIN",
+                        "RPENT_ESCALATION_ERRORS",
+                        "RPENT_ESCALATION_MAX_SHARE",
+                        "RPENT_ESCALATION_STALL",
+                        "RPENT_ESCALATION_MAX_VETOES",
+                        "RPENT_BASELINE",
+                        "RPENT_ESCALATION_PLAN_FILES",
+                    )
+                    if key in os.environ
+                },
             }
             if Path(runner).name == "run_ecc_rules.sh":
                 policy["rule"] = evaluation_rule(suite, task, seed)
@@ -290,6 +319,7 @@ def main() -> None:
             "only": sorted(only) if only else None,
             "planned": len(jobs),
             "pending": pending,
+            "paper": paper_metrics(rows, len(jobs)),
             "finished": len(rows),
             "success": sum(r["success"] for r in rows),
             "by_suite": {

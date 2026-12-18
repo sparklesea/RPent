@@ -51,6 +51,7 @@ from twin_runtime import (  # noqa: E402
     search_settings,
     start_shared_vla,
     stop_shared_vla,
+    sum_known,
     utc_now,
     validate_memory,
     write_json,
@@ -72,7 +73,6 @@ def run_episode(
     settings: dict[str, Any],
     attempt: int,
 ) -> dict[str, Any]:
-    gpt_plan, checkin, errors = config
     output_dir = (
         run_dir
         / f"{task['task_name']}_s{task['seed']}"
@@ -84,38 +84,18 @@ def run_episode(
             / f"threshold_{settings['success_threshold']}"
             / f"attempt_{attempt}"
         )
-    result_path = output_dir / "result.json"
-    if result_path.exists():
-        row = json.loads(result_path.read_text(encoding="utf-8"))
-        if (
-            row.get("worker_model") != settings["model"]
-            or row.get("seed") != task["seed"]
-            or row.get("routing", settings["routing"]) != settings["routing"]
-        ):
-            raise ValueError(
-                f"Different search settings in {result_path}. Use a separate run directory."
-            )
-        if isinstance(row.get("environment_success"), bool):
-            return row
-
-    result = {
-        **search_episode(RUNNER, output_dir, task, config, memory_dir, gpu, settings),
-        "phase": 2,
-        "worker_model": settings["model"],
-        "routing": settings["routing"],
-        "worker_reasoning_effort": "none",
-        "senior_model": SENIOR_MODEL,
-        "senior_reasoning_effort": "high",
-        "config": {
-            "gpt_plan": gpt_plan,
-            "checkin_K": checkin,
-            "errors_N": errors,
-        },
-        "success_threshold": settings["success_threshold"],
-        "attempt": attempt,
-    }
-    write_json(result_path, result)
-    return result
+    return search_episode(
+        RUNNER,
+        output_dir,
+        task,
+        config,
+        memory_dir,
+        gpu,
+        settings,
+        phase=2,
+        success_threshold=settings["success_threshold"],
+        attempt=attempt,
+    )
 
 
 def run_rung(
@@ -161,7 +141,9 @@ def run_rung(
             "success": config_success,
             "attempts": len(attempt_results),
             "successes": successes,
-            "gpt_calls": sum(result.get("gpt_calls", 0) for result in attempt_results),
+            "gpt_calls": sum_known(attempt_results, "gpt_calls"),
+            "cloud_usd": sum_known(attempt_results, "cloud_usd"),
+            "elapsed_s": sum_known(attempt_results, "elapsed_s"),
             "turns": [result.get("turns") for result in attempt_results],
             "finish_status": [
                 result.get("finish_status") for result in attempt_results
@@ -186,8 +168,10 @@ def run_rung(
         "config": name,
         "solved_in_search": config_success,
         "episodes": sum(item.get("attempts", 1) for item in history),
-        "gpt_calls_in_search": sum(item["gpt_calls"] for item in history),
+        "gpt_calls_in_search": sum_known(history, "gpt_calls"),
         "success_threshold": settings["success_threshold"],
+        "cloud_usd_in_search": sum_known(history, "cloud_usd"),
+        "worker_elapsed_s_in_search": sum_known(history, "elapsed_s"),
         "history": history,
         "written_at": utc_now(),
     }
@@ -231,7 +215,7 @@ def update_status(
                 item.get("successes", 1 if item.get("success") else 0)
                 for item in episodes
             ),
-            "gpt_call_count": sum(rule.get("gpt_calls_in_search", 0) for rule in rules),
+            "gpt_call_count": sum_known(rules, "gpt_calls_in_search"),
             "updated_at": utc_now(),
         },
     )
@@ -356,9 +340,9 @@ def main(*, default_model: str = WORKER_MODEL) -> int:
                 bool(rule.get("solved_in_search")) for rule in rules
             ),
             "episodes": sum(rule.get("episodes", 0) for rule in rules),
-            "gpt_calls_in_search": sum(
-                rule.get("gpt_calls_in_search", 0) for rule in rules
-            ),
+            "gpt_calls_in_search": sum_known(rules, "gpt_calls_in_search"),
+            "cloud_usd": sum_known(rules, "cloud_usd_in_search"),
+            "worker_elapsed_s": sum_known(rules, "worker_elapsed_s_in_search"),
             "chosen_config_counts": dict(sorted(chosen_counts.items())),
             "finished_at": utc_now(),
         },

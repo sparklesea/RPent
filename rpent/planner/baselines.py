@@ -87,8 +87,7 @@ from rpent.planner.model_io import reply_text as reply_text
 from rpent.planner.model_io import with_note as with_note
 from rpent.planner.tool_results import result_error as result_error
 
-#: The methods ``RPENT_BASELINE`` selects (``hsp_plan_sens``: HSP-Plan's pre-registered sensitivity variant).
-BASELINES = ("hsp_plan", "brace", "hsp_plan_sens", "cope", "routellm")
+BASELINES = ("hsp_plan", "brace", "cope", "routellm")
 #: Images of one observation that :func:`latest_images` returns (agentview, navview, wrist).
 OBSERVATION_IMAGES = 3
 #: The corpus file tools a planner call may use (``rpent/memory/tools.py``; read-only there).
@@ -515,12 +514,6 @@ def baseline_model(
         "corpus_path": rb.corpus_path,
         "senior_max_images": senior_max_images,
     }
-    if name == "hsp_plan_sens":
-        from rpent.planner.hsp_plan import HspPlanSensModel
-
-        return HspPlanSensModel(
-            worker, senior, templates=rb.HSP_TEMPLATES, domain=rb.hsp_domain(), **common
-        )
     if name == "hsp_plan":
         from rpent.planner.hsp_plan import HspPlanModel
 

@@ -72,7 +72,6 @@ def episode_env(
     timeout = s1["session_timeout_s_by_split"].get(job.split, s1["session_timeout_s"])
     env = runner.launch_env(cfg, endpoint, n, parent)
     env.update(
-        ECC_RC_CHECKIN=str(cfg["senior"]["checkin"]),
         ECC_RC_SESSIONS=str(s1["sessions"]),
         ECC_RC_ATTEMPTS=str(s1["attempts_per_session"]),
         ECC_RC_SESSION_TIMEOUT_S=str(int(timeout)),
@@ -872,7 +871,7 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
 def cmd_run(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     if not args.go:
         return print_plan(cfg, args)
-    runner.require_runtime(cfg, "endpoints", "paths.cloud_corpus")
+    runner.require_runtime(cfg, "endpoints", "paths.cloud_corpus", senior=False)
     layout = runner.run_layout(cfg, args)
     tasks, all_tasks = runner.select_tasks(cfg, args, "stage1")
     fresh = make_manifest(cfg, layout.root.name, tasks)

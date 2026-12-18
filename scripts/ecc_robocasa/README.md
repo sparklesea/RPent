@@ -42,7 +42,9 @@ python "$d/final_test.py" example-config >> "$ECC_RC_CONFIG"
   directory containing `global/`. Set `torch_cuda_arch_list` for your GPU.
 - Put `WORKER_API_KEY`, `SENIOR_BASE_URL` and `SENIOR_API_KEY` in the private
   shell file named by `credentials.file`. Set `worker.base_url` in the TOML.
-  The launcher sources that file even during worker-only exploration.
+  Stage 1 and Qwen-only runs need just the worker key and URL. GPT-only
+  runs need only the senior key and URL. Put any `SYS_VLA_*` options and
+  `SYS_COUNTER_FIX` in `[episode.env]` to include them in the run configuration.
 - Set `stage2.s1_product` and `final_test.products.s1` to the same
   `<runs_dir>/s1_full/product`. Set `final_test.products.s2` to
   `<runs_dir>/s2_full/product`.
@@ -95,6 +97,28 @@ Scoring also works on partial runs. Before
 reporting results, check that `episodes_final == episodes_total` and inspect
 each arm's `invalid`, `evidence_mismatch` and `scored` counts.
 
+The `paper` section reports successful-episode averages for Table II and
+all-episode averages for Table III. The cost columns in the operational report
+also include local usage. Use the cloud-only amounts in `paper` for comparison.
+
+## Fast mode
+
+To reuse the same search product, add the following arm to the TOML, put
+`"fast"` in `final_test.run_arms` and choose a new run ID. Set the model ID
+to your Qwen3.6-35B-A3B-NVFP4 deployment on the worker endpoint.
+
+```toml
+[final_test.arms.fast]
+planner = "hybrid"
+memory = "s1"
+rule = "s2"
+fast_mode = true
+fast_worker_model = "openai-chat:qwen3.6-35b-a3b"
+```
+
+The worker follows the selected rule even when only the last rung succeeded.
+Six valid failures select GPT-6 alone. Resolve blocked searches before running.
+
 ## Compare methods
 
 Set `final_test.run_arms` to the names to evaluate together. Every selected
@@ -111,6 +135,8 @@ commented `gpt6_only` example. Additional arms use the same TOML format.
 
 For RouteLLM, use [routellm_calibrate.py](routellm_calibrate.py) with
 `contexts`, `score` and `summary` on the Stage 2 run. Select the threshold
-before evaluation. The JSON spec needs `decision` set to `llm_router_v1`,
+before evaluation. Sampling uses the final valid attempt of each Stage 2
+episode. Rebuild old samples and scores together.
+The JSON spec needs `decision` set to `llm_router_v1`,
 the calibrated integer `tau` and the `prompt_sha256` returned by
 `rpent.planner.routellm.router_template_sha256()`.

@@ -106,6 +106,10 @@ def test_rebuilt_inputs_are_the_live_routers(tmp_path, monkeypatch):
 def _episode(root, task, rung, seed, *, assistant_turns, requests):
     try_dir = root / "tasks" / task / rung / "try1"
     try_dir.mkdir(parents=True)
+    (root / "manifest.json").write_text(json.dumps({"stage": "s2", "seed": seed}))
+    (try_dir.parent / "episode.json").write_text(
+        json.dumps({"task": task, "seed": seed, "final_try": 1, "final_class": "valid"})
+    )
     messages = [{"role": "user", "content": "start"}]
     for k in range(assistant_turns):
         messages.append(
@@ -148,7 +152,12 @@ def _episode(root, task, rung, seed, *, assistant_turns, requests):
 
 def test_contexts_sample_non_test_seeds_and_count_requests(tmp_path):
     run = tmp_path / "s2full_high"
-    _episode(run, "OpenDrawer", "r1", 11, assistant_turns=4, requests=4)
+    first = _episode(run, "OpenDrawer", "r1", 11, assistant_turns=4, requests=4)
+    import shutil
+
+    shutil.copytree(first, first.parent / "try2")
+    record = first.parent / "episode.json"
+    record.write_text(json.dumps(dict(json.loads(record.read_text()), final_try=2)))
     _episode(run, "OpenDrawer", "r2", 11, assistant_turns=0, requests=30)  # timed out
     _episode(run, "CloseFridge", "r1", 11, assistant_turns=3, requests=5)
     out = tmp_path / "contexts.jsonl"
@@ -170,6 +179,18 @@ def test_contexts_sample_non_test_seeds_and_count_requests(tmp_path):
     )
     sampled = [json.loads(line) for line in out.read_text().splitlines()]
     meta = json.loads((tmp_path / "contexts.jsonl.meta.json").read_text())
+    assert all(
+        "/try2/" in s["episode"]
+        for s in sampled
+        if s["task"] == "OpenDrawer" and "/r1/" in s["episode"]
+    )
+    cached = dict(
+        sampled[0], prompt_sha256=routellm.router_template_sha256(), model="worker"
+    )
+    assert CAL.checked_scores(sampled, [cached], "worker")
+    for change in ({"model": "old"}, {"turn": 99}, {"message_sha256": "stale"}):
+        with pytest.raises(ValueError, match="stale"):
+            CAL.checked_scores(sampled, [dict(cached, **change)], "worker")
     assert len(sampled) == 4 and {s["request"] for s in sampled} <= {2, 3, 4}
     assert {s["episode"].split("/")[1] for s in sampled} == {
         "OpenDrawer",

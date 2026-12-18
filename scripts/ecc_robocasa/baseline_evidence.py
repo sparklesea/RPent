@@ -72,7 +72,7 @@ from rpent.planner.tool_results import result_object, transcript_value
 from scripts.ecc_robocasa.common import read_rows as read_rows
 
 #: The final test's planner names of the baseline arms.
-BASELINE_PLANNERS = ("hsp_plan", "hsp_plan_sens", "brace", "cope", "routellm")
+BASELINE_PLANNERS = ("hsp_plan", "brace", "cope", "routellm")
 #: The launcher switch of a baseline arm.
 SWITCH = "ECC_RC_BASELINE"
 #: The images a senior request keeps (``hybrid_cell.sh`` exports
@@ -90,14 +90,12 @@ ESCALATION_ROWS = (
 #: Senior reasons of each method.
 SENIOR_REASONS = {
     "hsp_plan": ("hsp_plan", "hsp_revise", "hsp_replan"),
-    "hsp_plan_sens": ("hsp_plan", "hsp_revise", "hsp_replan"),
     "brace": ("brace_full", "brace_partial"),
     "routellm": ("routed",),
 }
 #: Worker reasons of each method (None: an executed action).
 WORKER_REASONS = {
     "hsp_plan": (None, "hsp_observe", "hsp_report", "hsp_noaction", "hsp_giveup"),
-    "hsp_plan_sens": (None, "hsp_observe", "hsp_report", "hsp_noaction", "hsp_giveup"),
     "brace": (None, "brace_observe", "brace_giveup"),
     "routellm": ("routed",),
 }
@@ -143,14 +141,10 @@ def method_config(
     if (router_spec_sha256, router_decision) != (None, None) and name != "routellm":
         raise ValueError("a router specification applies to RouteLLM arms only")
 
-    if name in ("hsp_plan", "hsp_plan_sens"):
+    if name == "hsp_plan":
         from rpent.planner import hsp_plan
 
-        params = (
-            hsp_plan.HspParams()
-            if name == "hsp_plan"
-            else hsp_plan.HspParams.sensitivity()
-        )
+        params = hsp_plan.HspParams()
         return {
             "params": params.config(),
             "domain_sha256": hashlib.sha256(
@@ -289,6 +283,32 @@ def config_problems(config: Mapping[str, Any], want: Mapping[str, Any]) -> list[
     ]
 
 
+def read_evidence(
+    path: Path, want: Mapping[str, Any], require_config_row: bool, result_valid: bool
+):
+    problems: list[str] = []
+    evidence: dict[str, Any] = {"log": path.is_file(), "config_row": None}
+    if not path.is_file():
+        if result_valid:
+            problems.append(
+                "no escalation.jsonl although the episode has a valid result"
+            )
+        return [], evidence, problems
+    rows, bad = read_rows(path)
+    if bad:
+        evidence["unparsable_lines"] = bad
+    configs = [r["config"] for r in rows if isinstance(r.get("config"), dict)]
+    if configs:
+        evidence["config_row"] = configs[0]
+        for config in configs:
+            problems.extend(config_problems(config, want))
+        if len(configs) > 1:
+            problems.append(f"{len(configs)} config rows (one wrapper per episode)")
+    elif require_config_row:
+        problems.append("escalation.jsonl has no config row")
+    return rows, evidence, problems
+
+
 def _empty_counts(name: str) -> dict[str, Any]:
     return {
         "requests": 0,
@@ -334,31 +354,16 @@ def check(
             else gate_max_retries,
         )
     counts = _empty_counts(name)
-    problems: list[str] = []
-    evidence: dict[str, Any] = {"log": path.is_file(), "config_row": None}
-    if not path.is_file():
-        if result_valid:
-            problems.append(
-                "no escalation.jsonl although the episode has a valid result"
-            )
+    rows, evidence, problems = read_evidence(
+        path, want, require_config_row, result_valid
+    )
+    if not evidence["log"]:
         return {
             "ok": not problems,
             "problems": problems,
             "evidence": evidence,
             "counts": counts,
         }
-    rows, bad = read_rows(path)
-    if bad:
-        evidence["unparsable_lines"] = bad
-    configs = [r["config"] for r in rows if isinstance(r.get("config"), dict)]
-    if configs:
-        evidence["config_row"] = configs[0]
-        for config in configs:
-            problems.extend(config_problems(config, want))
-        if len(configs) > 1:
-            problems.append(f"{len(configs)} config rows (one wrapper per episode)")
-    elif require_config_row:
-        problems.append("escalation.jsonl has no config row")
     roles = (
         ("worker", "senior", "router") if name == "routellm" else ("worker", "senior")
     )
@@ -408,7 +413,7 @@ def check(
         (r["request"] for r in calls if isinstance(r.get("request"), int)), default=0
     )
     counts["baseline"]["timed_out"] = bool(timed_out)
-    if name in ("hsp_plan", "hsp_plan_sens"):
+    if name == "hsp_plan":
         problems.extend(_replay_hsp(rows, want, counts["baseline"], done_at))
     elif name == "brace":
         problems.extend(_replay_brace(rows, want, counts["baseline"]))

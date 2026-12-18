@@ -107,9 +107,7 @@ def stage2_config(cfg: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("stage2.launcher must name the cell launcher")
     accept = merged.pop("successes_to_accept", 1)
     if type(accept) is not int or accept != 1:
-        raise ValueError(
-            "Stage 2 stops at the first valid success. For multiple successes use revision 0780c23."
-        )
+        raise ValueError("Stage 2 stops at the first valid success.")
     return cfg
 
 
@@ -991,7 +989,7 @@ def load_stage(
     manifest = runner.read_manifest(layout, "s2")
     made = int((manifest.get("budget") or {}).get("successes_to_accept", 1))
     if made != 1:
-        raise SystemExit("Use revision 0780c23 to resume a multi-success run")
+        raise SystemExit("Cannot resume a multi-success run with first-success search")
     tasks = [(t["split"], t["task"]) for t in manifest["tasks"]]
     product = dict(manifest["s1_product"])
     if (

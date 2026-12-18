@@ -30,7 +30,6 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.ecc_robotwin.evaluation import (
-    LOCAL_URL,
     WORKER,
     evaluate,
     parse_args,
@@ -42,7 +41,7 @@ RUNNER = Path(__file__).resolve().parent / "run_eval_qwen.sh"
 
 def main(*, default_model: str = WORKER, memory_profile: str = "local") -> int:
     parser = parser_for(solo=True)
-    parser.add_argument("--base-url", default=LOCAL_URL)
+    parser.add_argument("--base-url", default=os.getenv("INFINI_BASE_URL"))
     parser.add_argument(
         "--model", default=os.getenv("RACE_WORKER_MODEL", default_model)
     )

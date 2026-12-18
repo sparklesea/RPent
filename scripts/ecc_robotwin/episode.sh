@@ -66,20 +66,10 @@ run_episode() {
     command_args=("$RPENT_BIN")
   fi
   if [ -n "${VLA_ENDPOINT:-}" ]; then
-    VLA_ARGS=(
-  \
-    --vla-endpoint "$VLA_ENDPOINT"
-  \
-    --env-cuda-device "$GPU"
-    )
+    VLA_ARGS=(--vla-endpoint "$VLA_ENDPOINT" --env-cuda-device "$GPU")
   else
     : "${LINGBOT_MODEL_PATH:?}"
-    VLA_ARGS=(
-  \
-    --vla-model-path "$LINGBOT_MODEL_PATH"
-  \
-    --cuda-device "$GPU"
-    )
+    VLA_ARGS=(--vla-model-path "$LINGBOT_MODEL_PATH" --cuda-device "$GPU")
   fi
 
   mkdir -p "$OUTPUT_DIR"

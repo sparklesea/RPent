@@ -26,7 +26,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from scripts.ecc_robocasa.common import read_rows as read_rows
+from scripts.ecc_robocasa.baseline_evidence import read_evidence
 
 QG4 = "qg4"
 SELECT = "select"
@@ -675,7 +675,6 @@ def check(
 ) -> dict[str, Any]:
     """Check a COPE launch's ``escalation.jsonl`` (see the module docstring)."""
     spec = want["spec"]
-    problems: list[str] = []
     counts: dict[str, Any] = {
         "requests": 0,
         "worker_calls": 0,
@@ -690,33 +689,16 @@ def check(
         "gate_errors": 0,
         "baseline": {"name": "cope"},
     }
-    evidence: dict[str, Any] = {"log": path.is_file(), "config_row": None}
-    if not path.is_file():
-        if result_valid:
-            problems.append(
-                "no escalation.jsonl although the episode has a valid result"
-            )
+    rows, evidence, problems = read_evidence(
+        path, want, require_config_row, result_valid
+    )
+    if not evidence["log"]:
         return {
             "ok": not problems,
             "problems": problems,
             "evidence": evidence,
             "counts": counts,
         }
-    rows, bad = read_rows(path)
-    if bad:
-        evidence["unparsable_lines"] = bad
-    configs = [r["config"] for r in rows if isinstance(r.get("config"), dict)]
-    for config in configs:
-        problems.extend(
-            f"config row {key}={config.get(key)!r}, expected {value!r}"
-            for key, value in want.items()
-            if config.get(key) != value
-        )
-    if len(configs) > 1:
-        problems.append(f"{len(configs)} config rows (one wrapper per episode)")
-    evidence["config_row"] = configs[0] if configs else None
-    if not configs and require_config_row:
-        problems.append("escalation.jsonl has no config row")
     steps: dict[Any, list[Mapping[str, Any]]] = {}
     calls: dict[tuple[Any, str], list[Mapping[str, Any]]] = {}
     for row in rows:

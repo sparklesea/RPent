@@ -22,6 +22,7 @@ artifacts back into the memory directory.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -29,7 +30,6 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.ecc_robotwin.evaluation import (
-    CLOUD_URL,
     SENIOR,
     evaluate,
     parse_args,
@@ -41,7 +41,7 @@ RUNNER = Path(__file__).resolve().parent / "run_eval_gpt.sh"
 
 def main() -> int:
     parser = parser_for(solo=True)
-    parser.add_argument("--base-url", default=CLOUD_URL)
+    parser.add_argument("--base-url", default=os.getenv("RPENT_BASE_URL"))
     args = parse_args(parser)
     return evaluate(
         args,

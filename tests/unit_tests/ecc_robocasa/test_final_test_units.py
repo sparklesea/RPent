@@ -177,7 +177,24 @@ def test_arm_summary_counts_gpt6_calls_errors_and_cost():
         ),
         {**_record("A", "T3", 1, False), "valid": False, "usd_all_tries": 0.5},
     ]
+    records[0]["episode"]["elapsed_s"] = 100
+    records[1]["episode"]["elapsed_s"] = 500
+    paper = FT.arm_summary(records[:2], "A")["paper"]
+    assert paper["success_pct"] == 50
+    assert paper["table_ii"] == {
+        "episodes": 1,
+        "gpt_calls": 3,
+        "gpt_cost_usd": 1,
+        "elapsed_s": 100,
+    }
+    assert paper["table_iii"] == {
+        "episodes": 2,
+        "gpt_calls": 4.5,
+        "gpt_cost_usd": 1.5,
+        "elapsed_s": 300,
+    }
     s = FT.arm_summary(records, "A")
+    assert s["paper"]["success_pct"] is None
     assert (s["scored"], s["successes"], s["invalid"]) == (2, 1, 1)
     assert s["gpt6_calls_per_episode"] == pytest.approx(4.5)
     assert s["gpt6_calls_per_episode_by_reason"] == {

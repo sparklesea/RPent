@@ -112,8 +112,11 @@ class HttpRpcClient(RpcClient):
             "session_id": self._session_id,
         }
         body = json.dumps(payload, cls=_NumpyEncoder).encode("utf-8")
+        timeout = timeout_s if timeout_s is not None else DEFAULT_TIMEOUT_S
+        return check_response(self._post(method, body, timeout), method)
+
+    def _post(self, method: str, body: bytes, request_timeout: float) -> dict:
         url = f"{self._base_url}/call"
-        request_timeout = timeout_s if timeout_s is not None else DEFAULT_TIMEOUT_S
 
         req = urllib.request.Request(
             url,
@@ -137,7 +140,7 @@ class HttpRpcClient(RpcClient):
         except json.JSONDecodeError as exc:
             raise RpcError(method, f"invalid JSON response: {exc}") from exc
 
-        return check_response(response, method)
+        return response
 
 
 # ---------------------------------------------------------------------------
@@ -177,31 +180,42 @@ class _HttpRpcHandler(BaseHTTPRequestHandler):
 
         content_length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(content_length) if content_length > 0 else b""
+        self._write_response(self._handle_body(body))
+
+    def _handle_body(self, body: bytes) -> dict:
         try:
             request = json.loads(body)
             method = request["method"]
             args = tuple(_from_json(v) for v in request.get("args", []))
             kwargs = {k: _from_json(v) for k, v in request.get("kwargs", {}).items()}
             session_id = request.get("session_id")
-            if session_id is None:
-                result = self.server.dispatch(method, args, kwargs)
-            else:
-                result = self.server.dispatch(  # type: ignore[attr-defined]
-                    method, args, kwargs, session_id=session_id
-                )
-            response: dict = {"ok": True, "result": result}
+            result = self._dispatch(method, args, kwargs, session_id)
+            return {"ok": True, "result": result}
         except Exception as exc:
-            response = make_error_response(exc)
+            return make_error_response(exc)
 
+    def _dispatch(
+        self, method: str, args: tuple, kwargs: dict, session_id: str | None
+    ) -> Any:
+        if session_id is None:
+            return self.server.dispatch(method, args, kwargs)
+        return self.server.dispatch(method, args, kwargs, session_id=session_id)
+
+    def _write_response(self, response: dict) -> None:
         # Always 200; failures are described inside the body via ok=False.
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
+        self._write_payload(json.dumps(response, cls=_NumpyEncoder).encode("utf-8"))
+
+    def _write_payload(self, payload: bytes) -> str | None:
         try:
-            self.wfile.write(json.dumps(response, cls=_NumpyEncoder).encode("utf-8"))
+            self.wfile.write(payload)
         except (BrokenPipeError, ConnectionResetError) as exc:
             # Client went away mid-response — log for visibility and move on.
             logger.debug("rpc http write failed: %s", exc)
+            return str(exc)
+        return None
 
 
 class HttpRpcServer(ThreadingHTTPServer):

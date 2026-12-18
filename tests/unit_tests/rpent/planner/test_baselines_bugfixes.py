@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Regression tests for audited HSP-Plan / BRACE bugfixes and hsp_plan_sens wiring."""
+"""Regression tests for audited HSP-Plan / BRACE bugfixes."""
 
 from __future__ import annotations
 
@@ -24,7 +24,6 @@ from pydantic_ai.models import Model
 from rpent.planner.baselines import Observation, result_error
 from rpent.planner.brace import BraceModel, StructuredOutput
 from rpent.planner.hsp_plan import HspPlanModel
-from scripts.ecc_robocasa import baseline_evidence as BE
 
 
 class _DummyModel(Model):
@@ -134,10 +133,3 @@ def test_brace_detects_nested_toolkit_error_and_multiline_patches():
     assert len(parsed.plan_patches) == 2
     assert "back up 10 cm" in parsed.plan_patches[0]
     assert "re-approach handle from center" in parsed.plan_patches[1]
-
-
-def test_hsp_plan_sens_supported_in_baseline_evidence():
-    assert "hsp_plan_sens" in BE.BASELINE_PLANNERS
-    cfg = BE.method_config("hsp_plan_sens")
-    assert cfg["params"]["finish_as_report"] is True
-    assert cfg["params"]["keep_corpus_reads"] is True

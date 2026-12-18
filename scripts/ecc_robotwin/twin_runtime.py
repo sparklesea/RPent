@@ -26,12 +26,17 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+from scripts.race_metrics import cloud_usage  # noqa: E402
+from scripts.race_metrics import senior_calls as senior_calls  # noqa: E402
+from scripts.race_metrics import sum_known as sum_known  # noqa: E402
+
 EVALUATION_PATH = ROOT / "robots" / "robotwin" / "eval" / "demo_randomized.json"
 SHARED_VLA_RUNNER = Path(__file__).resolve().parent / "run_shared_vla.sh"
 
@@ -203,25 +208,9 @@ def environment_result(output_dir: Path) -> dict[str, Any]:
     }
 
 
-def log_rows(path: Path) -> list[dict[str, Any]]:
-    rows = []
-    if path.is_file():
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                try:
-                    rows.append(json.loads(line))
-                except json.JSONDecodeError:
-                    # The watchdog can interrupt the final write.
-                    continue
-    return rows
-
-
-def parse_episode(output_dir: Path) -> dict[str, Any]:
-    senior = Counter(
-        str(row.get("reason") or "unknown")
-        for row in log_rows(output_dir / "escalation.jsonl")
-        if row.get("role") == "senior"
-    )
+def parse_episode(output_dir: Path, mode: str = "escalation") -> dict[str, Any]:
+    log = output_dir / "escalation.jsonl"
+    transcript = {}
     turns = None
     finish_status = None
     transcripts = sorted(output_dir.glob("transcript_*.json"))
@@ -235,8 +224,8 @@ def parse_episode(output_dir: Path) -> dict[str, Any]:
 
     return {
         **environment_result(output_dir),
-        "gpt_calls": sum(senior.values()),
-        "senior_reason_counts": dict(senior),
+        **cloud_usage(transcript.get("stats") or {}, log, mode),
+        "episode_elapsed_s": transcript.get("elapsed_s"),
         "turns": turns,
         "finish_status": finish_status,
     }
@@ -273,7 +262,8 @@ def launch_episode(
         output_dir.rename(archive / f"{output_dir.name}-{time.time_ns()}")
     output_dir.mkdir(parents=True, exist_ok=True)
     timeout = settings["subprocess_timeout_s"]
-    budget = settings.get("planner_timeout_s", settings["timeout_s"])
+    budget = settings.get("planner_timeout_s") or settings["timeout_s"]
+    tool_budget = settings.get("tool_timeout_s", budget)
     env = {
         **os.environ,
         "TASK_NAME": task["task_name"],
@@ -284,7 +274,7 @@ def launch_episode(
         "ROBOTWIN_ASSETS_PATH": str(Path(settings["assets_path"]).resolve()),
         "LINGBOT_MODEL_PATH": str(Path(settings["model_path"]).resolve()),
         "SESSION_TIMEOUT_S": str(budget),
-        "TOOL_TIMEOUT_S": str(budget),
+        "TOOL_TIMEOUT_S": str(tool_budget),
         "MAX_TURNS": str(settings["max_turns"]),
         "MAX_EPISODE_STEPS": str(settings["max_episode_steps"]),
         **extra,
@@ -321,12 +311,19 @@ def launch_episode(
         "task_language": task["task_language"],
         "gpu": gpu,
         "planner_timeout_s": budget,
-        "tool_timeout_s": budget,
+        "tool_timeout_s": tool_budget,
         "exit_code": code,
         "subprocess_timeout": timed_out,
         "elapsed_s": round(time.monotonic() - started, 1),
         "finished_at": utc_now(),
-        **parse_episode(output_dir),
+        **parse_episode(
+            output_dir,
+            "escalation"
+            if "INFINI_BASE_URL" in extra and "RPENT_BASE_URL" in extra
+            else "gpt"
+            if "RPENT_BASE_URL" in extra
+            else "qwen",
+        ),
     }
 
 
@@ -350,8 +347,8 @@ def parse_search_args(
     parser.add_argument("--subprocess-timeout-s", type=int, default=1200)
     parser.add_argument("--max-turns", type=int, default=100)
     parser.add_argument("--max-episode-steps", type=int, default=10000)
-    parser.add_argument("--worker-base-url", default="https://cloud.infini-ai.com/maas")
-    parser.add_argument("--senior-base-url", default="https://ai.soruxgpt.com")
+    parser.add_argument("--worker-base-url", default=os.getenv("INFINI_BASE_URL"))
+    parser.add_argument("--senior-base-url", default=os.getenv("RPENT_BASE_URL"))
     parser.add_argument("--rpent", default=None)
     if random_search:
         parser.add_argument("--only", default=None, help="comma list of task names")
@@ -375,6 +372,10 @@ def parse_search_args(
         raise RuntimeError(f"RoboTwin assets not found: {args.assets_path}")
     if not Path(args.model_path).is_dir():
         raise RuntimeError(f"LingBot model not found: {args.model_path}")
+    if not args.worker_base_url or not args.senior_base_url:
+        parser.error(
+            "set INFINI_BASE_URL and RPENT_BASE_URL or provide both endpoint flags"
+        )
     if not os.environ.get("INFINI_API_KEY"):
         raise RuntimeError("INFINI_API_KEY is required")
     if not os.environ.get("RPENT_API_KEY"):
@@ -406,6 +407,16 @@ def search_settings(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def config_record(config: tuple[bool, int, int]) -> dict[str, Any]:
+    """Return the rule fields for one configuration tuple."""
+    gpt_plan, checkin, errors = config
+    return {
+        "gpt_plan": gpt_plan,
+        "checkin_K": checkin,
+        "errors_N": errors,
+    }
+
+
 def search_episode(
     runner: Path,
     output_dir: Path,
@@ -414,9 +425,30 @@ def search_episode(
     memory_dir: Path,
     gpu: str,
     settings: dict,
+    *,
+    pricing=None,
+    **metadata,
 ) -> dict:
     plan, k, n = config
-    return launch_episode(
+    path = output_dir / "result.json"
+    expected = {
+        **metadata,
+        "task": task["task_name"],
+        "seed": task["seed"],
+        "worker_model": settings["model"],
+        "routing": settings["routing"],
+        "config": config_record(config),
+        "memory_dir": str(memory_dir.resolve()),
+    }
+    if path.exists():
+        row = json.loads(path.read_text())
+        if any(row.get(key) != value for key, value in expected.items()):
+            raise ValueError(
+                f"Different search settings in {path}. Use a separate run directory."
+            )
+        if isinstance(row.get("environment_success"), bool):
+            return row
+    result = launch_episode(
         runner,
         output_dir,
         task,
@@ -433,3 +465,14 @@ def search_episode(
             "RPENT_ESCALATION_ERRORS": str(n),
         },
     )
+    result.update(
+        expected,
+        worker_reasoning_effort="none",
+        senior_model="openai:gpt-6-astra",
+        senior_reasoning_effort="high",
+        cloud_usd=result["gpt_cost_usd"],
+    )
+    if pricing:
+        result.update(pricing(output_dir))
+    write_json(path, result)
+    return result

@@ -28,6 +28,7 @@ from scripts.ecc import run_escalation_batch80 as batch
 from scripts.ecc_robotwin import (
     evaluation,
     run_collab_eval,
+    run_ecc_stage1,
     run_ecc_stage2,
     run_ecc_stage2_random,
 )
@@ -126,7 +127,12 @@ def offline(tmp_path, monkeypatch):
 echo "$@"
 [ -n "$SUCCESS" ] || exit 1
 echo '{"steps":[{"result":{"episode_status":{"eval_success":'"$SUCCESS"'}}}]}' > "$OUTPUT_DIR/states.json"
-echo '{"role":"senior"}' > "$OUTPUT_DIR/escalation.jsonl"
+echo '{"role":"senior","input_tokens":1000,"cached_input_tokens":100,"output_tokens":70}' > "$OUTPUT_DIR/escalation.jsonl"
+echo '{"elapsed_s":9.5}' > "$OUTPUT_DIR/transcript_test.json"
+case "$*" in *--explore*)
+  mkdir -p "$OUTPUT_DIR/sessions/session_001"
+  mv "$OUTPUT_DIR/states.json" "$OUTPUT_DIR/sessions/session_001/"
+esac
 """)
     fake.chmod(0o755)
     monkeypatch.setenv("RPENT_REPO_ROOT", str(tmp_path))
@@ -134,6 +140,9 @@ echo '{"role":"senior"}' > "$OUTPUT_DIR/escalation.jsonl"
         monkeypatch.setenv(key, str(fake))
     for key in ("RPENT_API_KEY", "INFINI_API_KEY"):
         monkeypatch.setenv(key, "offline")
+        monkeypatch.setenv(
+            key.replace("API_KEY", "BASE_URL"), "https://offline.invalid"
+        )
     monkeypatch.setenv("RACE_WORKER_MODEL", "openai-chat:qwen3.8-27b")
     monkeypatch.delenv("SUCCESS", raising=False)
     starts = []
@@ -142,7 +151,7 @@ echo '{"role":"senior"}' > "$OUTPUT_DIR/escalation.jsonl"
         starts.append(gpu)
         return None, "offline"
 
-    for module in [evaluation, run_ecc_stage2, run_ecc_stage2_random]:
+    for module in [evaluation, run_ecc_stage1, run_ecc_stage2, run_ecc_stage2_random]:
         monkeypatch.setattr(module, "start_shared_vla", start)
         monkeypatch.setattr(module, "stop_shared_vla", lambda proc: None)
     return (
@@ -234,6 +243,11 @@ def test_search_controls_match_evaluation(search, offline, tmp_path, monkeypatch
     assert run_collab_eval.main() == 0
     summary = json.loads((tmp_path / "test/summary.json").read_text())
     assert summary["avg_gpt_calls_per_success"] == summary["success"] == 1
+    assert summary["paper"]["table_ii"]["gpt_cost_usd"] == pytest.approx(0.0126)
+    assert summary["paper"]["table_ii"]["elapsed_s"] == 9.5
+    assert json.loads((tmp_path / "search/summary.json").read_text())[
+        "cloud_usd"
+    ] == pytest.approx(0.0126)
     monkeypatch.setenv("RPENT_ESCALATION_MAX_SHARE", "0.2")
     with pytest.raises(ValueError, match="routing controls differ"):
         run_collab_eval.main()
@@ -257,3 +271,43 @@ def test_state_without_action_result_and_legacy_steps(tmp_path):
     assert run_collab_eval.parse_episode(tmp_path)["solved"]
     write_json(path, {"steps": [{"state": {"episode_status": None}}]})
     assert run_collab_eval.parse_episode(tmp_path)["environment_success"] is None
+
+
+def test_exploration_retries_only_missing_sessions(offline, tmp_path, monkeypatch):
+    memory, flags, starts = offline
+    root = tmp_path / "exploration"
+    task = load_tasks(0)[0]["task_name"]
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "explore",
+            str(root),
+            str(tmp_path / "corpus"),
+            "--source-memory",
+            memory,
+            "--only",
+            task,
+            *flags,
+        ],
+    )
+    assert run_ecc_stage1.main() == 1
+    assert json.loads((root / "status.json").read_text())["pending_count"] == 1
+    monkeypatch.setenv("SUCCESS", "false")
+    assert run_ecc_stage1.main() == 0
+    assert (
+        json.loads(next(root.glob("*/result.json")).read_text())["environment_success"]
+        is False
+    )
+    assert run_ecc_stage1.main() == 0
+    assert starts == ["0", "0"]
+    assert next((root / ".attempts").glob("*/stdout.log")).exists()
+
+
+def test_libero_refuses_unlabelled_results_and_partial_usage(tmp_path):
+    output = tmp_path / "01_test_task0_seed1"
+    write_json(output / "result.json", {"started": True, "success": True})
+    with pytest.raises(ValueError, match="policy"):
+        batch.run_one(tmp_path, 1, "test", 0, policy={"planner": "cloud"})
+    (output / "escalation.jsonl").write_text('{"role": "senior",')
+    assert batch.outcome(output)["gpt_cost_usd"] is None

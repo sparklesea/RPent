@@ -46,7 +46,7 @@ if TYPE_CHECKING:
 class _ToolOperation:
     cancel_event: threading.Event = field(default_factory=threading.Event)
     done_event: threading.Event = field(default_factory=threading.Event)
-    #: Set by the tool-time watchdog before it requests cancellation.
+    deadline: float | None = None
     timed_out: bool = False
 
 
@@ -190,6 +190,7 @@ class Toolkit:
     #: ``RPENT_TOOL_TIMEOUT_S`` is unset; 0 disables it. Robots whose skills run
     #: longer by design set their own default.
     default_tool_time_limit_s: float = 50.0
+    planner_expired: Callable[[], bool] | None = None
 
     def __init__(
         self,
@@ -309,14 +310,13 @@ class Toolkit:
         failed = False
         time_limit_s = _tool_time_limit_s(self.default_tool_time_limit_s)
         if time_limit_s > 0 and not _is_readonly(handler):
-            threading.Thread(
-                target=self._watch_tool_time,
-                args=(operation, time_limit_s),
-                name=f"tool-time-{name}",
-                daemon=True,
-            ).start()
+            operation.deadline = (
+                time.monotonic() - self._excluded_wait_safe() + time_limit_s
+            )
         try:
+            self.raise_if_cancelled()
             result = handler(**input_dict)
+            self.raise_if_cancelled()
         except TypeError as e:
             result = {
                 "error": f"bad arguments for {name}: {e}",
@@ -412,21 +412,6 @@ class Toolkit:
         """Return optional resource timing for the run transcript."""
         return {}
 
-    def _watch_tool_time(self, operation: _ToolOperation, limit_s: float) -> None:
-        """Cancel ``operation`` once its active time exceeds ``limit_s``.
-
-        Shared-perception queue wait is excluded, like the planner budget. The
-        tool stops at its next safe cancellation boundary (each env step).
-        """
-        started = time.monotonic()
-        wait_started = self._excluded_wait_safe()
-        while not operation.done_event.wait(0.1):
-            waited = self._excluded_wait_safe() - wait_started
-            if time.monotonic() - started - waited >= limit_s:
-                operation.timed_out = True
-                operation.cancel_event.set()
-                return
-
     def _excluded_wait_safe(self) -> float:
         try:
             return float(self.excluded_wait_s())
@@ -446,8 +431,18 @@ class Toolkit:
         """Raise at an environment-defined safe cancellation boundary."""
         with self._operation_lock:
             operation = self._active_operation
-        if operation is not None and operation.cancel_event.is_set():
+        if operation is None:
+            return
+        expired = self.planner_expired
+        if operation.cancel_event.is_set() or (expired is not None and expired()):
             raise ToolCancelled("tool operation interrupted")
+        # A prediction may have just replaced provisional wait with measured queue time.
+        if (
+            operation.deadline is not None
+            and time.monotonic() - self._excluded_wait_safe() >= operation.deadline
+        ):
+            operation.timed_out = True
+            raise ToolCancelled("tool time limit")
 
     def close(self) -> None:
         """Release the robot-side primitives / servers at end of run. Default: no-op."""

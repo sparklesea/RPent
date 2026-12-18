@@ -58,13 +58,15 @@ LONG_CACHED_INPUT_USD_PER_M = 2.0 * GROUP_RATIO
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from twin_runtime import (  # noqa: E402
+    config_record,
     load_tasks,
-    log_rows,
     parse_search_args,
     search_episode,
     search_settings,
+    senior_calls,
     start_shared_vla,
     stop_shared_vla,
+    sum_known,
     utc_now,
     validate_memory,
     write_json,
@@ -75,16 +77,6 @@ def config_name(config: tuple[bool, int, int]) -> str:
     """Return the canonical name used by rules and evaluators."""
     gpt_plan, checkin, errors = config
     return f"{'gptplan' if gpt_plan else 'qwenplan'}_K{checkin}_N{errors}"
-
-
-def config_record(config: tuple[bool, int, int]) -> dict[str, Any]:
-    """Return the rule fields for one configuration tuple."""
-    gpt_plan, checkin, errors = config
-    return {
-        "gpt_plan": gpt_plan,
-        "checkin_K": checkin,
-        "errors_N": errors,
-    }
 
 
 def task_random_seed(random_seed: int, task: dict[str, Any]) -> str:
@@ -133,9 +125,14 @@ def gpt_usage(output_dir: Path) -> dict:
     cached_input_tokens = 0
     output_tokens = 0
     cost = 0.0
-    for record in log_rows(output_dir / "escalation.jsonl"):
-        if record.get("role") != "senior":
-            continue
+    calls, complete = senior_calls(output_dir / "escalation.jsonl")
+    if not complete or any(
+        None
+        in (r.get("input_tokens"), r.get("cached_input_tokens"), r.get("output_tokens"))
+        for r in calls
+    ):
+        return {"provider_cost_usd": None}
+    for record in calls:
         prompt = int(record.get("input_tokens") or 0)
         cached = int(record.get("cached_input_tokens") or 0)
         completion = int(record.get("output_tokens") or 0)
@@ -148,7 +145,7 @@ def gpt_usage(output_dir: Path) -> dict:
         "gpt_input_tokens": input_tokens,
         "gpt_cached_input_tokens": cached_input_tokens,
         "gpt_output_tokens": output_tokens,
-        "gpt_cost_usd": cost,
+        "provider_cost_usd": cost,
     }
 
 
@@ -165,39 +162,23 @@ def run_episode(
     rng_seed: str,
 ) -> dict[str, Any]:
     """Run one configuration for one task, reusing a completed result."""
-    result_path = output_dir / "result.json"
-    if result_path.exists():
-        row = json.loads(result_path.read_text(encoding="utf-8"))
-        if (
-            row.get("worker_model") != settings["model"]
-            or row.get("seed") != task["seed"]
-            or row.get("routing", settings["routing"]) != settings["routing"]
-        ):
-            raise ValueError(
-                f"Different search settings in {result_path}. Use a separate run directory."
-            )
-        if isinstance(row.get("environment_success"), bool):
-            return row
-
-    result = {
-        **search_episode(RUNNER, output_dir, task, config, memory_dir, gpu, settings),
-        "phase": "ecc-stage2-random-search",
-        "worker_model": settings["model"],
-        "routing": settings["routing"],
-        "worker_reasoning_effort": "none",
-        "senior_model": SENIOR_MODEL,
-        "senior_reasoning_effort": "high",
-        "config": config_record(config),
-        "config_name": config_name(config),
-        "sample_position": position,
-        "is_fallback_position": config == FALLBACK_CONFIG,
-        "random_seed": settings["random_seed"],
-        "task_random_seed": rng_seed,
-        "search_order": search_order,
-        **gpt_usage(output_dir),
-    }
-    write_json(result_path, result)
-    return result
+    return search_episode(
+        RUNNER,
+        output_dir,
+        task,
+        config,
+        memory_dir,
+        gpu,
+        settings,
+        phase="ecc-stage2-random-search",
+        config_name=config_name(config),
+        sample_position=position,
+        is_fallback_position=config == FALLBACK_CONFIG,
+        random_seed=settings["random_seed"],
+        task_random_seed=rng_seed,
+        search_order=search_order,
+        pricing=gpt_usage,
+    )
 
 
 def rule_matches(existing: dict[str, Any], settings: dict[str, Any]) -> bool:
@@ -265,13 +246,14 @@ def search_task(
                 "fallback": config == FALLBACK_CONFIG,
                 "output_dir": str(output_dir),
                 "success": bool(result.get("solved")),
-                "gpt_calls": int(result.get("gpt_calls") or 0),
+                "gpt_calls": result.get("gpt_calls"),
                 "gpt_input_tokens": int(result.get("gpt_input_tokens") or 0),
                 "gpt_cached_input_tokens": int(
                     result.get("gpt_cached_input_tokens") or 0
                 ),
                 "gpt_output_tokens": int(result.get("gpt_output_tokens") or 0),
-                "gpt_cost_usd": float(result.get("gpt_cost_usd") or 0.0),
+                "provider_cost_usd": result.get("provider_cost_usd"),
+                "cloud_usd": result.get("cloud_usd"),
                 "elapsed_s": float(result.get("elapsed_s") or 0.0),
                 "subprocess_timeout": bool(result.get("subprocess_timeout")),
                 "turns": result.get("turns"),
@@ -309,10 +291,11 @@ def search_task(
         "success_config": success["config"] if success else None,
         "success_position": success["sample_position"] if success else None,
         "episodes": len(history),
-        "gpt_calls_in_search": sum(item["gpt_calls"] for item in history),
-        "gpt_cost_usd_in_search": sum(item["gpt_cost_usd"] for item in history),
+        "gpt_calls_in_search": sum_known(history, "gpt_calls"),
+        "provider_cost_usd_in_search": sum_known(history, "provider_cost_usd"),
         "worker_elapsed_s_in_search": sum(item["elapsed_s"] for item in history),
         "success_threshold": 1,
+        "cloud_usd_in_search": sum_known(history, "cloud_usd"),
         "history": history,
         "written_at": utc_now(),
     }
@@ -366,12 +349,8 @@ def update_status(
             "successful_episode_count": sum(
                 bool(item.get("success")) for item in history
             ),
-            "gpt_call_count": sum(
-                int(rule.get("gpt_calls_in_search") or 0) for rule in rules
-            ),
-            "gpt_cost_usd": sum(
-                float(rule.get("gpt_cost_usd_in_search") or 0.0) for rule in rules
-            ),
+            "gpt_call_count": sum_known(rules, "gpt_calls_in_search"),
+            "provider_cost_usd": sum_known(rules, "provider_cost_usd_in_search"),
             "worker_elapsed_s": sum(
                 float(rule.get("worker_elapsed_s_in_search") or 0.0) for rule in rules
             ),
@@ -399,7 +378,7 @@ def update_summary(
         chosen_counts[rule["config"]] = chosen_counts.get(rule["config"], 0) + 1
     task_count = len(rules)
     episode_count = sum(len(rule.get("history", [])) for rule in rules)
-    total_cost = sum(float(rule.get("gpt_cost_usd_in_search") or 0.0) for rule in rules)
+    total_cost = sum_known(rules, "provider_cost_usd_in_search")
     total_elapsed = sum(
         float(rule.get("worker_elapsed_s_in_search") or 0.0) for rule in rules
     )
@@ -414,13 +393,11 @@ def update_summary(
             "average_configs_per_task": episode_count / task_count
             if task_count
             else 0.0,
-            "gpt_calls_in_search": sum(
-                int(rule.get("gpt_calls_in_search") or 0) for rule in rules
-            ),
-            "gpt_cost_usd": total_cost,
-            "average_gpt_cost_usd_per_task": total_cost / task_count
-            if task_count
-            else 0.0,
+            "gpt_calls_in_search": sum_known(rules, "gpt_calls_in_search"),
+            "provider_cost_usd": total_cost,
+            "average_provider_cost_usd_per_task": total_cost / task_count
+            if task_count and total_cost is not None
+            else None,
             "worker_elapsed_s": total_elapsed,
             "average_worker_elapsed_s_per_task": total_elapsed / task_count
             if task_count
@@ -431,13 +408,14 @@ def update_summary(
             "fallback_failure_count": sum(
                 bool(rule.get("fallback_failed")) for rule in rules
             ),
+            "cloud_usd": sum_known(rules, "cloud_usd_in_search"),
             "chosen_config_counts": dict(sorted(chosen_counts.items())),
             "algorithm": "random5_plus_fallback",
             "random_seed": settings["random_seed"],
             "sampled_config_count": RANDOM_CONFIG_COUNT,
             "fallback_config": config_name(FALLBACK_CONFIG),
             "config_space": [config_name(config) for config in CONFIGS],
-            "gpt_pricing_usd_per_million": {
+            "provider_pricing_usd_per_million": {
                 "input": INPUT_USD_PER_M,
                 "cached_input": CACHED_INPUT_USD_PER_M,
                 "cache_write": CACHE_WRITE_USD_PER_M,
@@ -461,8 +439,8 @@ def runner_row(finished: int, total: int, rule: dict[str, Any]) -> dict[str, Any
         "config": rule["config"],
         "solved_in_search": bool(rule.get("solved_in_search")),
         "episodes": int(rule.get("episodes") or 0),
-        "gpt_calls": int(rule.get("gpt_calls_in_search") or 0),
-        "gpt_cost_usd": float(rule.get("gpt_cost_usd_in_search") or 0.0),
+        "gpt_calls": rule.get("gpt_calls_in_search"),
+        "provider_cost_usd": rule.get("provider_cost_usd_in_search"),
         "worker_elapsed_s": float(rule.get("worker_elapsed_s_in_search") or 0.0),
         "fallback_attempted": bool(rule.get("fallback_attempted")),
         "fallback_failed": bool(rule.get("fallback_failed")),
@@ -665,8 +643,8 @@ def main(*, default_model: str = WORKER_MODEL) -> int:
                                 "solved_in_search": rule["solved_in_search"],
                                 "episodes": rule["episodes"],
                                 "gpt_calls": rule["gpt_calls_in_search"],
-                                "gpt_cost_usd": round(
-                                    rule["gpt_cost_usd_in_search"], 4
+                                "provider_cost_usd": rule.get(
+                                    "provider_cost_usd_in_search"
                                 ),
                                 "fallback_attempted": rule["fallback_attempted"],
                                 "fallback_failed": rule["fallback_failed"],

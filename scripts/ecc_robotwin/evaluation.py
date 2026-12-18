@@ -26,6 +26,8 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Callable
 
+from scripts.race_metrics import paper_metrics, sum_known
+
 from .twin_runtime import (
     ROOT,
     evaluation_dir,
@@ -40,8 +42,6 @@ from .twin_runtime import (
 
 WORKER = "openai-chat:qwen3.6-27b"
 SENIOR = "openai:gpt-6-astra"
-LOCAL_URL = "https://cloud.infini-ai.com/maas"
-CLOUD_URL = "https://ai.soruxgpt.com"
 EXPLORATION = ROOT / "runs" / "robotwin-ecc-stage1"
 DEFAULT_MODEL = EXPLORATION / "models" / "LingBot-VLA-RoboTwin-EEF-ckpt1500"
 DEFAULT_MEMORY = ROOT / "runs" / "robotwin-ecc-stage2-gpt-memory" / "memory"
@@ -75,9 +75,11 @@ def parser_for(
             parser.add_argument(
                 "--gpt-memory-source", type=Path, default=ROOT / "memory" / "robotwin"
             )
-        parser.add_argument("--worker-base-url", default=LOCAL_URL)
+        parser.add_argument("--worker-base-url", default=os.getenv("INFINI_BASE_URL"))
         parser.add_argument(
-            f"--{cloud_flag}-base-url", dest="senior_base_url", default=CLOUD_URL
+            f"--{cloud_flag}-base-url",
+            dest="senior_base_url",
+            default=os.getenv("RPENT_BASE_URL"),
         )
     parser.add_argument(
         "--assets-path",
@@ -191,8 +193,11 @@ def metrics(rows: list[Row]) -> Row:
     def avg(key: str, group: list[Row] = solved) -> float | None:
         if not group:
             return None if any("clean_success" in r for r in rows) else 0.0
+        value = sum_known(group, key)
+        if value is None:
+            return None
         return round(
-            sum(r.get(key) or 0 for r in group) / len(group),
+            value / len(group),
             1 if key == "elapsed_s" else 2,
         )
 
@@ -205,35 +210,21 @@ def metrics(rows: list[Row]) -> Row:
     for field, summary, status in [
         ("gpt_calls", "gpt_calls", "gpt_call_count"),
         ("qwen_calls", "qwen_calls", "qwen_call_count"),
-        ("gate_calls", "gate_calls", "gate_call_count"),
         ("gpt_escalations", "gpt_escalations", "gpt_escalation_count"),
-        ("gate_disagreements", "gate_disagreements", "gate_disagreement_count"),
-        ("fallback_count", "fallbacks", "fallback_count"),
-        ("router_requests", "router_requests", "router_request_count"),
-        ("qwen_route_count", "qwen_routes", "qwen_route_count"),
-        ("gpt_route_count", "gpt_routes", "gpt_route_count"),
-        ("route_error_count", "route_errors", "route_error_count"),
-        ("route_fallback_count", "route_fallbacks", "route_fallback_count"),
-        ("qwen_action_error_count", "qwen_action_errors", "qwen_action_error_count"),
-        ("gpt_action_error_count", "gpt_action_errors", "gpt_action_error_count"),
         ("subprocess_timeout", "subprocess_timeouts", "subprocess_timeout_count"),
         ("clean_success", "clean_success", "clean_success_count"),
     ]:
         if any(field in r for r in rows):
-            stats[summary] = stats[status] = sum(r.get(field) or 0 for r in rows)
+            stats[summary] = stats[status] = sum_known(rows, field)
     for field in (
         "turns",
         "elapsed_s",
         "gpt_calls",
         "qwen_calls",
-        "gate_calls",
         "gpt_escalations",
-        "router_requests",
-        "gpt_route_count",
     ):
         if any(field in r for r in rows):
-            name = "router_calls" if field == "router_requests" else field
-            stats[f"avg_{name}_per_success"] = avg(field)
+            stats[f"avg_{field}_per_success"] = avg(field)
     if any("clean_success" in r for r in rows):
         for field in ("gpt_calls", "elapsed_s"):
             stats[f"avg_{field}_per_clean_success"] = avg(field, clean)
@@ -250,9 +241,16 @@ def report(root: Path, batch: Row, rows: list[Row], error_count: int) -> None:
         }
         for key in ("gpt_calls", "clean_success"):
             if any(key in row for row in group):
-                counts[index][key] = sum(r.get(key, 0) for r in group)
+                counts[index][key] = sum_known(group, key)
     totals = {
         **metrics(rows),
+        "paper": paper_metrics(
+            [
+                dict(row, success=row["solved"], elapsed_s=row.get("episode_elapsed_s"))
+                for row in rows
+            ],
+            batch["planned_run_count"],
+        ),
         "finished_count": len(rows),
         "pending_count": batch["planned_run_count"] - len(rows),
         "runner_error_count": error_count,
@@ -285,9 +283,7 @@ def progress(root: Path, row: Row, finished: int, total: int) -> None:
         "runner_error",
         "gpt_calls",
         "qwen_calls",
-        "gate_calls",
         "gpt_escalations",
-        "router_requests",
         "clean_success",
         "finish_status",
     )
@@ -297,9 +293,6 @@ def progress(root: Path, row: Row, finished: int, total: int) -> None:
         "total": total,
         "success": row["solved"],
     }
-    for key in ("qwen_routes", "gpt_routes", "route_errors", "fallbacks"):
-        if key[:-1] + "_count" in row:
-            record[key] = row[key[:-1] + "_count"]
     with (root / "runner.log").open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(record, ensure_ascii=False) + "\n")
     print(json.dumps(record, ensure_ascii=False), flush=True)
@@ -350,7 +343,11 @@ def evaluate(
             RPENT_BASE_URL=args.senior_base_url,
         )
     for provider in ("INFINI", "RPENT"):
-        if f"{provider}_BASE_URL" in env and not os.getenv(f"{provider}_API_KEY"):
+        if f"{provider}_BASE_URL" not in env:
+            continue
+        if not env[f"{provider}_BASE_URL"]:
+            raise RuntimeError(f"{provider}_BASE_URL is required")
+        if not os.getenv(f"{provider}_API_KEY"):
             raise RuntimeError(f"{provider}_API_KEY is required")
     if "worker_model" in common:
         env["RACE_WORKER_MODEL"] = common["worker_model"]
@@ -426,9 +423,6 @@ def evaluate(
                 runner, output, run, gpu, endpoint, vars(args), {**env, **options}
             ),
         }
-        if "memory_dir" in fields:
-            # Solo runs have no escalation log from which to count API calls.
-            del result["gpt_calls"], result["senior_reason_counts"]
         if read_log:
             result.update(read_log(output))
         if "brace_checkin" in fields:

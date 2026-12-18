@@ -127,6 +127,8 @@ ARM_KEYS = {
     "errors",
     "corrections",
     "note",
+    "fast_mode",
+    "fast_worker_model",
     "max_images",
     "reasoning_ids",
     "slo_ms",
@@ -137,7 +139,6 @@ ARM_KEYS = {
 #: The keys a baseline arm may set besides ``planner``, ``memory``, ``corrections`` and ``note``.
 BASELINE_ARM_KEYS = {
     "hsp_plan": (),
-    "hsp_plan_sens": (),
     "brace": ("slo_ms",),
     "cope": ("gate_retry",),
     "routellm": ("router_spec", "router_spec_sha256"),
@@ -170,6 +171,8 @@ cost_ceiling_usd = 1500
 planner = "hybrid"
 memory = "s1"
 rule = "s2"
+# fast_mode = true
+# fast_worker_model = "openai-chat:qwen3.6-35b-a3b"  # served A3B model ID
 [final_test.arms.base_hybrid]      # the Target50 base arm: GPT-6 plan, check-in every 5, cloud memory
 planner = "hybrid"
 memory = "cloud"
@@ -223,6 +226,22 @@ def validate_arm(name: str, arm: Mapping[str, Any]) -> None:
     if unknown:
         raise ValueError(f"arm {name}: unknown keys {sorted(unknown)}")
     planner = arm.get("planner")
+    if "fast_mode" in arm and (
+        type(arm["fast_mode"]) is not bool
+        or planner != "hybrid"
+        or arm.get("rule") != "s2"
+    ):
+        raise ValueError(
+            f"arm {name}: fast_mode requires a hybrid s2 arm and a Boolean value"
+        )
+    if "fast_worker_model" in arm and (
+        not arm.get("fast_mode")
+        or not isinstance(arm["fast_worker_model"], str)
+        or not arm["fast_worker_model"].strip()
+    ):
+        raise ValueError(
+            f"arm {name}: fast_worker_model needs fast_mode and a served model ID"
+        )
     if planner not in ("hybrid", *ALONE_PLANNERS, *BE.BASELINE_PLANNERS):
         raise ValueError(
             f"arm {name}: planner must be one of "
@@ -254,7 +273,7 @@ def validate_arm(name: str, arm: Mapping[str, Any]) -> None:
             f"arm {name}: memory must be 's1', 'cloud' or an absolute corpus path"
         )
     if arm.get("corrections", "none") != "none":
-        raise ValueError(f"arm {name}: Stage 3 corrections require revision 0780c23")
+        raise ValueError(f"arm {name}: Stage 3 corrections are unsupported")
     if planner in BE.BASELINE_PLANNERS:
         return
     fixed = sorted(k for k in ("plan", "checkin", "errors") if k in arm)
@@ -369,9 +388,7 @@ def validate_final_test(cfg: Mapping[str, Any]) -> None:
         if not isinstance(ft[key], int) or ft[key] < 0:
             raise ValueError(f"final_test.{key} must be a nonnegative integer")
     if ft.get("s2_products") or ft.get("share_own_gpus"):
-        raise ValueError(
-            "Named search products and sharing busy GPUs require revision 0780c23"
-        )
+        raise ValueError("Named search products and sharing busy GPUs are unsupported")
     unknown_splits = set(ft["timeout_s_by_split"]) - set(C.SPLITS)
     if unknown_splits:
         raise ValueError(
@@ -442,7 +459,11 @@ def unsupported_alone_arms(
     return [
         arm
         for arm in arms
-        if not required.get(planners[arm]["planner"], set()) <= switches
+        if not required.get(
+            "gpt6" if planners[arm].get("fast_mode") else planners[arm]["planner"],
+            set(),
+        )
+        <= switches
     ]
 
 
@@ -707,6 +728,8 @@ def read_rules(
         path = Path(source["folder"]) / source["name"].format(task=task)
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
+            if doc.get("task", task) != task or doc.get("task_id", task) != task:
+                raise ValueError(f"rule in {path} belongs to another task")
             rule = parse_rule(doc, ladder=ladder, allow_off_ladder=allow_off_ladder)
             seed = doc.get("search_seed")
             for value in (seed, search_seed):
@@ -944,10 +967,23 @@ def resolve_knobs(
     """What one episode runs with."""
     arm = cfg["final_test"]["arms"][job.meta["arm"]]
     label = memory_label(arm["memory"])
+    planner = arm["planner"]
+    if arm.get("fast_mode"):
+        rule = inputs["rules"][job.task]
+        if (
+            rule.get("rule_source") == "fallback_all_failed"
+            and rule.get("solved_in_search") is False
+        ):
+            planner = "gpt6"
+        elif rule.get("solved_in_search") is not True or rule.get("rule_source") in (
+            "fallback_all_failed",
+            "fallback_infra_blocked",
+        ):
+            raise ValueError(f"{job.task}: fast_mode needs a completed search")
     knobs: dict[str, Any] = {
         "arm": job.meta["arm"],
-        "planner": arm["planner"],
-        "escalation": arm["planner"] in ("hybrid", *BE.BASELINE_PLANNERS),
+        "planner": planner,
+        "escalation": planner in ("hybrid", *BE.BASELINE_PLANNERS),
         "memory": label,
         "memory_dir": inputs["memory"][label]["snapshot"],
         "timeout_s": int(timeout_s[job.split]),
@@ -957,10 +993,17 @@ def resolve_knobs(
         "rung": None,
         "rule_source": None,
     }
+    if arm.get("fast_mode"):
+        if planner == "hybrid":
+            knobs["worker_model"] = arm.get(
+                "fast_worker_model", "openai-chat:qwen3.6-35b-a3b"
+            )
+        else:
+            knobs["rule_source"] = "fallback_all_failed"
     if arm["planner"] in BE.BASELINE_PLANNERS:
         # Only for a baseline arm: the method and its frozen parameters and prompt hashes.
         knobs["baseline"] = baseline_knobs(arm)
-    if arm["planner"] == "gpt6":
+    if planner == "gpt6":
         # The only planner: the senior's model, effort and route.
         knobs.update(
             model=str(cfg["senior"]["model"]),
@@ -968,7 +1011,7 @@ def resolve_knobs(
             max_images=int(arm.get("max_images", GPT6_MAX_IMAGES)),
             reasoning_ids=bool(arm.get("reasoning_ids", False)),
         )
-    if arm["planner"] == "hybrid":
+    if planner == "hybrid":
         if arm["rule"] == "s2":
             rule = inputs["rules"][job.task]
             source = f"s2 {rule['sha256'][:16]}"
@@ -1059,6 +1102,8 @@ def cell_env(
         timeout_s=int(knobs["timeout_s"]),
         parent=parent,
     )
+    if "worker_model" in knobs:
+        env["ECC_RC_WORKER_MODEL"] = knobs["worker_model"]
     if not knobs["escalation"] or knobs.get("baseline"):
         env.pop("ECC_RC_STALL", None)
         env.pop("ECC_RC_MAX_VETOES", None)
@@ -1295,10 +1340,10 @@ class FinalTest(C.Stage):
             return None
         if knobs.get("baseline"):
             return BE.expected(self.cfg, knobs, job.task)
-        return HE.expected_routing(
-            self.cfg,
-            knobs_rule(knobs),
-        )
+        expected = HE.expected_routing(self.cfg, knobs_rule(knobs))
+        if "worker_model" in knobs:
+            expected["worker"] = HE.model_name(knobs["worker_model"])
+        return expected
 
     def prepare_try(self, job: C.Job, n: int) -> None:
         """Check frozen memory and routing inputs before launching."""
@@ -1387,7 +1432,7 @@ class FinalTest(C.Stage):
         expected = self.expected(job)
         if expected is None:
             return (
-                ["escalation.jsonl appeared, but this arm runs Qwen alone"]
+                ["unexpected escalation.jsonl for a single-model episode"]
                 if log.exists()
                 else None
             )
@@ -1700,7 +1745,6 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
 def cmd_run(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
     if not args.go:
         return print_plan(cfg, args)
-    runner.require_runtime(cfg, "paths.cloud_corpus")
     layout = runner.run_layout(cfg, args)
     lock = C.acquire_lock(layout)  # noqa: F841 - keep the lock until the runner exits
     resume = layout.manifest.exists()
@@ -1709,6 +1753,13 @@ def cmd_run(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
     else:
         run_cfg = stage_cfg(apply_cli(cfg, args))
     ft = run_cfg["final_test"]
+    planners = {ft["arms"][arm]["planner"] for arm in ft["run_arms"]}
+    runner.require_runtime(
+        run_cfg,
+        "paths.cloud_corpus",
+        worker=planners != {"gpt6"},
+        senior=planners != {"qwen"},
+    )
     if not launcher_script(run_cfg).is_file():
         raise SystemExit(
             f"the cell launcher {launcher_script(run_cfg)} does not exist (final_test.launcher)"
@@ -1862,6 +1913,7 @@ def cmd_score(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
         seed=int(ft["stats_seed"]),
         include_mismatch=args.include_mismatch,
         invalid_as_failure=args.invalid_as_failure,
+        planned=len(stage.jobs()) // len(arms),
     )
     doc.update(
         run_id=manifest["run_id"],

@@ -79,6 +79,9 @@ def test_twin_search_rounds(monkeypatch, tmp_path):
 
     for key in ("RPENT_API_KEY", "INFINI_API_KEY"):
         monkeypatch.setenv(key, "offline")
+        monkeypatch.setenv(
+            key.replace("API_KEY", "BASE_URL"), "https://offline.invalid"
+        )
     monkeypatch.setattr(twin, "load_tasks", lambda entry: tasks)
     monkeypatch.setattr(twin, "validate_memory", lambda *args: None)
     monkeypatch.setattr(twin, "start_shared_vla", lambda *args: (None, "offline"))
@@ -161,7 +164,9 @@ echo "$@"
         "--robot robotwin_compact" in out and "--model openai-chat:qwen3.8-27b" in out
     )
     (tmp_path / "escalation.jsonl").write_text('{"role":"senior"}\n{"role":')
-    assert collab.parse_episode(tmp_path)["gpt_calls"] == 1
+    episode = collab.parse_episode(tmp_path)
+    assert episode["gpt_calls"] == 1
+    assert episode["usage_complete"] is False and episode["gpt_cost_usd"] is None
 
 
 def test_paper_preset_ignores_inherited_experiment_switches():

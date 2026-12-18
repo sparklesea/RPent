@@ -25,7 +25,6 @@ import dataclasses
 import hashlib
 import math
 import os
-import time
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
@@ -43,11 +42,7 @@ from pydantic_ai.settings import ModelSettings
 
 from rpent.planner.model_io import (
     SENIOR_LABEL,
-    ReplayModel,
-    label_guidance,
-    merge_settings,
-    newest_images,
-    object_roots,
+    LoggedModel,
     parse_result,
     reply_text,
     with_note,
@@ -136,7 +131,7 @@ def _has_tool_call(response: ModelResponse) -> bool:
     return any(isinstance(part, ToolCallPart) for part in response.parts)
 
 
-class EscalationModel(ReplayModel):
+class EscalationModel(LoggedModel):
     """Route each request to the worker, or to the senior on an escalation event."""
 
     def __init__(
@@ -277,63 +272,12 @@ class EscalationModel(ReplayModel):
             )
         return note
 
-    async def _call(
-        self,
-        role: str,
-        reason: str | None,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        params: ModelRequestParameters,
-    ) -> ModelResponse:
-        senior = role == "senior"
-        model = self.senior if senior else self.wrapped
-        extra = dict(self.senior_settings if senior else self.worker_settings)
-        if senior:
-            params = object_roots(params)
-            if self.senior_max_images is not None:
-                messages = newest_images(messages, self.senior_max_images)
-        started = time.monotonic()
-        record: dict[str, Any] = {
-            "request": self.requests + 1,
-            "role": role,
-            "reason": reason,
-            "model": model.model_name,
-        }
+    def _request_fields(self, role: str, reason: str | None) -> dict[str, Any]:
         if role == "worker" and reason and reason.startswith("after_"):
-            # Older logs omit this marker and reset K after the entire turn.
-            record["counts_toward_checkin"] = True
-        if senior and self.corrections:
-            record["corrections_chars"] = len(self.corrections)
-        merged = merge_settings(model_settings, extra, senior=senior)
-        try:
-            response = await model.request(
-                label_guidance(messages, self.senior.model_name),
-                merged,
-                params,
-            )
-        except Exception as exc:
-            self._log(
-                record
-                | {
-                    "latency_s": round(time.monotonic() - started, 3),
-                    "error": f"{type(exc).__name__}: {exc}"[:2000],
-                }
-            )
-            raise
-        usage = response.usage
-        self._log(
-            record
-            | {
-                "latency_s": round(time.monotonic() - started, 3),
-                "input_tokens": usage.input_tokens,
-                "cached_input_tokens": usage.cache_read_tokens,
-                "output_tokens": usage.output_tokens,
-                "tools": [
-                    p.tool_name for p in response.parts if isinstance(p, ToolCallPart)
-                ],
-            }
-        )
-        return response
+            return {"counts_toward_checkin": True}
+        if role == "senior" and self.corrections:
+            return {"corrections_chars": len(self.corrections)}
+        return {}
 
     async def request(
         self,
@@ -438,9 +382,7 @@ def escalation_from_env(
         if os.environ.get(key) not in (None, "", "0")
     ]
     if unsupported:
-        raise ValueError(
-            f"Archived experiment switches: {unsupported}. Use revision 0780c23."
-        )
+        raise ValueError(f"Archived experiment switches: {unsupported}.")
     if os.environ.get("RPENT_ESCALATION") != "1":
         return worker
     from rpent.planner.base import build_api_model

@@ -30,7 +30,6 @@ import random
 import re
 import statistics
 import sys
-import time
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -55,8 +54,6 @@ from rpent.planner import routellm as R  # noqa: E402
 
 #: Seeds the final test scores: never read here.
 TEST_SEEDS = (1, 2, 3)
-#: Runs this calibration must never read (Run B).
-FORBIDDEN = ("ft_spec_runB",)
 #: The design's sample cap.
 MAX_TURNS = 400
 #: List price, USD per million tokens (``common.DEFAULTS["pricing"]``, the worker's).
@@ -209,14 +206,29 @@ def cmd_contexts(args: argparse.Namespace) -> int:
         raise SystemExit(
             f"seed {args.seed} is a test seed: the calibration reads non-test seeds only"
         )
-    if any(part in str(run) for part in FORBIDDEN):
-        raise SystemExit(f"{run} is a run this calibration must never read")
+    manifest = json.loads((run / "manifest.json").read_text())
+    if manifest.get("stage") != "s2" or manifest.get("seed") != args.seed:
+        raise SystemExit("calibration requires the Stage 2 run for this search seed")
     if not 1 <= args.n <= MAX_TURNS:
         raise SystemExit(f"--n must be 1..{MAX_TURNS} (the design's cap)")
     out = Path(args.out)
     if out.exists():
         raise SystemExit(f"{out} exists: the sample is written once")
-    files = sorted((run / "tasks").glob(f"*/*/try*/transcript_*_s{args.seed}.json"))
+    files = []
+    for record in sorted((run / "tasks").glob("*/*/episode.json")):
+        result = json.loads(record.read_text())
+        if result.get("final_class") != "valid":
+            continue
+        if (
+            result.get("task") != record.parent.parent.name
+            or result.get("seed") != args.seed
+        ):
+            raise SystemExit(f"{record}: task or seed mismatch")
+        attempt = record.parent / f"try{result['final_try']}"
+        transcripts = list(attempt.glob(f"transcript_*_s{args.seed}.json"))
+        if len(transcripts) != 1:
+            raise SystemExit(f"{attempt}: expected one final transcript")
+        files.extend(transcripts)
     if not files:
         raise SystemExit(f"no seed-{args.seed} transcripts under {run}/tasks")
     episodes: dict[str, dict[str, Any]] = {}
@@ -226,7 +238,11 @@ def cmd_contexts(args: argparse.Namespace) -> int:
         if match is None or int(match["seed"]) != args.seed:
             raise SystemExit(f"{path.name}: not a seed-{args.seed} transcript name")
         doc = json.loads(path.read_text(encoding="utf-8"))
-        if doc.get("seed") != args.seed or doc.get("task_name") != match["task"]:
+        if (
+            doc.get("seed") != args.seed
+            or doc.get("task_name") != match["task"]
+            or match["task"] != path.parents[2].name
+        ):
             raise SystemExit(
                 f"{path}: the transcript says seed {doc.get('seed')!r}, task {doc.get('task_name')!r}"
             )
@@ -325,101 +341,6 @@ def _stats(values: Sequence[float]) -> dict[str, Any]:
 
 # -- score --------------------------------------------------------------------------------------
 
-EXCHANGES: list[dict[str, Any]] = []
-
-
-def install_capture() -> list[str]:
-    """Record every HTTP exchange of the SDK's client (``httpx2`` and ``httpx``), unchanged."""
-    patched = []
-    for name in ("httpx2", "httpx"):
-        try:
-            module = __import__(name)
-        except ImportError:
-            continue
-        cls = module.AsyncClient
-        original = cls.send
-        if getattr(original, "_routellm_capture", False):
-            patched.append(name)  # already recording
-            continue
-
-        async def send(self, request, *a, _original=original, **kw):
-            rec: dict[str, Any] = {"url": str(request.url)}
-            try:
-                rec["body"] = json.loads(request.content or b"null")
-            except ValueError as exc:
-                rec["body_error"] = repr(exc)
-            started = time.monotonic()
-            try:
-                response = await _original(self, request, *a, **kw)
-            except BaseException as exc:
-                rec.update(
-                    latency_s=round(time.monotonic() - started, 3),
-                    transport_error=f"{type(exc).__name__}: {exc}"[:600],
-                )
-                EXCHANGES.append(rec)
-                raise
-            await response.aread()
-            rec.update(
-                latency_s=round(time.monotonic() - started, 3),
-                status=response.status_code,
-            )
-            try:
-                rec["response"] = response.json()
-            except ValueError:
-                rec["response_text"] = response.text[:2000]
-            EXCHANGES.append(rec)
-            return response
-
-        send._routellm_capture = True  # type: ignore[attr-defined]
-        cls.send = send
-        patched.append(name)
-    return patched
-
-
-def exchange_verdict(rec: Mapping[str, Any]) -> dict[str, Any]:
-    """What one exchange shows about thinking: the request's switch and cap, the reply's reasoning."""
-    body = rec.get("body") if isinstance(rec.get("body"), dict) else {}
-    resp = rec.get("response") if isinstance(rec.get("response"), dict) else {}
-    usage = resp.get("usage") if isinstance(resp.get("usage"), dict) else {}
-    details = (
-        usage.get("completion_tokens_details")
-        if isinstance(usage.get("completion_tokens_details"), dict)
-        else {}
-    )
-    choice = (
-        (resp.get("choices") or [{}])[0]
-        if isinstance(resp.get("choices"), list)
-        else {}
-    )
-    message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
-    fields = {}
-    for name in ("reasoning_content", "reasoning"):
-        if name in message:
-            value = message[name]
-            fields[name] = (
-                "empty" if value in (None, "") else f"{len(str(value))} chars"
-            )
-    reasoning = details.get("reasoning_tokens", "absent") if details else "absent"
-    content = str(message.get("content") or "")
-    return {
-        "status": rec.get("status"),
-        "model": body.get("model"),
-        "max_tokens": body.get("max_tokens", body.get("max_completion_tokens")),
-        "enable_thinking": body.get("enable_thinking"),
-        "tools_sent": len(body.get("tools") or []),
-        "messages_sent": len(body.get("messages") or []),
-        "reasoning_tokens": reasoning,
-        "reasoning_fields": fields or "absent",
-        "prompt_tokens": usage.get("prompt_tokens"),
-        "completion_tokens": usage.get("completion_tokens"),
-        "finish_reason": choice.get("finish_reason"),
-        "thinking_off": rec.get("status") == 200
-        and body.get("enable_thinking") is False
-        and reasoning in (0, "absent")
-        and all(v == "empty" for v in fields.values())
-        and "<think>" not in content,
-    }
-
 
 class _NoSenior:
     """The calibration's senior: never called (only router calls are made)."""
@@ -491,26 +412,66 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     ]
 
 
+def checked_scores(contexts, scores, model=None):
+    """Sample IDs restart at one for each calibration."""
+    index = {ctx["id"]: ctx for ctx in contexts}
+    if len(index) != len(contexts):
+        raise ValueError("duplicate calibration sample ID")
+    for ctx in contexts:
+        if ctx["message_sha256"] != hashlib.sha256(ctx["message"].encode()).hexdigest():
+            raise ValueError("calibration message changed")
+    done = {}
+    for row in scores:
+        key = row["id"]
+        model = model or row.get("model")
+        if (
+            key in done
+            or key not in index
+            or not model
+            or row.get("model") != model
+            or (
+                row.get("parse") == R.ROUTER_ERROR
+                and STOP_ERROR.search(row.get("error") or "")
+            )
+            or any(
+                v.get("status") == 200 and not v.get("thinking_off")
+                for v in row.get("http") or []
+            )
+            or row.get("prompt_sha256") != R.router_template_sha256()
+            or any(
+                row.get(k) != index[key][k]
+                for k in ("episode", "task", "turn", "message_sha256")
+            )
+        ):
+            raise ValueError(
+                f"stale or duplicate score for sample {key}. Use a new scores file."
+            )
+        done[key] = row
+    return done
+
+
 async def _score(args: argparse.Namespace) -> int:
     contexts = _read_jsonl(Path(args.contexts))
     if not contexts or len(contexts) > MAX_TURNS:
         raise SystemExit(f"{args.contexts}: {len(contexts)} turns (1..{MAX_TURNS})")
     out = Path(args.out)
-    done = {r["id"]: r for r in _read_jsonl(out)}
+    meta = json.loads(Path(f"{args.contexts}.meta.json").read_text())
+    if meta.get("router_template_sha256") != R.router_template_sha256():
+        raise ValueError("rebuild calibration contexts with the current template")
+    done = checked_scores(contexts, _read_jsonl(out), args.model)
     spent = sum(_cost(r.get("row") or {}) for r in done.values())
     todo = [c for c in contexts if c["id"] not in done]
     if args.limit:
         todo = todo[: args.limit]
-    patched = install_capture()
-    if not patched:
-        raise SystemExit("no HTTP client to record (httpx2 / httpx)")
+    if not todo:
+        return 0
     router = build_router(args.model, args.base_url, args.key_var)
     config = router.rows.pop(0)["config"]
     if config["prompt_sha256"] != R.router_template_sha256():
         raise SystemExit("the router template changed under the calibration")
     print(
         f"scoring {len(todo)} of {len(contexts)} turns ({len(done)} done, ${spent:.4f} so far); worker "
-        f"{config['worker']}; settings {router.worker_settings}; capture {patched}",
+        f"{config['worker']}; settings {router.worker_settings}",
         flush=True,
     )
     status = 0
@@ -527,7 +488,6 @@ async def _score(args: argparse.Namespace) -> int:
             status = 5
             break
         router.task = ctx["task"]
-        before = len(EXCHANGES)
         rc = R.RouterContext(
             router,
             [],
@@ -538,12 +498,13 @@ async def _score(args: argparse.Namespace) -> int:
         info = await R.router_score(rc, ctx["message"])
         rows = router.rows
         router.rows = []
-        exchanges = EXCHANGES[before:]
-        verdicts = [exchange_verdict(e) for e in exchanges]
         row = rows[-1] if rows else {}
         spent += _cost(row)
         record = {
             "id": ctx["id"],
+            "task": ctx["task"],
+            "model": args.model,
+            "prompt_sha256": config["prompt_sha256"],
             "episode": ctx["episode"],
             "turn": ctx["turn"],
             "message_sha256": ctx["message_sha256"],
@@ -552,21 +513,11 @@ async def _score(args: argparse.Namespace) -> int:
             "reply": info["reply"],
             "error": info.get("error"),
             "row": row,
-            "http": verdicts,
             "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
-        with out.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-        if args.exchanges:
-            with open(args.exchanges, "a", encoding="utf-8") as fh:
-                for e in exchanges:
-                    fh.write(
-                        json.dumps({"id": ctx["id"], **e}, ensure_ascii=False) + "\n"
-                    )
-        last = verdicts[-1] if verdicts else {}
         print(
             f"#{ctx['id']} {ctx['episode'].split('/')[1]} turn {ctx['turn']}: score {info['score']} ({info['parse']}) "
-            f"reply {info['reply']!r} http {[v.get('status') for v in verdicts]} reasoning {last.get('reasoning_tokens')} "
+            f"reply {info['reply']!r} "
             f"{row.get('latency_s')} s ${spent:.4f}",
             flush=True,
         )
@@ -578,15 +529,8 @@ async def _score(args: argparse.Namespace) -> int:
             )
             status = 3
             break
-        if not verdicts or not all(
-            v["thinking_off"] or v["status"] != 200 for v in verdicts
-        ):
-            print(
-                f"stop: thinking is not off on turn #{ctx['id']} (or no exchange was recorded): {verdicts}",
-                flush=True,
-            )
-            status = 4
-            break
+        with out.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
     print(
         f"spent ${spent:.4f} at list price; {len(_read_jsonl(out))} of {len(contexts)} turns scored",
         flush=True,
@@ -618,7 +562,9 @@ def summarize(
     targets: Sequence[float],
 ) -> dict[str, Any]:
     """The histogram and the per-tau shares and implied calls (no tau chosen)."""
-    by_id = {s["id"]: s for s in scores}
+    if meta.get("router_template_sha256") != R.router_template_sha256():
+        raise ValueError("calibration template mismatch")
+    by_id = checked_scores(contexts, scores)
     rows = [by_id[c["id"]] for c in contexts if c["id"] in by_id]
     n = len(rows)
     hist = Counter(r["score"] for r in rows)
@@ -660,7 +606,6 @@ def summarize(
         for x in rows_tokens
         if isinstance(x.get("latency_s"), (int, float))
     ]
-    verdicts = [v for r in rows for v in r.get("http") or []]
     return {
         "n": n,
         "of": len(contexts),
@@ -692,22 +637,6 @@ def summarize(
             "output": _stats([x.get("output_tokens") or 0 for x in rows_tokens]),
         },
         "usd_list_price": sum(_cost(x) for x in rows_tokens),
-        "http": {
-            "exchanges": len(verdicts),
-            "status": dict(Counter(str(v.get("status")) for v in verdicts)),
-            "thinking_off": sum(1 for v in verdicts if v.get("thinking_off")),
-            "reasoning_tokens": dict(
-                Counter(str(v.get("reasoning_tokens")) for v in verdicts)
-            ),
-            "max_tokens": dict(Counter(str(v.get("max_tokens")) for v in verdicts)),
-            "enable_thinking": dict(
-                Counter(str(v.get("enable_thinking")) for v in verdicts)
-            ),
-            "tools_sent": dict(Counter(str(v.get("tools_sent")) for v in verdicts)),
-            "finish_reason": dict(
-                Counter(str(v.get("finish_reason")) for v in verdicts)
-            ),
-        },
         "tau_chosen": None,
         "router_template_sha256": meta.get("router_template_sha256"),
         "contexts": {
@@ -750,10 +679,7 @@ def cmd_summary(args: argparse.Namespace) -> int:
         print(
             f"  target {t['gpt6_calls_per_episode']} calls/ep = share {t['share_of_routable']:.4f} of routable requests"
         )
-    print(
-        f"  ${doc['usd_list_price']:.4f}; thinking off on {doc['http']['thinking_off']} of {doc['http']['exchanges']} exchanges; "
-        f"no tau chosen; {args.out}"
-    )
+    print(f"  ${doc['usd_list_price']:.4f}; no tau chosen; {args.out}")
     return 0
 
 
@@ -771,11 +697,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     s = sub.add_parser("score", help="one router call per sampled turn")
     s.add_argument("--contexts", required=True)
     s.add_argument("--out", required=True)
-    s.add_argument(
-        "--exchanges",
-        default="",
-        help="also write every HTTP exchange (bodies, no headers) here",
-    )
     s.add_argument("--model", required=True)
     s.add_argument("--base-url", required=True)
     s.add_argument("--key-var", default="INFINI_API_KEY")

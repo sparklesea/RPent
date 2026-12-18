@@ -27,8 +27,18 @@ from typing import Any
 from scripts.ecc_robocasa import common as C
 
 #: Environment names never inherited from the operator's shell by an episode.
-SCRUB_PREFIXES = ("ECC_RC_", "RPENT_", "ABL_", "RLDX_", "OPENAI_", "MUJOCO_", "VLA_")
+SCRUB_PREFIXES = (
+    "SYS_VLA_",
+    "ECC_RC_",
+    "RPENT_",
+    "ABL_",
+    "RLDX_",
+    "OPENAI_",
+    "MUJOCO_",
+    "VLA_",
+)
 SCRUB_NAMES = (
+    "SYS_COUNTER_FIX",
     "PYTHONPATH",
     "CUDA_VISIBLE_DEVICES",
     "PYOPENGL_PLATFORM",
@@ -173,7 +183,9 @@ def checked_origins(cfg: Mapping[str, Any]) -> dict[str, Any]:
     return {"import_origin": origin, "runner_import_origin": mine}
 
 
-def require_runtime(cfg: Mapping[str, Any], *extra: str) -> None:
+def require_runtime(
+    cfg: Mapping[str, Any], *extra: str, worker: bool = True, senior: bool = True
+) -> None:
     C.require(
         cfg,
         "paths.code_dir",
@@ -184,10 +196,12 @@ def require_runtime(cfg: Mapping[str, Any], *extra: str) -> None:
         "paths.hf_home",
         "paths.rldx_checkpoint",
         "credentials.file",
-        "credentials.worker_key_var",
-        "credentials.senior_base_url_var",
-        "credentials.senior_key_var",
-        "worker.base_url",
+        *(("credentials.worker_key_var", "worker.base_url") if worker else ()),
+        *(
+            ("credentials.senior_base_url_var", "credentials.senior_key_var")
+            if senior
+            else ()
+        ),
         "gpus.allowed",
     )
     if not Path(cfg["credentials"]["file"]).is_file():

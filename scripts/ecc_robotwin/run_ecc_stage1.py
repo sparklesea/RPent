@@ -32,10 +32,9 @@ import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +47,7 @@ MODEL_ID = "openai-chat:qwen3.6-27b"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from twin_runtime import (  # noqa: E402
     environment_result,
+    launch_episode,
     load_tasks,
     start_shared_vla,
     stop_shared_vla,
@@ -61,6 +61,9 @@ def initialize_memory(
     source_memory: Path,
     tasks: list[dict[str, Any]],
 ) -> None:
+    source, target = source_memory.resolve(), memory_dir.resolve()
+    if target.is_relative_to(source) or source.is_relative_to(target):
+        raise ValueError("Use separate source and exploration memory directories")
     memory_dir.mkdir(parents=True, exist_ok=True)
     if not any(memory_dir.iterdir()):
         shutil.copytree(source_memory, memory_dir, dirs_exist_ok=True)
@@ -83,14 +86,10 @@ def recipe_paths(output_dir: Path, task_name: str, seed: int) -> tuple[Path, Pat
     return output_dir / f"{tag}.json", output_dir / f"{tag}_recipe.jsonl"
 
 
-def parse_episode(output_dir: Path, task_name: str, seed: int) -> dict[str, Any]:
-    audit, recipe = recipe_paths(output_dir, task_name, seed)
-    return {
-        "solved": audit.is_file() and recipe.is_file(),
-        "environment_success": environment_result(output_dir)["environment_success"],
-        "audit": str(audit) if audit.exists() else None,
-        "recipe": str(recipe) if recipe.exists() else None,
-    }
+def completed(row: dict[str, Any]) -> bool:
+    return row.get("exit_code") == 0 and (
+        row.get("solved") or isinstance(row.get("environment_success"), bool)
+    )
 
 
 def publish_memory(
@@ -135,86 +134,40 @@ def run_task(
     task_name = task["task_name"]
     seed = task["seed"]
     output_dir = run_dir / f"{task_name}_s{seed}"
-    result_path = output_dir / "result.json"
-    if result_path.exists():
-        return json.loads(result_path.read_text(encoding="utf-8"))
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    environment = os.environ.copy()
-    environment.update(
+    result = launch_episode(
+        RUNNER,
+        output_dir,
+        task,
+        gpu,
+        settings["vla_endpoints"][gpu],
+        settings,
         {
-            "RACE_WORKER_MODEL": settings.get("model", MODEL_ID),
-            "TASK_NAME": task_name,
-            "SEED": str(seed),
-            "OUTPUT_DIR": str(output_dir),
-            "MEMORY_DIR": str(memory_dir),
-            "GPU": gpu,
-            "ROBOTWIN_ASSETS_PATH": settings["assets_path"],
-            "LINGBOT_MODEL_PATH": settings["model_path"],
+            "RACE_WORKER_MODEL": settings["model"],
+            "MEMORY_DIR": str(memory_dir.resolve()),
             "INFINI_BASE_URL": settings["base_url"],
             "EXPLORE_SESSIONS": str(settings["sessions"]),
             "EXPLORE_ATTEMPTS": str(settings["attempts"]),
-            "SESSION_TIMEOUT_S": str(settings["planner_timeout_s"]),
-            "TOOL_TIMEOUT_S": str(settings["tool_timeout_s"]),
-            "MAX_TURNS": str(settings["max_turns"]),
-            "MAX_EPISODE_STEPS": str(settings["max_episode_steps"]),
-            "VLA_ENDPOINT": settings["vla_endpoints"][gpu],
-        }
+        },
     )
-    if settings["rpent"]:
-        environment["RPENT_BIN"] = settings["rpent"]
-
-    started = time.monotonic()
-    timed_out = False
-    with (output_dir / "stdout.log").open("w", encoding="utf-8") as stdout:
-        try:
-            completed = subprocess.run(
-                [str(RUNNER)],
-                cwd=ROOT,
-                env=environment,
-                stdout=stdout,
-                stderr=subprocess.STDOUT,
-                timeout=settings["subprocess_timeout_s"],
-                check=False,
-            )
-            return_code = completed.returncode
-        except subprocess.TimeoutExpired:
-            return_code = 124
-            timed_out = True
-            stdout.write(
-                f"\n[runner] subprocess timeout after "
-                f"{settings['subprocess_timeout_s']}s\n"
-            )
-
-    parsed = parse_episode(output_dir, task_name, seed)
-    publication = (
-        publish_memory(memory_dir, output_dir, task_name, seed)
-        if parsed["solved"]
-        else {
-            "replaced": False,
-            "reason": "task exploration did not produce successful artifacts",
-        }
+    sessions = sorted((output_dir / "sessions").glob("session_*"))
+    if sessions:
+        result.update(environment_result(sessions[-1]))
+    audit, recipe = recipe_paths(output_dir, task_name, seed)
+    solved = result["exit_code"] == 0 and audit.is_file() and recipe.is_file()
+    result.update(
+        phase=1,
+        model=settings["model"],
+        reasoning_effort="none",
+        explore_sessions=settings["sessions"],
+        explore_attempts_per_session=settings["attempts"],
+        solved=solved,
+        audit=str(audit) if audit.exists() else None,
+        recipe=str(recipe) if recipe.exists() else None,
+        memory_publication=publish_memory(memory_dir, output_dir, task_name, seed)
+        if solved
+        else {"replaced": False},
     )
-    result = {
-        "phase": 1,
-        "task": task_name,
-        "seed": seed,
-        "task_language": task["task_language"],
-        "gpu": gpu,
-        "model": settings.get("model", MODEL_ID),
-        "reasoning_effort": "none",
-        "planner_timeout_s": settings["planner_timeout_s"],
-        "tool_timeout_s": settings["tool_timeout_s"],
-        "explore_sessions": settings["sessions"],
-        "explore_attempts_per_session": settings["attempts"],
-        "exit_code": return_code,
-        "subprocess_timeout": timed_out,
-        "elapsed_s": round(time.monotonic() - started, 1),
-        **parsed,
-        "memory_publication": publication,
-        "finished_at": utc_now(),
-    }
-    write_json(result_path, result)
+    write_json(output_dir / "result.json", result)
     return result
 
 
@@ -224,6 +177,7 @@ def update_status(
     total: int,
     settings: dict[str, Any],
 ) -> None:
+    finished = sum(completed(row) for row in rows)
     write_json(
         run_dir / "status.json",
         {
@@ -234,7 +188,8 @@ def update_status(
             "tool_timeout_s": settings["tool_timeout_s"],
             "task_config": "demo_randomized",
             "planned_task_count": total,
-            "finished_count": len(rows),
+            "finished_count": finished,
+            "pending_count": total - finished,
             "success_count": sum(bool(row.get("solved")) for row in rows),
             "updated_at": utc_now(),
         },
@@ -258,7 +213,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--subprocess-timeout-s", type=int, default=6600)
     parser.add_argument("--max-turns", type=int, default=100)
     parser.add_argument("--max-episode-steps", type=int, default=10000)
-    parser.add_argument("--base-url", default="https://cloud.infini-ai.com/maas")
+    parser.add_argument("--base-url", default=os.getenv("INFINI_BASE_URL"))
     parser.add_argument("--rpent", default=None)
     parser.add_argument("--only", default=None, help="comma list of task names")
     parser.add_argument(
@@ -286,6 +241,8 @@ def main() -> int:
         raise RuntimeError(f"RoboTwin assets not found: {args.assets_path}")
     if not Path(args.model_path).is_dir():
         raise RuntimeError(f"LingBot model not found: {args.model_path}")
+    if not args.base_url:
+        raise RuntimeError("Set INFINI_BASE_URL or pass --base-url")
     if not os.environ.get("INFINI_API_KEY"):
         raise RuntimeError("INFINI_API_KEY is required")
 
@@ -307,22 +264,7 @@ def main() -> int:
         )
     initialize_memory(args.memory_dir, args.source_memory, tasks)
 
-    settings = {
-        "model": args.model,
-        "assets_path": str(Path(args.assets_path).resolve()),
-        "model_path": str(Path(args.model_path).resolve()),
-        "base_url": args.base_url,
-        "sessions": args.sessions,
-        "attempts": args.attempts,
-        "planner_timeout_s": args.planner_timeout_s,
-        "tool_timeout_s": args.tool_timeout_s,
-        "subprocess_timeout_s": args.subprocess_timeout_s,
-        "max_turns": args.max_turns,
-        "max_episode_steps": args.max_episode_steps,
-        "rpent": args.rpent,
-        "workers_per_gpu": args.workers_per_gpu,
-        "vla_endpoints": {},
-    }
+    settings = {**vars(args), "vla_endpoints": {}}
     write_json(
         args.run_dir / "batch.json",
         {
@@ -343,34 +285,28 @@ def main() -> int:
         },
     )
 
-    rows = [row for row in rows if row["task"] in seeds]
+    rows = [row for row in rows if row["task"] in seeds and completed(row)]
     finished_tasks = {row["task"] for row in rows}
     pending = [task for task in tasks if task["task_name"] not in finished_tasks]
     update_status(args.run_dir, rows, len(tasks), settings)
 
     gpus = [gpu.strip() for gpu in args.gpus.split(",") if gpu.strip()]
-    batches = {gpu: pending[index :: len(gpus)] for index, gpu in enumerate(gpus)}
-    task_by_name = {task["task_name"]: task for task in tasks}
-    gpu_by_task = {
-        task["task_name"]: gpu for gpu, batch in batches.items() for task in batch
-    }
-    shared_vlas: dict[str, tuple[subprocess.Popen, str]] = {}
-    executors = []
-    futures = {}
-    try:
-        for gpu in gpus:
-            shared_vlas[gpu] = start_shared_vla(
-                gpu, Path(settings["model_path"]), args.run_dir
+    if not gpus or len(set(gpus)) != len(gpus):
+        raise ValueError("--gpus requires distinct GPU ids")
+    gpus = gpus[: len(pending)]
+    with ExitStack() as stack:
+        futures = {}
+        for index, gpu in enumerate(gpus):
+            process, endpoint = start_shared_vla(
+                gpu, Path(args.model_path).resolve(), args.run_dir
             )
-            settings["vla_endpoints"][gpu] = shared_vlas[gpu][1]
-        for gpu, batch in batches.items():
-            executor = ThreadPoolExecutor(
-                max_workers=settings["workers_per_gpu"],
-                thread_name_prefix=f"gpu{gpu}",
+            stack.callback(stop_shared_vla, process)
+            settings["vla_endpoints"][gpu] = endpoint
+            pool = stack.enter_context(
+                ThreadPoolExecutor(max_workers=args.workers_per_gpu)
             )
-            executors.append(executor)
-            for task in batch:
-                future = executor.submit(
+            for task in pending[index :: len(gpus)]:
+                future = pool.submit(
                     run_task,
                     task,
                     run_dir=args.run_dir,
@@ -384,53 +320,37 @@ def main() -> int:
             try:
                 row = future.result()
             except Exception as exc:
-                task = task_by_name[task_name]
                 row = {
-                    "phase": 1,
                     "task": task_name,
-                    "seed": task["seed"],
-                    "task_language": task["task_language"],
-                    "gpu": gpu_by_task[task_name],
-                    "model": settings.get("model", MODEL_ID),
-                    "reasoning_effort": "none",
-                    "planner_timeout_s": settings["planner_timeout_s"],
-                    "tool_timeout_s": settings["tool_timeout_s"],
-                    "exit_code": None,
-                    "subprocess_timeout": False,
-                    "elapsed_s": None,
                     "solved": False,
                     "runner_error": f"{type(exc).__name__}: {exc}",
-                    "finished_at": utc_now(),
                 }
+                print(f"{task_name}: {row['runner_error']}", file=sys.stderr)
             rows.append(row)
             update_status(args.run_dir, rows, len(tasks), settings)
             print(
                 json.dumps(
                     {
-                        "finished": len(rows),
+                        "finished": sum(completed(r) for r in rows),
                         "total": len(tasks),
                         "task": task_name,
                         "success": bool(row.get("solved")),
-                    },
-                    ensure_ascii=False,
+                    }
                 ),
                 flush=True,
             )
-    finally:
-        for executor in executors:
-            executor.shutdown(cancel_futures=True)
-        for process, _ in shared_vlas.values():
-            stop_shared_vla(process)
 
+    missing = len(tasks) - sum(completed(row) for row in rows)
     write_json(
         args.run_dir / "summary.json",
         {
-            "tasks": len(rows),
+            "tasks": len(tasks),
+            "pending_count": missing,
             "success": sum(bool(row.get("solved")) for row in rows),
-            "finished_at": utc_now(),
+            "finished_at": None if missing else utc_now(),
         },
     )
-    return 0
+    return int(missing > 0)
 
 
 if __name__ == "__main__":

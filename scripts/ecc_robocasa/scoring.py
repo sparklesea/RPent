@@ -25,6 +25,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from scripts.ecc_robocasa import common as C
+from scripts.race_metrics import paper_metrics
 
 
 def binom_two_sided(b: int, c: int) -> float:
@@ -160,6 +161,7 @@ def arm_summary(
     arm: str,
     include_mismatch: bool = False,
     invalid_as_failure: bool = False,
+    planned: int | None = None,
 ) -> dict[str, Any]:
     """One arm's success, GPT-6 calls, error trigger and cost over its scored episodes.
 
@@ -182,8 +184,19 @@ def arm_summary(
     senior = worker = errors_turns = errors_episodes = 0
     usd = usd_worker = usd_senior = 0.0
     runs = []
+    episodes = []
     for r in valid:
         ep = r.get("episode") or {}
+        episodes.append(
+            {
+                "success": r["success"],
+                "gpt_calls": ep.get("gpt_calls"),
+                "gpt_cost_usd": (r.get("usage") or {}).get(
+                    "senior_usd", (ep.get("gpt6") or {}).get("usd")
+                ),
+                "elapsed_s": ep.get("elapsed_s"),
+            }
+        )
         for reason, count in (ep.get("gpt_calls_by_reason") or {}).items():
             reasons[reason] = reasons.get(reason, 0) + int(count or 0)
         senior += int(ep.get("gpt_calls") or 0)
@@ -199,6 +212,7 @@ def arm_summary(
     summary = {
         "arm": arm,
         "final": len(mine),
+        "paper": paper_metrics(episodes, len(mine) if planned is None else planned),
         "scored": n,
         "successes": successes,
         "invalid": sum(1 for r in mine if not r.get("valid")),
@@ -277,11 +291,14 @@ def score(
     seed: int,
     include_mismatch: bool = False,
     invalid_as_failure: bool = False,
+    planned: int | None = None,
 ) -> dict[str, Any]:
     return {
         "invalid_as_failure": invalid_as_failure,
         "arms": {
-            arm: arm_summary(records, arm, include_mismatch, invalid_as_failure)
+            arm: arm_summary(
+                records, arm, include_mismatch, invalid_as_failure, planned
+            )
             for arm in arms
         },
         "pairs": [
@@ -323,6 +340,17 @@ def format_score(doc: Mapping[str, Any]) -> str:
             f"{_num(s['usd_per_episode'], '{:.2f}'):>6} {_num(s['usd_per_success'], '{:.2f}'):>7} "
             f"{s['usd_all_launches']:>8.2f} | {s['invalid']:>7} {s['evidence_mismatch']:>8}"
         )
+    lines.append("Paper averages (GPT-6 calls, cloud USD, elapsed seconds)")
+    for arm, summary in doc["arms"].items():
+        paper = summary["paper"]
+        if not paper["complete"]:
+            lines.append(f"  {arm} incomplete ({summary['scored']}/{paper['planned']})")
+            continue
+        for table in ("table_ii", "table_iii"):
+            row = paper[table]
+            lines.append(
+                f"  {arm} {table} n={row['episodes']}  {_num(row['gpt_calls'])}  {_num(row['gpt_cost_usd'], '{:.4f}')}  {_num(row['elapsed_s'])}"
+            )
     lines.append("GPT-6 calls per episode by reason; the N-error trigger")
     for arm, s in doc["arms"].items():
         reasons = (

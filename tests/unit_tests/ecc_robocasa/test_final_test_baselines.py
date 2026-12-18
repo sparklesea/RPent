@@ -169,3 +169,43 @@ def test_usage_reads_gate_and_router_rows_as_the_workers(tmp_path):
         "senior_out": 5,
         "senior_calls": 1,
     }
+
+
+def test_fast_mode_uses_search_outcome_and_only_selected_credentials(launch, tmp_path):  # noqa: F811
+    arm = {"planner": "hybrid", "rule": "s2", "memory": "s1", "fast_mode": True}
+    cfg = launch.cfg
+    cfg["final_test"] = {"arms": {"fast": arm}}
+    job = C.Job("fast", "CloseFridge", "atomic", 1, 0, {"arm": "fast"})
+    rule = {
+        "plan": True,
+        "checkin": 6,
+        "errors": 2,
+        "rung": 6,
+        "sha256": "abc",
+        "solved_in_search": True,
+        "rule_source": "first_success",
+    }
+    inputs = {
+        "memory": {"s1": {"snapshot": str(launch.corpus)}},
+        "rules": {job.task: rule},
+    }
+
+    def resolve():
+        return FT.resolve_knobs(cfg, inputs, job, {"atomic": 1800})
+
+    proc, dump = launch(resolve())
+    assert proc.returncode == 0 and "openai-chat:qwen3.6-35b-a3b" in dump["argv"]
+    rule.update(solved_in_search=False, rule_source="fallback_all_failed")
+    credentials = tmp_path / "credentials.env"
+    credentials.write_text(
+        "SENIOR_BASE_URL=https://senior.invalid\nSENIOR_API_KEY=test\n"
+    )
+    proc, dump = launch(resolve())
+    assert proc.returncode == 0 and "openai:gpt-6-astra" in dump["argv"]
+    assert dump["env"]["RPENT_ESCALATION"] == "0"
+    rule["rule_source"] = "fallback_infra_blocked"
+    with pytest.raises(ValueError, match="completed search"):
+        resolve()
+    credentials.write_text("WORKER_API_KEY=test\n")
+    proc, _ = launch(_knobs("qwen"))
+    assert proc.returncode == 0, proc.stderr

@@ -17,6 +17,9 @@ memory=(--qwen-memory-dir "$OUT/memory" --gpt-memory-source "$GPT_MEMORY")
 
 ## BRACE 和 HSP-Plan
 
+这里的 BRACE 采用工具错误、运动停滞和周期检查三种触发条件，HSP-Plan 采用定时重规划。
+这两个 RoboTwin 消融入口只实现了各自的部分机制。RoboCasa 的完整对照入口见[运行说明](../scripts/ecc_robocasa/README.md)。
+
 两个对照都跳过规则搜索。Qwen 读取本地任务记忆，GPT 在规划时另读
 `gpt-memory/<task>.md`。两者共享对话历史。GPT 只返回文字时，
 Qwen 会立即根据它的建议调用工具，这次请求计入下一次周期检查。

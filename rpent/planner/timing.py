@@ -87,6 +87,19 @@ class ActiveClock:
     def active_s(self) -> float:
         return max(0.0, self.elapsed_s() - self.excluded_s())
 
+    @contextmanager
+    def limit(self, timeout_s: float) -> Iterator[None]:
+        """Check the same budget at simulator steps between planner polls."""
+        if not hasattr(self.toolkit, "planner_expired"):
+            yield
+            return
+        previous = self.toolkit.planner_expired
+        self.toolkit.planner_expired = lambda: self.active_s() >= timeout_s
+        try:
+            yield
+        finally:
+            self.toolkit.planner_expired = previous
+
     def stats(self) -> dict[str, Any]:
         """Timing fields for planner stats."""
         return {
@@ -106,37 +119,30 @@ class ActiveClock:
 async def run_with_active_timeout(
     awaitable: Awaitable[T],
     *,
-    timeout_s: float,
+    timeout_s: float | None,
     toolkit: Any,
     poll_s: float = 0.2,
 ) -> T:
     """Cancel the task when its active budget expires."""
-    task = asyncio.create_task(awaitable)
+    if timeout_s is None:
+        return await awaitable
     clock = ActiveClock(toolkit)
-    try:
-        while not task.done():
-            remaining = timeout_s - clock.active_s()
-            if remaining <= 0:
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-                raise asyncio.TimeoutError
-            wait = min(max(0.01, poll_s), remaining)
-            try:
-                return await asyncio.wait_for(asyncio.shield(task), timeout=wait)
-            except asyncio.TimeoutError:
-                continue
-        return await task
-    except asyncio.CancelledError:
-        if not task.done():
-            task.cancel()
+    with clock.limit(timeout_s):
+        task = asyncio.create_task(awaitable)
         try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        raise
+            while not task.done():
+                remaining = timeout_s - clock.active_s()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                await asyncio.wait({task}, timeout=min(max(0.01, poll_s), remaining))
+            result = await task
+            if clock.active_s() > timeout_s:
+                raise asyncio.TimeoutError
+            return result
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
 
 def wait_thread_with_active_timeout(
@@ -144,9 +150,10 @@ def wait_thread_with_active_timeout(
 ) -> bool:
     """Join a blocking SDK worker while excluding shared-resource queue waits."""
     clock = ActiveClock(toolkit)
-    while thread.is_alive():
-        remaining = timeout_s - clock.active_s()
-        if remaining <= 0:
-            return False
-        thread.join(timeout=min(max(0.01, poll_s), remaining))
-    return True
+    with clock.limit(timeout_s):
+        while thread.is_alive():
+            remaining = timeout_s - clock.active_s()
+            if remaining <= 0:
+                return False
+            thread.join(timeout=min(max(0.01, poll_s), remaining))
+        return clock.active_s() <= timeout_s

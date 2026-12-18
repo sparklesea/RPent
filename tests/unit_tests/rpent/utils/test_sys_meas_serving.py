@@ -18,6 +18,7 @@ In-process only: a stub facade (no model, no GPU) behind the module's timed HTTP
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 
@@ -227,3 +228,46 @@ def test_queue_exclusion_credits_the_reported_queue(monkeypatch):
     assert totals["queue_excluded"] is True and totals["with_timing"] >= 3
     assert toolkit.excluded_wait_s() == pytest.approx(sys_meas.vla_queue_wait_s())
     assert sys_meas.vla_queue_wait_s() >= before
+
+
+def test_inflight_queue_is_excluded_but_slow_compute_stops_before_action(
+    monkeypatch, tmp_path
+):
+    from rpent.planner.timing import run_with_active_timeout
+    from tests.unit_tests.rpent.tools.test_toolkit_contracts import _ContractToolkit
+
+    toolkit = _ContractToolkit(tmp_path)
+    monkeypatch.setattr(toolkit, "excluded_wait_s", sys_meas.vla_queue_wait_s)
+    monkeypatch.setenv("RPENT_TOOL_TIMEOUT_S", "0")
+    monkeypatch.setenv("SYS_VLA_QUEUE_EXCLUDE", "1")
+    client = sys_meas.vla_rpc_client("http://127.0.0.1:1", None)
+    actions = []
+
+    def post(*args):
+        time.sleep(0.25)
+        return {"ok": True, "result": {}, "sys_timing": {"queue_s": queue_s}}
+
+    def move():
+        client.call("vla.predict")
+        toolkit.raise_if_cancelled()
+        actions.append("step")
+        return {}
+
+    monkeypatch.setattr(HttpRpcClient, "_post", post)
+    toolkit.add_tool("move", {"name": "move"}, move)
+
+    def run():
+        return asyncio.run(
+            run_with_active_timeout(
+                asyncio.to_thread(toolkit.execute_tool, "move", {}),
+                timeout_s=0.15,
+                toolkit=toolkit,
+            )
+        )
+
+    queue_s = 0.22
+    run()
+    queue_s = 0
+    with pytest.raises(asyncio.TimeoutError):
+        run()
+    assert actions == ["step"]

@@ -175,7 +175,7 @@ def build_api_model(
         return provider_cls(**kwargs)
 
     if os.getenv("RPENT_QWEN_WAIT") == "1":
-        raise ValueError("RPENT_QWEN_WAIT requires revision 0780c23")
+        raise ValueError("RPENT_QWEN_WAIT is unsupported")
     return infer_model(model, provider_factory=_provider_factory)
 
 

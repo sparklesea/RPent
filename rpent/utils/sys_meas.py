@@ -14,62 +14,13 @@
 
 """Shared-RLDX serving queue, timing telemetry, and budget accounting for RoboCasa.
 
-Every switch is an environment variable that is unset (off) by default. Each call site tests its variable with
-``os.environ`` before it imports this module, so with every switch unset this module is never imported and the code
-runs as before. A set flag accepts "1" (on) or "0" (off); any other value raises, so a misspelt setting fails loudly.
-Call sites: robots/robocasa/env_server.py (RoboCasaEnvFacade.__init__, before robosuite.make),
-robots/robocasa/vla_server.py (main: before the model loads, and before serve), robots/robocasa/robot_spec.py
-(_spawn_vla_server: the agent's VLA RPC client), robots/robocasa/toolkit.py (RoboCasaToolkit.excluded_wait_s and
-resource_timing).
+FIFO orders predictions by connection acceptance. The server reports time from
+acceptance to compute start as queue time. While a prediction is outstanding,
+the client defers budget enforcement up to the transport timeout. Only measured
+queue time remains excluded after a reply. Missing timing earns no credit.
 
-Env server (the episode's robosuite process):
-  SYS_COUNTER_FIX=1         robocasa ``Counter.get_reset_regions`` deduplicates its left/right counter-top geoms in
-                            append order, ``list(dict.fromkeys(valid_geoms))``, instead of ``list(set(valid_geoms))``
-                            (robocasa/models/fixtures/counter.py:813), patched before ``robosuite.make``. The set
-                            iterates by object address, so the side a seeded draw picks varied per process.
-
-RLDX server (robots/robocasa/vla_server.py):
-  SYS_VLA_FIFO=1            ``vla.predict`` requests reach the model one at a time in strict arrival order (FifoGate)
-                            instead of the facade's RWLock write-lock race (rpc_facade.py:162-163, rwlock.py:48-59:
-                            ``notify_all`` wakes waiters in no fixed order). Arrival = the TCP accept, numbered in the
-                            server's single accept thread (TimedServer.process_request) before the request's thread
-                            starts and before its body is read or decoded. SYS_VLA_FIFO_SKIP_S (default 10): a
-                            connection still unread that long after its accept stops blocking the queue (logged).
-                            The http transport only.
-  SYS_VLA_TIMING=<path>     one JSONL row per ``vla.predict``: accept (arrival) and its number, body read, decode,
-                            FIFO turn, compute start (the RPC write lock held), compute end (after
-                            ``torch.cuda.synchronize()``), reply; batch size; CUDA allocated / per-request peak /
-                            reserved memory; live sessions. Session register / drop rows, FIFO skip rows.
-                            ``{port}`` and ``{pid}`` in the path are replaced.
-  Reported timing:          with SYS_VLA_TIMING, SYS_VLA_FIFO or SYS_VLA_QUEUE_EXCLUDE in the server's environment,
-                            every ``vla.predict`` reply envelope gains a ``sys_timing`` key next to ``ok`` /
-                            ``result``: queue_s = compute start - accept, compute_s = compute end - compute start,
-                            and the stamps. ``check_response`` reads only ``ok`` / ``error`` / ``traceback`` /
-                            ``result``, so clients that ignore the key are unaffected.
-  SYS_VLA_SEED=<int>        (replay tests) inside the write lock, before each predict, seed torch (CPU and CUDA),
-                            numpy and random with ``seed + k``, k = the request's ordinal in its session: the
-                            policy's initial noise (rldx/model/core/rldx.py:603, ``torch.randn`` on the default CUDA
-                            generator) then no longer depends on other sessions' requests.
-  SYS_VLA_MEM_FRACTION=<f>  ``torch.cuda.set_per_process_memory_fraction(f, 0)`` before the model loads.
-
-Agent process (rpent: planner, toolkit, RLDX skill and its VLA client):
-  SYS_VLA_QUEUE_EXCLUDE=1   the RoboCasa toolkit's ``excluded_wait_s()`` returns the summed server-reported
-                            ``queue_s`` of this process's ``vla.predict`` calls, so shared-RLDX queueing is excluded
-                            from the planner budget (``ActiveClock``) and the per-tool limit (``_watch_tool_time``), as
-                            the LIBERO toolkit does for its perception arbiter (robots/libero/toolkit.py). A wait is
-                            credited when its reply arrives (the client cannot split an in-flight request). The
-                            server must report timing (the switch in its environment, or SYS_VLA_TIMING /
-                            SYS_VLA_FIFO); replies without it are counted as missing, never guessed.
-  SYS_VLA_CLIENT_LOG=1      one JSONL row per ``vla.predict`` in ``<output dir>/sys_vla_client.jsonl`` (session id,
-                            send / receive time, the server's ``sys_timing``).
-  Either of the two:        the VLA client reads ``sys_timing`` (same request bytes, same result) and the toolkit's
-                            ``resource_timing()`` adds the VLA totals to the planner stats.
-
-How the base server queues: ``ThreadingHTTPServer`` runs each request in its own thread (rpent/utils/rpc/http_rpc.py
-207-224, one connection per request); the handler reads and decodes the body (http_rpc.py:178-185), then
-``vla.predict``, which is not in ``_readonly_methods`` (vla_server.py:97), takes the facade's exclusive RWLock write
-lock (rpc_facade.py:162-163). RLDXPolicy holds its own ``_infer_lock`` around the forward pass
-(rldx/policy/policy_runtime.py:383-384). One request is on the model at a time, batch size 1.
+SYS_VLA_TIMING supports {port} and {pid} in its JSONL path. SYS_VLA_CLIENT_LOG
+writes per-request timings in the episode directory. All switches default off.
 """
 
 from __future__ import annotations
@@ -83,8 +34,6 @@ import re
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from typing import Any, Callable
 
 from rpent.utils.logging import get_logger
@@ -701,21 +650,10 @@ class VlaServerTiming:
 
 
 def _timed_server_classes():
-    from rpent.utils.rpc.http_rpc import (
-        HttpRpcServer,
-        _from_json,
-        _HttpRpcHandler,
-        _NumpyEncoder,
-        logger,
-    )
-    from rpent.utils.rpc.rpc_facade import make_error_response
+    from rpent.utils.rpc.http_rpc import HttpRpcServer, _HttpRpcHandler
 
     class TimedHandler(_HttpRpcHandler):
-        """``_HttpRpcHandler.do_POST`` (http_rpc.py:172-204) line for line, plus time stamps, the FIFO gate (when on)
-        and, for a ``vla.predict`` that reached the model, the ``sys_timing`` envelope key."""
-
         def do_POST(self) -> None:
-            timing: VlaServerTiming = self.server.sys_timing  # type: ignore[attr-defined]
             gate: FifoGate | None = self.server.sys_gate  # type: ignore[attr-defined]
             t_post = CLOCK.now()
             # one request per connection (HttpRpcClient, HTTP/1.0): the accept stamp and number are consumed here, a
@@ -735,21 +673,15 @@ def _timed_server_classes():
             }
             _REQ.ctx = ctx
             try:
-                self._timed_post(timing, gate, ctx)
+                super().do_POST()
             finally:
                 _REQ.ctx = None
                 if gate is not None and aseq is not None:
                     gate.resolve(aseq)
 
-        def _timed_post(
-            self, timing: VlaServerTiming, gate: FifoGate | None, ctx: dict[str, Any]
-        ) -> None:
-            if self.path != "/call":
-                self.send_response(404)
-                self.end_headers()
-                return
-            content_length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(content_length) if content_length > 0 else b""
+        def _handle_body(self, body: bytes) -> dict:
+            ctx = _REQ.ctx
+            gate = self.server.sys_gate
             ctx["t_body"], ctx["bytes_in"] = CLOCK.now(), len(body)
             aseq = ctx.get("aseq")
             gated = gate is not None and aseq is not None
@@ -759,52 +691,40 @@ def _timed_server_classes():
                     gate.mark_predict(aseq)
                 elif peeked is not None:
                     gate.resolve(aseq)  # not a predict: never blocks the queue
-            method = None
-            try:
-                request = json.loads(body)
-                method = request["method"]
-                if gated and method != PREDICT:
-                    gate.resolve(aseq)
-                args = tuple(_from_json(v) for v in request.get("args", []))
-                kwargs = {
-                    k: _from_json(v) for k, v in request.get("kwargs", {}).items()
-                }
-                session_id = request.get("session_id")
-                ctx.update(t_decoded=CLOCK.now(), method=method, sid=session_id)
-                turn = gated and method == PREDICT
-                if turn:
-                    ctx["fifo_wait_s"] = gate.acquire(aseq)
-                    ctx["t_turn"] = CLOCK.now()
-                try:
-                    if session_id is None:
-                        result = self.server.dispatch(method, args, kwargs)  # type: ignore[attr-defined]
-                    else:
-                        result = self.server.dispatch(  # type: ignore[attr-defined]
-                            method, args, kwargs, session_id=session_id
-                        )
-                finally:
-                    if turn:
-                        gate.release(aseq)
-                response: dict = {"ok": True, "result": result}
-            except Exception as exc:
-                response = make_error_response(exc)
-            pred = ctx.get("predict")
-            if method == PREDICT and pred is not None:
-                response["sys_timing"] = timing.envelope(ctx, pred)
+            response = super()._handle_body(body)
+            if ctx.get("predict") is not None:
+                response["sys_timing"] = self.server.sys_timing.envelope(
+                    ctx, ctx["predict"]
+                )
+            return response
 
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
+        def _dispatch(self, method, args, kwargs, session_id):
+            ctx = _REQ.ctx
+            ctx.update(t_decoded=CLOCK.now(), method=method, sid=session_id)
+            gate = self.server.sys_gate
+            if gate is None or method != PREDICT:
+                if gate is not None:
+                    gate.resolve(ctx["aseq"])
+                return super()._dispatch(method, args, kwargs, session_id)
+            ctx["fifo_wait_s"] = gate.acquire(ctx["aseq"])
+            ctx["t_turn"] = CLOCK.now()
             try:
-                payload = json.dumps(response, cls=_NumpyEncoder).encode("utf-8")
-                ctx["t_encoded"], ctx["bytes_out"] = CLOCK.now(), len(payload)
-                self.wfile.write(payload)
-            except (BrokenPipeError, ConnectionResetError) as exc:
-                logger.debug("rpc http write failed: %s", exc)
-                ctx["write_error"] = str(exc)
+                return super()._dispatch(method, args, kwargs, session_id)
+            finally:
+                gate.release(ctx["aseq"])
+
+        def _write_payload(self, payload: bytes) -> str | None:
+            ctx = _REQ.ctx
+            ctx.update(t_encoded=CLOCK.now(), bytes_out=len(payload))
+            ctx["write_error"] = super()._write_payload(payload)
+            return ctx["write_error"]
+
+        def _write_response(self, response: dict) -> None:
+            super()._write_response(response)
+            ctx = _REQ.ctx
             ctx["t_reply"] = CLOCK.now()
-            if method == PREDICT:
-                timing.log_predict(ctx, response.get("ok"))
+            if ctx.get("method") == PREDICT:
+                self.server.sys_timing.log_predict(ctx, response.get("ok"))
 
     class TimedServer(HttpRpcServer):
         """``HttpRpcServer`` that stamps (and, with FIFO, numbers) each connection when it is accepted, in the
@@ -934,6 +854,7 @@ def attach_vla_server(facade: Any, *, port: int | None) -> VlaServerTiming | Non
 
 # --------------------------------------------------------------------------------------------- (c) client side
 _ACC_LOCK = threading.Lock()
+_PENDING: dict[object, tuple[float, float]] = {}
 _ACC: dict[str, float] = {
     "predicts": 0,
     "with_timing": 0,
@@ -946,9 +867,12 @@ _ACC: dict[str, float] = {
 
 
 def vla_queue_wait_s() -> float:
-    """Summed server-reported queue_s of this process's completed vla.predict calls."""
+    """Confirmed queue time plus bounded provisional credit for pending RPCs."""
     with _ACC_LOCK:
-        return float(_ACC["queue_s"])
+        now = CLOCK.now()
+        return _ACC["queue_s"] + sum(
+            min(now - start, limit) for start, limit in _PENDING.values()
+        )
 
 
 def vla_client_totals() -> dict[str, Any]:
@@ -972,18 +896,9 @@ def _finite_nonneg(value: Any) -> float | None:
 
 
 def _timed_client_class():
-    from rpent.utils.rpc.http_rpc import (
-        DEFAULT_TIMEOUT_S,
-        HttpRpcClient,
-        _from_json,
-        _NumpyEncoder,
-    )
-    from rpent.utils.rpc.rpc_client import RpcError, check_response
+    from rpent.utils.rpc.http_rpc import HttpRpcClient
 
     class TimedHttpRpcClient(HttpRpcClient):
-        """``HttpRpcClient`` whose ``call`` is ``HttpRpcClient.call`` (http_rpc.py:99-140) line for line: the same
-        request bytes and the same result or error. For ``vla.predict`` it also records the reply's ``sys_timing``."""
-
         def __init__(
             self,
             base_url: str,
@@ -995,67 +910,40 @@ def _timed_client_class():
             self._sys_log = _Jsonl(log_path) if log_path else None
             self._sys_seq = 0
 
-        def call(
-            self,
-            method: str,
-            args: tuple = (),
-            kwargs: dict | None = None,
-            *,
-            timeout_s: float | None = None,
-        ) -> Any:
-            payload = {
-                "method": method,
-                "args": list(args),
-                "kwargs": kwargs or {},
-                "session_id": self._session_id,
-            }
-            body = json.dumps(payload, cls=_NumpyEncoder).encode("utf-8")
-            url = f"{self._base_url}/call"
-            request_timeout = timeout_s if timeout_s is not None else DEFAULT_TIMEOUT_S
-
-            req = urllib.request.Request(
-                url,
-                data=body,
-                headers={"Content-Type": "application/json"},
-                method="POST",
+        def _post(self, method: str, body: bytes, request_timeout: float) -> dict:
+            if method != PREDICT:
+                return super()._post(method, body, request_timeout)
+            started = CLOCK.now()
+            token = object()
+            with _ACC_LOCK:
+                _PENDING[token] = (started, request_timeout)
+            try:
+                response = super()._post(method, body, request_timeout)
+            except BaseException as exc:
+                self._sys_record(
+                    token,
+                    started,
+                    CLOCK.now(),
+                    None,
+                    ok=False,
+                    error=str(exc)[:200],
+                    size=len(body),
+                )
+                raise
+            fields = response if isinstance(response, dict) else {}
+            self._sys_record(
+                token,
+                started,
+                CLOCK.now(),
+                fields.get("sys_timing"),
+                ok=bool(fields.get("ok")),
+                size=len(body),
             )
-            t_send = CLOCK.now()
-            try:
-                open_request = (
-                    self._opener.open if self._opener else urllib.request.urlopen
-                )
-                with open_request(req, timeout=request_timeout) as resp:
-                    raw = resp.read()
-            except urllib.error.HTTPError as exc:
-                raw = exc.read()
-            except OSError as exc:
-                if method == PREDICT:
-                    self._sys_record(
-                        t_send,
-                        CLOCK.now(),
-                        None,
-                        ok=False,
-                        error=str(exc)[:200],
-                        size=len(body),
-                    )
-                raise RpcError(method, f"HTTP request failed: {exc}") from exc
-            t_recv = CLOCK.now()
-
-            try:
-                response = _from_json(json.loads(raw))
-            except json.JSONDecodeError as exc:
-                raise RpcError(method, f"invalid JSON response: {exc}") from exc
-
-            if method == PREDICT:
-                sys_timing = (
-                    response.get("sys_timing") if isinstance(response, dict) else None
-                )
-                ok = bool(isinstance(response, dict) and response.get("ok"))
-                self._sys_record(t_send, t_recv, sys_timing, ok=ok, size=len(body))
-            return check_response(response, method)
+            return response
 
         def _sys_record(
             self,
+            token: object,
             t_send: float,
             t_recv: float,
             sys_timing: Any,
@@ -1068,6 +956,7 @@ def _timed_client_class():
             queue = _finite_nonneg(timing.get("queue_s")) if timing else None
             compute = _finite_nonneg(timing.get("compute_s")) if timing else None
             with _ACC_LOCK:
+                _PENDING.pop(token)
                 self._sys_seq += 1
                 seq = self._sys_seq
                 _ACC["predicts"] += 1

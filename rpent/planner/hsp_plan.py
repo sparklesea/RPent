@@ -50,14 +50,6 @@ The paper's three layers, as this wrapper runs them:
   the relations of the sub-goal's objects, the agent and its place (``hops`` =
   1) updated in the last ``tau`` = 5 steps.
 
-The pre-registered sensitivity variant (``RPENT_BASELINE=hsp_plan_sens``,
-:class:`HspPlanSensModel`, :meth:`HspParams.sensitivity`) changes three
-things and nothing else: the step limits fit the full replanning budget into
-the protocol's turn cap (25 and 15); the executor's corpus reads stay in the
-bounded context across sub-goal changes (``keep_corpus_reads``); an executor
-``finish(success)`` while the plan runs and the task is not done is a
-``[SUBGOAL DONE]`` report (``finish_as_report``).
-
 Where the paper leaves a value or a mechanism open (the sub-goal step limit,
 the verification attempts, what "state unchanged" and "invalid action" mean for
 the robot's tools, how sub-goal completion is detected), the choice is listed
@@ -73,11 +65,9 @@ from typing import Any
 
 from pydantic_ai.messages import (
     ModelMessage,
-    ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
-    ToolReturnPart,
 )
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
@@ -87,7 +77,6 @@ from rpent.planner.baselines import (
     FINGERS_M,
     PLANNER_LABEL,
     READ_TEMPLATE_KEYS,
-    READ_TOOLS,
     BaselineModel,
     Observation,
     PlannerCall,
@@ -113,10 +102,6 @@ ENDINGS = (
     "giveup",
     "plan_exhausted",
 )
-#: The sensitivity variant's switches (HspParams fields that are off for hsp_plan).
-SENSITIVITY_SWITCHES = ("keep_corpus_reads", "finish_as_report")
-#: The text that marks the executor's earlier corpus reads kept across sub-goal changes (the variant).
-EARLIER_READS_LABEL = "[harness] Memory and guide files you read earlier in this episode, kept across sub-goal changes:"
 #: The template keys a prompt set must define.
 TEMPLATE_KEYS = (
     "plan",
@@ -143,36 +128,9 @@ class HspParams:
     plan_fallback_request: int = 6
     #: Rounds of corpus file reads one planning round may hand to the agent.
     planner_read_rounds: int = 3
-    #: Sensitivity variant: the executor's corpus reads stay in the bounded context across sub-goal changes.
-    keep_corpus_reads: bool = False
-    #: Sensitivity variant: an executor finish(success) while the plan runs (task not done) is a [SUBGOAL DONE].
-    finish_as_report: bool = False
 
     def config(self) -> dict[str, Any]:
-        out = dataclasses.asdict(self)
-        # The variant's switches appear only when on, so hsp_plan's config row is unchanged.
-        for key in SENSITIVITY_SWITCHES:
-            if not out[key]:
-                del out[key]
-        return out
-
-    @classmethod
-    def sensitivity(cls, turn_cap: int = 100) -> HspParams:
-        """The pre-registered sensitivity variant's values (the rules are in the port specification).
-
-        The full replanning budget fits the protocol's turn cap: ``subgoal_steps =
-        floor(turn_cap / (max_replans + 1))``; ``stagnation_steps`` keeps the paper's
-        30-of-50 ratio: ``round(30 * subgoal_steps / 50)``.
-        """
-        base = cls()
-        steps = turn_cap // (base.max_replans + 1)
-        return dataclasses.replace(
-            base,
-            subgoal_steps=steps,
-            stagnation_steps=round(30 * steps / 50),
-            keep_corpus_reads=True,
-            finish_as_report=True,
-        )
+        return dataclasses.asdict(self)
 
 
 @dataclasses.dataclass
@@ -642,53 +600,7 @@ class HspPlanModel(BaselineModel):
     def _bounded(self, messages: list[ModelMessage]) -> list[ModelMessage]:
         if self.ctx_start <= 1 or self.ctx_start >= len(messages):
             return messages
-        kept = (
-            self._earlier_reads(messages[1 : self.ctx_start])
-            if self.p.keep_corpus_reads
-            else []
-        )
-        return [messages[0], *kept, *messages[self.ctx_start :]]
-
-    def _earlier_reads(self, dropped: list[ModelMessage]) -> list[ModelMessage]:
-        """The executor's corpus reads among ``dropped`` turns, as one labeled exchange (the variant).
-
-        A read is a ``READ_TOOLS`` call of a worker turn whose ``path`` the robot
-        marks as the corpus or the guides (``corpus_path``), with its tool return.
-        The latest read of each (tool, path) is kept, in the order of the reads.
-        """
-        if self.corpus_path is None:
-            return []
-        returns = {
-            part.tool_call_id: part
-            for message in dropped
-            if isinstance(message, ModelRequest)
-            for part in message.parts
-            if isinstance(part, ToolReturnPart)
-        }
-        latest: dict[tuple[str, str], ToolCallPart] = {}
-        for message in dropped:
-            if not isinstance(message, ModelResponse) or _planner_read(message):
-                continue
-            for part in message.parts:
-                if (
-                    not isinstance(part, ToolCallPart)
-                    or part.tool_name not in READ_TOOLS
-                ):
-                    continue
-                try:
-                    path = str(part.args_as_dict().get("path") or "")
-                except ValueError:
-                    continue
-                if self.corpus_path(path) and part.tool_call_id in returns:
-                    latest.pop((part.tool_name, path), None)
-                    latest[(part.tool_name, path)] = part
-        if not latest:
-            return []
-        calls = list(latest.values())
-        return [
-            ModelResponse(parts=[TextPart(EARLIER_READS_LABEL), *calls]),
-            ModelRequest(parts=[returns[c.tool_call_id] for c in calls]),
-        ]
+        return [messages[0], *messages[self.ctx_start :]]
 
     def _agent_state(self) -> str:
         own = [
@@ -732,20 +644,9 @@ class HspPlanModel(BaselineModel):
             failed=SUBGOAL_FAILED,
         )
 
-    def _finish_report(self, finish: Mapping[str, Any]) -> bool:
-        """Whether a ``finish`` is the variant's [SUBGOAL DONE] report (success claimed while the plan runs)."""
-        return (
-            self.p.finish_as_report
-            and str(finish.get("status", "")).lower() == "success"
-            and not self.success
-            and self.current < len(self.subgoals)
-        )
-
     def _classify(self, response: ModelResponse) -> str | None:
         finish = finish_args(response)
         if finish is not None:
-            if self._finish_report(finish):
-                return "hsp_report"
             if str(finish.get("status", "")).lower() == "success" or self.success:
                 return None
             return "hsp_giveup"
@@ -779,9 +680,7 @@ class HspPlanModel(BaselineModel):
         self._begin((why, detail))
         return True
 
-    def _achieved(
-        self, messages: list[ModelMessage], detail: str, *, via: str | None = None
-    ) -> None:
+    def _achieved(self, messages: list[ModelMessage], detail: str) -> None:
         sub = self.subgoals[self.current]
         if sub.action is not None:
             self.believed = pddl.apply(self.believed, sub.action)
@@ -797,7 +696,6 @@ class HspPlanModel(BaselineModel):
             steps=self.steps_used,
             unchanged=self.unchanged,
             detail=detail[:600],
-            **({"via": via} if via else {}),
         )
         self._start(self.current + 1, messages)
 
@@ -892,13 +790,6 @@ class HspPlanModel(BaselineModel):
             )
             finish = finish_args(response)
             if finish is not None:
-                if self._finish_report(finish):
-                    # The variant: a success claim while the plan runs is a [SUBGOAL DONE] (not executed).
-                    summary = str(finish.get("summary", ""))[:400]
-                    self._achieved(
-                        messages, f"finish(success): {summary}", via="finish"
-                    )
-                    continue
                 if str(finish.get("status", "")).lower() == "success" or self.success:
                     return self._executed(response)
                 if not self._fail("giveup", str(finish.get("summary", ""))):
@@ -925,22 +816,6 @@ class HspPlanModel(BaselineModel):
                     continue
             return self._executed(response)
         raise RuntimeError("HSP-Plan routing did not settle")
-
-
-class HspPlanSensModel(HspPlanModel):
-    """The pre-registered sensitivity variant of HSP-Plan (``RPENT_BASELINE=hsp_plan_sens``).
-
-    The same method, prompts, domain, planner and event schema (its events are
-    ``hsp_plan`` rows) with :meth:`HspParams.sensitivity`.
-    """
-
-    name = "hsp_plan_sens"
-    mark_key = "hsp_plan"
-
-    def __init__(
-        self, *args: Any, params: HspParams | None = None, **kwargs: Any
-    ) -> None:
-        super().__init__(*args, params=params or HspParams.sensitivity(), **kwargs)
 
 
 def _planner_read(response: ModelResponse) -> bool:

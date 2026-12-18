@@ -133,6 +133,9 @@ def test_search_seed_metadata_must_agree(tmp_path):
     path = tmp_path / "CloseFridge.json"
     source = {"folder": str(tmp_path), "name": "{task}.json"}
     tasks = [("atomic", "CloseFridge")]
+    path.write_text(json.dumps({**_rule_file(K63, 1), "task": "OpenDrawer"}))
+    with pytest.raises(SystemExit, match="another task"):
+        FT.read_rules(source, tasks, allow_off_ladder=False)
     path.write_text(json.dumps({**_rule_file(K63, 1), "search_seed": 7}))
     with pytest.raises(SystemExit, match="disagrees with product seed 11"):
         FT.read_rules(source, tasks, allow_off_ladder=False, search_seed=11)

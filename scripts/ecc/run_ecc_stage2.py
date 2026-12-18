@@ -29,6 +29,9 @@ else:
     from run_escalation_batch80 import TASKS, launch, prune_npz, write_json
 
 
+from scripts.race_metrics import sum_known  # noqa: E402
+
+
 def ladder(k_max: int) -> list[tuple[bool, int, int]]:
     k = k_max // 2
     return [
@@ -44,15 +47,6 @@ def ladder(k_max: int) -> list[tuple[bool, int, int]]:
 def config_name(i: int, cfg) -> str:
     plan, k, n = cfg
     return f"c{i + 1}_{'gptplan' if plan else 'qwenplan'}_K{k}_N{n}"
-
-
-def gpt_calls(out: Path) -> int:
-    path = out / "escalation.jsonl"
-    if not path.exists():
-        return 0
-    return sum(
-        json.loads(line).get("role") == "senior" for line in path.open() if line.strip()
-    )
 
 
 def run_episode(
@@ -84,7 +78,6 @@ def run_episode(
     env.pop("PLANNER_MODE", None)
     res = launch(out, suite, task, seed, label, "run_escalation_smoke.sh", env, cfg)
     res.update(worker_model=model, config={"gpt_plan": plan, "K": k, "N": n})
-    res["gpt_calls"] = gpt_calls(out)
     write_json(out / "result.json", res)
     prune_npz(out)
     return res
@@ -149,6 +142,8 @@ def search(
                             for key in (
                                 "success",
                                 "gpt_calls",
+                                "gpt_cost_usd",
+                                "wall_s",
                                 "turns",
                                 "finish_status",
                                 "last_error",
@@ -171,7 +166,7 @@ def search(
                     "config": names[i],
                     "solved_in_search": res["success"],
                     "episodes": len(history),
-                    "gpt_calls_in_search": sum(h["gpt_calls"] for h in history),
+                    "gpt_calls_in_search": sum_known(history, "gpt_calls"),
                     "history": history,
                     "written_at": datetime.now(timezone.utc),
                 }
@@ -240,11 +235,14 @@ def main() -> None:
             ap.error(f"Incompatible settings in {path}. Use a new run directory.")
     write_json(path, batch)
     rules = search(args, tasks)
+    trials = [trial for rule in rules for trial in rule["history"]]
     summary = {
         "tasks": len(rules),
+        "gpt_cost_usd": sum_known(trials, "gpt_cost_usd"),
+        "worker_elapsed_s": sum_known(trials, "wall_s"),
         "solved_in_search": sum(r["solved_in_search"] for r in rules),
         "episodes": sum(r["episodes"] for r in rules),
-        "gpt_calls_in_search": sum(r["gpt_calls_in_search"] for r in rules),
+        "gpt_calls_in_search": sum_known(rules, "gpt_calls_in_search"),
         "chosen_config_counts": Counter(r["config"] for r in rules),
     }
     write_json(args.run_dir / "summary.json", summary)

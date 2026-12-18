@@ -7,6 +7,6 @@ unset RPENT_ESCALATION
 qwen_worker
 : "${LINGBOT_MODEL_PATH:?}"
 memory_args=(--memory-profile local --memory-dir "${MEMORY_DIR:?}")
-run_episode --explore \
+run_episode --explore --no-auto-merge-memory \
   --explore-sessions "${EXPLORE_SESSIONS:-5}" \
   --explore-attempts-per-session "${EXPLORE_ATTEMPTS:-3}"
