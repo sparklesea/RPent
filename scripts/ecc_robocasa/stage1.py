@@ -22,7 +22,7 @@ its own staging corpus. When a task's cell is final, its edge product (the
 inbox drafts, Qwen's audit and the exported recipe) is captured. A solved task
 whose audit and recipe both exist replaces the cloud task files; any other task
 keeps them. After the last task the corpus is assembled from a fresh copy of the
-cloud corpus in Target50 order and frozen with sha256 hashes for stages 2-3.
+cloud corpus in Target50 order and frozen with sha256 hashes for search and evaluation.
 
 Dry run by default (prints the plan); ``run --go`` launches. See README.md.
 """
@@ -46,24 +46,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.ecc_robocasa import common as C  # noqa: E402
+from scripts.ecc_robocasa import runner  # noqa: E402
 
 PRODUCT_SCHEMA = "rc-ecc-s1-product/1"
 SPLIT = "target"  # RoboCasa environment split of every Target50 cell
 FILE_TOOLS = ("read_text_file", "write_text_file", "list_dir")
-#: Environment names never inherited from the operator's shell by an episode.
-SCRUB_PREFIXES = ("ECC_RC_", "RPENT_", "ABL_", "RLDX_", "OPENAI_", "MUJOCO_", "VLA_")
-SCRUB_NAMES = (
-    "PYTHONPATH",
-    "CUDA_VISIBLE_DEVICES",
-    "PYOPENGL_PLATFORM",
-    "__EGL_VENDOR_LIBRARY_FILENAMES",
-    "LP_NUM_THREADS",
-    "HF_HOME",
-    "HF_HUB_CACHE",
-    "ROBOCASA_ASSETS_PATH",
-    "MEMORY_CORPUS",
-    "RC_GPU",
-)
 
 
 def cell_tag(task: str, seed: int) -> str:
@@ -75,47 +62,6 @@ def cell_tag(task: str, seed: int) -> str:
 # ---------------------------------------------------------------------------
 
 
-def torch_lib(cfg: Mapping[str, Any]) -> str:
-    if cfg["paths"].get("torch_lib"):
-        return cfg["paths"]["torch_lib"]
-    venv = Path(cfg["paths"]["venv"])
-    found = sorted(venv.glob("lib/python3*/site-packages/torch/lib"))
-    return (
-        str(found[0]) if found else str(venv / "lib/python3.10/site-packages/torch/lib")
-    )
-
-
-def base_env(
-    cfg: Mapping[str, Any], parent: Mapping[str, str] | None = None
-) -> dict[str, str]:
-    """The runner's environment minus stale experiment variables, plus the episode extras."""
-    env = {
-        k: v
-        for k, v in dict(os.environ if parent is None else parent).items()
-        if not k.startswith(SCRUB_PREFIXES) and k not in SCRUB_NAMES
-    }
-    env.update({str(k): str(v) for k, v in cfg["episode"]["env"].items()})
-    paths = cfg["paths"]
-    if paths.get("venv"):
-        env["PATH"] = f"{paths['venv']}/bin:{env.get('PATH', '/usr/bin:/bin')}"
-    env.update(
-        CUDA_DEVICE_ORDER="PCI_BUS_ID",
-        PYTHONDONTWRITEBYTECODE="1",
-        RC_RENDER="cpu",
-        RC_LP_THREADS=str(cfg["episode"]["lp_threads"]),
-        ECC_RC_CODE_DIR=str(paths.get("code_dir") or ""),
-        ECC_RC_VENV=str(paths.get("venv") or ""),
-        ECC_RC_ALLOWED_GPUS=" ".join(str(g) for g in cfg["gpus"]["allowed"]),
-        ECC_RC_ASSETS=str(paths.get("assets") or ""),
-        ECC_RC_HF_HOME=str(paths.get("hf_home") or ""),
-        ECC_RC_CKPT=str(paths.get("rldx_checkpoint") or ""),
-        ECC_RC_CUDA_LIB=str(paths["cuda_lib"]),
-        ECC_RC_TORCH_LIB=torch_lib(cfg) if paths.get("venv") else "",
-        ECC_RC_TORCH_ARCH=str(cfg["episode"]["torch_cuda_arch_list"]),
-    )
-    return env
-
-
 def episode_env(
     cfg: Mapping[str, Any],
     job: C.Job,
@@ -124,36 +70,15 @@ def episode_env(
     parent: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Everything the exploration launcher needs; it sources the credentials file itself."""
-    s1, cred, worker, senior = (
-        cfg["stage1"],
-        cfg["credentials"],
-        cfg["worker"],
-        cfg["senior"],
-    )
+    s1 = cfg["stage1"]
     timeout = s1["session_timeout_s_by_split"].get(job.split, s1["session_timeout_s"])
-    env = base_env(cfg, parent)
+    env = runner.launch_env(cfg, endpoint, n, parent)
     env.update(
-        RC_GPU=str(endpoint.gpu),
-        VLA_ENDPOINT=endpoint.url,
-        ECC_RC_TRY=str(n),
-        ECC_RC_CRED_FILE=str(cred.get("file") or ""),
-        ECC_RC_WORKER_KEY_VAR=str(cred.get("worker_key_var") or ""),
-        ECC_RC_SENIOR_BASE_URL_VAR=str(cred.get("senior_base_url_var") or ""),
-        ECC_RC_SENIOR_KEY_VAR=str(cred.get("senior_key_var") or ""),
-        ECC_RC_WORKER_BASE_URL=str(worker.get("base_url") or ""),
-        ECC_RC_WORKER_MODEL=str(worker["model"]),
-        ECC_RC_WORKER_EFFORT=str(worker["reasoning_effort"]),
-        ECC_RC_SENIOR_MODEL=str(senior["model"]),
-        ECC_RC_SENIOR_EFFORT=str(senior["reasoning_effort"]),
-        ECC_RC_CHECKIN=str(senior["checkin"]),
-        ECC_RC_MAX_SHARE=str(senior["max_share"]),
+        ECC_RC_CHECKIN=str(cfg["senior"]["checkin"]),
         ECC_RC_SESSIONS=str(s1["sessions"]),
         ECC_RC_ATTEMPTS=str(s1["attempts_per_session"]),
         ECC_RC_SESSION_TIMEOUT_S=str(int(timeout)),
-        ECC_RC_MAX_TURNS=str(cfg["episode"]["max_turns"]),
         ECC_RC_LIST_MEMORY="1" if s1["list_memory"] else "0",
-        ECC_RC_LLVMPIPE_SCRIPT=str(cfg["paths"].get("llvmpipe_index_script") or ""),
-        ECC_RC_MESA_EGL_VENDOR=str(cfg["paths"]["mesa_egl_vendor_json"]),
     )
     return env
 
@@ -907,7 +832,7 @@ def freeze(
 
 
 def verify(product: Path) -> dict[str, Any]:
-    """Recompute the product's hashes (what stages 2-3 do before reading it)."""
+    """Recompute the product's hashes."""
     doc = C.read_json(product / "PRODUCT.json")
     if not doc or doc.get("schema") != PRODUCT_SCHEMA:
         return {"ok": False, "error": "no PRODUCT.json with the stage-1 schema"}
@@ -947,25 +872,6 @@ def verify(product: Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def select_tasks(
-    cfg: Mapping[str, Any], args: argparse.Namespace
-) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-    all_tasks = C.load_target50(cfg["paths"]["code_dir"])
-    wanted = [
-        t
-        for t in (args.tasks.split(",") if args.tasks else cfg["stage1"]["tasks"])
-        if t
-    ]
-    known = {task for _, task in all_tasks}
-    unknown = [t for t in wanted if t not in known]
-    if unknown:
-        raise SystemExit(f"unknown tasks: {unknown}")
-    tasks = [row for row in all_tasks if not wanted or row[1] in wanted]
-    if args.limit:
-        tasks = tasks[: args.limit]
-    return tasks, all_tasks
-
-
 def budget(cfg: Mapping[str, Any]) -> dict[str, Any]:
     s1 = cfg["stage1"]
     return {
@@ -996,19 +902,6 @@ def corpus_summary(cloud: Path) -> dict[str, Any]:
         ),
         "global": sorted(f for f in files if f.startswith("global/")),
     }
-
-
-def runner_origin(code_dir: str | Path) -> dict[str, Any]:
-    """Where this runner imported ``rpent`` and the RoboCasa memory code from (publishing uses them)."""
-    import robots.robocasa.memory as memory
-    import rpent
-
-    root = os.path.realpath(str(code_dir)) + os.sep
-    found = {
-        "rpent": os.path.realpath(rpent.__file__),
-        "robots.robocasa.memory": os.path.realpath(memory.__file__),
-    }
-    return {"ok": all(v.startswith(root) for v in found.values()), **found}
 
 
 def make_manifest(
@@ -1046,42 +939,10 @@ def make_manifest(
     }
 
 
-def check_resume(
-    manifest: dict[str, Any], fresh: Mapping[str, Any], allow_code_change: bool
-) -> list[str]:
-    problems = []
-    if manifest["experiment_sha256"] != fresh["experiment_sha256"]:
-        problems.append(
-            "experiment settings (worker/senior/episode/stage1) differ from the run's manifest"
-        )
-    if [t["task"] for t in manifest["tasks"]] != [t["task"] for t in fresh["tasks"]]:
-        problems.append("task list differs from the run's manifest")
-    if manifest["cloud_corpus"]["tree_sha256"] != fresh["cloud_corpus"]["tree_sha256"]:
-        problems.append("cloud corpus differs from the run's manifest")
-    if (
-        manifest["code"]["tree_sha256"] != fresh["code"]["tree_sha256"]
-        and not allow_code_change
-    ):
-        problems.append(
-            "code differs from the run's manifest (pass --allow-code-change to accept and record it)"
-        )
-    return problems
-
-
-def run_layout(cfg: Mapping[str, Any], args: argparse.Namespace) -> C.RunLayout:
-    if getattr(args, "run_root", None):
-        return C.RunLayout(Path(args.run_root).resolve())
-    if not args.run_id:
-        raise SystemExit("pass --run-id (or --run-root)")
-    return C.RunLayout(
-        Path(cfg["paths"]["runs_dir"]).resolve() / C.safe_name(args.run_id)
-    )
-
-
 def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
     """The dry run: everything --go would do, without creating or starting anything."""
     C.require(cfg, "paths.code_dir", "paths.cloud_corpus", "paths.runs_dir")
-    tasks, _ = select_tasks(cfg, args)
+    tasks, _ = runner.select_tasks(cfg, args, "stage1")
     s1 = cfg["stage1"]
     print(
         f"RC-ECC stage 1 plan (dry run; add --go to launch)\n  config   {cfg['_path']}"
@@ -1113,7 +974,7 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
         f"  retries  infra {s1['infra_retries']}, render {s1['render_retries']} per task (never counted as task failures)"
     )
     layout = (
-        run_layout(cfg, args)
+        runner.run_layout(cfg, args)
         if (args.run_id or getattr(args, "run_root", None))
         else None
     )
@@ -1125,193 +986,40 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
         )
         print(f"  run root {layout.root} ({state})")
     sched = cfg["scheduler"]
-    max_slots = min(args.max_slots or sched["max_slots"], sched["max_slots"])
     ceiling = C.launch_ceiling(
         sched, len(tasks), len(tasks), s1["infra_retries"], s1["render_retries"]
     )
-    print(
-        f"  slots    max {max_slots}; stagger {sched['launch_stagger_s']} s; launch ceiling {ceiling}; "
-        f"infra breaker {sched['infra_breaker']}; cost ceiling "
-        f"{'$%.0f' % sched['cost_ceiling_usd'] if sched['cost_ceiling_usd'] else 'off'}"
-    )
-    try:
-        usage = C.gpu_usage(cfg)
-    except (OSError, RuntimeError, Exception) as exc:  # noqa: BLE001 - dry run reports and goes on
-        usage = None
-        print(f"  GPUs     query failed: {exc}")
-    for ep in C.endpoints_from_config(cfg):
-        free = C.gpu_free(cfg, ep.gpu, usage)[1] if usage is not None else "not checked"
-        print(f"  endpoint {ep.name}: port {ep.port}, {ep.slots} slots; {free}")
-    cred = Path(cfg["credentials"].get("file") or "")
-    if cred.name:
-        info = (
-            f"exists, mode {oct(cred.stat().st_mode & 0o777)}"
-            if cred.is_file()
-            else "MISSING"
-        )
-        print(f"  credentials file {cred} ({info}; never read by the runner)")
-    if cfg["paths"].get("venv"):
-        env = {
-            **base_env(cfg),
-            "PYTHONPATH": cfg["paths"]["code_dir"],
-            "RPENT_REPO_ROOT": cfg["paths"]["code_dir"],
-        }
-        origin = C.import_origin(C.python_for(cfg), cfg["paths"]["code_dir"], env)
-        print(
-            f"  episode imports: {'OK' if origin.get('ok') else 'NOT FROM THE CODE DIR'} {origin}"
-        )
-    mine = runner_origin(cfg["paths"]["code_dir"])
-    print(
-        f"  runner imports:  {'OK' if mine['ok'] else 'NOT FROM THE CODE DIR'} {mine}"
-    )
+    runner.print_resources(cfg, args, ceiling)
     if tasks:
         split, task = tasks[0]
         job = C.Job(job_id=task, task=task, split=split, seed=s1["seed"], order=0)
         layout = layout or C.RunLayout(Path(cfg["paths"]["runs_dir"]) / "<run-id>")
         stage = Stage1(cfg, layout, tasks, tasks)
-        eps = C.endpoints_from_config(cfg)
-        argv, env = stage.launch(
-            job, 1, eps[0] if eps else C.Endpoint("gpuN", -1, 0, 0)
-        )
-        print(f"  first launch: {' '.join(argv)}")
-        shown = sorted(
-            k
-            for k in env
-            if k.startswith(("ECC_RC_", "RC_", "VLA_")) or k in cfg["episode"]["env"]
-        )
-        for k in shown:
-            print(f"    {k}={env[k]}")
+        runner.print_launch(cfg, stage, job)
     return 0
 
 
 def cmd_run(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     if not args.go:
         return print_plan(cfg, args)
-    C.require(
-        cfg,
-        "paths.code_dir",
-        "paths.venv",
-        "paths.cloud_corpus",
-        "paths.runs_dir",
-        "paths.assets",
-        "paths.hf_home",
-        "paths.rldx_checkpoint",
-        "paths.llvmpipe_index_script",
-        "credentials.file",
-        "credentials.worker_key_var",
-        "credentials.senior_base_url_var",
-        "credentials.senior_key_var",
-        "worker.base_url",
-        "endpoints",
-        "gpus.allowed",
-    )
-    if not Path(cfg["credentials"]["file"]).is_file():
-        raise SystemExit("credentials file missing")
-    try:
-        import numpy  # noqa: F401
-        import PIL  # noqa: F401
-    except ImportError:
-        raise SystemExit(
-            "run the runner with the venv's Python: the render-noise check needs numpy and Pillow"
-        )
-    layout = run_layout(cfg, args)
-    tasks, all_tasks = select_tasks(cfg, args)
+    runner.require_runtime(cfg, "endpoints", "paths.cloud_corpus")
+    layout = runner.run_layout(cfg, args)
+    tasks, all_tasks = runner.select_tasks(cfg, args, "stage1")
     fresh = make_manifest(cfg, layout.root.name, tasks)
     lock = C.acquire_lock(layout)  # noqa: F841 - held for the process lifetime
+    stage = Stage1(cfg, layout, tasks, all_tasks)
     if layout.manifest.exists():
-        manifest = C.read_json(layout.manifest)
-        problems = check_resume(manifest, fresh, args.allow_code_change)
-        if problems:
-            raise SystemExit("refusing to resume: " + "; ".join(problems))
-        if manifest["code"]["tree_sha256"] != fresh["code"]["tree_sha256"]:
-            manifest["history"].append(
-                {"at": C.now_iso(), "event": "code_changed", "code": fresh["code"]}
-            )
-        manifest["history"].append(
-            {"at": C.now_iso(), "event": "resumed", "pid": os.getpid()}
-        )
-        C.atomic_write_json(layout.manifest, manifest)
+        manifest = runner.resume_search(layout, fresh, args.allow_code_change)
     else:
-        env = {
-            **base_env(cfg),
-            "PYTHONPATH": cfg["paths"]["code_dir"],
-            "RPENT_REPO_ROOT": cfg["paths"]["code_dir"],
-        }
-        origin = C.import_origin(C.python_for(cfg), cfg["paths"]["code_dir"], env)
-        if not origin.get("ok"):
-            raise SystemExit(
-                f"episode processes would not import rpent/robots from the code dir: {origin}"
-            )
-        fresh["import_origin"] = origin
-        fresh["runner_import_origin"] = runner_origin(cfg["paths"]["code_dir"])
-        if not fresh["runner_import_origin"]["ok"]:
-            raise SystemExit(
-                f"the runner does not import from the code dir: {fresh['runner_import_origin']}"
-            )
-        stage = Stage1(cfg, layout, tasks, all_tasks)
+        fresh.update(runner.checked_origins(cfg))
         for _, task in tasks:
             stage.staging(task).parent.mkdir(parents=True, exist_ok=True)
             build_staging(
                 stage.cloud, task, stage.staging(task), cell_tag(task, stage.seed)
             )
-        C.atomic_write_json(
-            layout.root / "config.snapshot.json",
-            {k: v for k, v in cfg.items() if k != "_path"},
-        )
-        C.atomic_write_json(layout.manifest, fresh)
+        runner.save_new(cfg, layout, fresh)
         manifest = fresh
-    stage = Stage1(cfg, layout, tasks, all_tasks)
-    servers = C.ServerPool(
-        cfg, layout, base_env(cfg), lambda row: C.append_jsonl(layout.progress, row)
-    )
-    scheduler = C.Scheduler(
-        cfg,
-        layout,
-        stage,
-        servers,
-        infra_retries=cfg["stage1"]["infra_retries"],
-        render_retries=cfg["stage1"]["render_retries"],
-        max_slots=args.max_slots,
-    )
-    C.append_jsonl(
-        layout.progress,
-        {
-            "event": "start",
-            "pid": os.getpid(),
-            "tasks": len(tasks),
-            "max_slots": scheduler.max_slots,
-        },
-    )
-    if args.concurrency:
-        C.atomic_write_text(layout.concurrency, f"{args.concurrency}\n")
-    for job in stage.jobs():  # finish any capture an earlier runner did not complete
-        state = scheduler.state(job.job_id)
-        if state["final"]:
-            stage.on_final(job, state)
-    states = scheduler.all_states()
-    pending = not all(s["final"] for s in states.values())
-    up = servers.ensure(force_gpus=args.force_gpu or ()) if pending else []
-    print(
-        f"endpoints up: {[(ep.name, ep.url, ep.slots) for ep in up]}; "
-        f"down: {[(ep.name, ep.note) for ep in servers.endpoints if not ep.up]}",
-        flush=True,
-    )
-    result = "no_endpoint" if pending else "done"
-    try:
-        if up or scheduler.running(states):
-            # Cells cannot list tasks/ while they run, so another task's folder is not discoverable.
-            layout.tasks_dir.chmod(0o311)
-            result = scheduler.run()
-    finally:
-        still = scheduler.running(scheduler.all_states())
-        if not still:
-            layout.tasks_dir.chmod(0o755)
-            if cfg["servers"]["stop_on_exit"]:
-                servers.stop_all()
-        C.append_jsonl(
-            layout.progress, {"event": "end", "result": result, "running": len(still)}
-        )
-    print(f"runner finished: {result}", flush=True)
+    result = runner.run(stage, args, cfg["stage1"])
     if result == "done" and not args.no_freeze:
         print(json.dumps(freeze(stage, manifest), indent=2), flush=True)
     return 0 if result in ("done", "stopped") else 1
@@ -1320,7 +1028,7 @@ def cmd_run(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 def load_stage(
     cfg: dict[str, Any], args: argparse.Namespace
 ) -> tuple[C.RunLayout, dict[str, Any], Stage1]:
-    layout = run_layout(cfg, args)
+    layout = runner.run_layout(cfg, args)
     manifest = C.read_json(layout.manifest)
     if manifest is None:
         raise SystemExit(f"no run at {layout.root}")
@@ -1332,60 +1040,8 @@ def load_stage(
 def cmd_status(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     """Blind-safe overview: progress bar, per-split counts, endpoints, guards and cost."""
     layout, manifest, stage = load_stage(cfg, args)
-    states = {}
-    for job in stage.jobs():
-        state = C.read_json(layout.job_state(job.job_id)) or {
-            "job_id": job.job_id,
-            "split": job.split,
-            "tries": [],
-            "final": None,
-        }
-        if state["tries"] and state["tries"][-1].get("status") in (
-            "launching",
-            "running",
-        ):
-            pid = state["tries"][-1].get("pid")
-            state["tries"][-1]["alive"] = bool(pid and C.pid_alive(pid))
-        states[job.job_id] = state
-    holder = C.lock_holder(layout)
-    stop = C.read_json(layout.stop) if layout.stop.exists() else None
-    extra = [
-        f"runner: {'pid %s' % holder if holder else 'not running'}; "
-        f"stop file: {stop['reason'] if stop else 'absent'}"
-    ]
-    load: dict[str, int] = {}
-    for s in states.values():
-        if s["tries"] and s["tries"][-1].get("status") == "running":
-            name = s["tries"][-1].get("endpoint")
-            load[name] = load.get(name, 0) + 1
-    shown = []
-    for ep in C.endpoints_from_config(cfg):
-        info = C.read_json(layout.servers_dir / f"{ep.name}.json", {}) or {}
-        alive = bool(
-            info.get("pid") and C.pid_alive(info["pid"]) and not info.get("stopped_at")
-        )
-        shown.append(
-            f"{ep.name} {'up' if alive else 'down'} {load.get(ep.name, 0)}/{ep.slots}"
-        )
-    extra.append("endpoints: " + (", ".join(shown) or "none configured"))
-    launches = C.counted_launches(states)
-    ceiling = C.launch_ceiling(
-        cfg["scheduler"],
-        len(states),
-        len(states),
-        cfg["stage1"]["infra_retries"],
-        cfg["stage1"]["render_retries"],
-    )
-    extra.append(f"launches: {launches} of ceiling {ceiling}")
-    stale = [
-        j
-        for j, s in states.items()
-        if s["tries"] and s["tries"][-1].get("alive") is False
-    ]
-    if stale:
-        extra.append(
-            f"NOTE: {len(stale)} cell(s) marked running have no live process; the next --go scores them"
-        )
+    states = runner.status_states(stage)
+    extra = runner.status_lines(stage, states, cfg["stage1"])
     flagged = []
     for job in stage.jobs():
         rec = C.read_json(stage.record_path(job.task)) or {}
@@ -1435,38 +1091,8 @@ def cmd_status(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 
 
 def cmd_stop(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-    layout, _, stage = load_stage(cfg, args)
-    C.write_stop(layout, "operator", now=bool(args.now))
-    print(f"wrote {layout.stop}: no new launches; the runner drains and exits")
-    if args.now:
-        killed = C.kill_running(
-            layout,
-            [job.job_id for job in stage.jobs()],
-            grace_s=float(cfg["scheduler"]["kill_grace_s"]),
-        )
-        print(
-            f"stopped {killed} running cell(s); they are relaunched (not counted) on the next --go"
-        )
-    running = [
-        j.job_id
-        for j in stage.jobs()
-        if ((C.read_json(layout.job_state(j.job_id)) or {}).get("tries") or [{}])[
-            -1
-        ].get("status")
-        == "running"
-        and C.pid_alive(
-            ((C.read_json(layout.job_state(j.job_id)) or {}).get("tries") or [{}])[
-                -1
-            ].get("pid")
-        )
-    ]
-    if C.lock_holder(layout) is None and not running:
-        servers = C.ServerPool(
-            cfg, layout, {}, lambda row: C.append_jsonl(layout.progress, row)
-        )
-        servers.stop_all()
-        print("no runner and no running cell: stopped this run's RLDX servers")
-    return 0
+    _, _, stage = load_stage(cfg, args)
+    return runner.stop(stage, args.now)
 
 
 def cmd_assemble(cfg: dict[str, Any], args: argparse.Namespace) -> int:
@@ -1503,76 +1129,17 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    sub = ap.add_subparsers(dest="cmd")
-
-    def common_args(p: argparse.ArgumentParser) -> None:
-        p.add_argument(
-            "--config", help="TOML/JSON config outside the repo (or ECC_RC_CONFIG)"
-        )
-        p.add_argument("--run-id", help="run root name under paths.runs_dir")
-        p.add_argument("--run-root", help="explicit run root (instead of --run-id)")
-
-    for name in ("plan", "run"):
-        p = sub.add_parser(name, help="dry run (default) / launch with --go")
-        common_args(p)
-        p.add_argument(
-            "--tasks",
-            help="comma list of Target50 tasks (default: stage1.tasks or all 50)",
-        )
-        p.add_argument(
-            "--limit", type=int, default=0, help="first N tasks only (smoke)"
-        )
-        p.add_argument(
-            "--max-slots",
-            type=int,
-            default=0,
-            help="lower the concurrent-cell ceiling for this runner",
-        )
-        p.add_argument(
-            "--force-gpu",
-            type=int,
-            action="append",
-            help="start a server on this GPU without the free check",
-        )
-        p.add_argument(
-            "--concurrency",
-            type=int,
-            default=0,
-            help="write <run>/concurrency (live slot limit, at most max-slots) before launching",
-        )
-        p.add_argument(
-            "--go", action="store_true", help="really launch (otherwise print the plan)"
-        )
-        p.add_argument(
-            "--no-freeze",
-            action="store_true",
-            help="do not freeze the product when all tasks are final",
-        )
-        p.add_argument(
-            "--allow-code-change",
-            action="store_true",
-            help="resume although the code tree changed",
-        )
-    p = sub.add_parser("status", help="progress bar and per-split overview")
-    common_args(p)
-    p.add_argument(
-        "--tasks-table", action="store_true", help="also print one line per task"
-    )
-    p = sub.add_parser(
-        "stop", help="write the stop file (drain); --now also stops running cells"
-    )
-    common_args(p)
-    p.add_argument("--now", action="store_true")
+    sub = runner.commands(ap, "stage1")
     p = sub.add_parser(
         "assemble", help="assemble and validate the corpus from the final tasks so far"
     )
-    common_args(p)
+    runner.common_args(p)
     p.add_argument(
         "--out",
         help="keep the assembled corpus in this folder (default: validate only)",
     )
     p = sub.add_parser("freeze", help="freeze the stage-1 product (all tasks final)")
-    common_args(p)
+    runner.common_args(p)
     p.add_argument(
         "--allow-cross-task-writes",
         action="store_true",
@@ -1580,24 +1147,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p = sub.add_parser("verify", help="recompute a frozen product's hashes")
     p.add_argument("product")
-    args = ap.parse_args(argv)
-    if args.cmd in (None, "plan"):
-        args.go = False
-        args.cmd = "run"
-        for attr, default in (
-            ("tasks", None),
-            ("limit", 0),
-            ("max_slots", 0),
-            ("force_gpu", None),
-            ("concurrency", 0),
-            ("no_freeze", False),
-            ("allow_code_change", False),
-            ("run_id", None),
-            ("run_root", None),
-            ("config", None),
-        ):
-            if not hasattr(args, attr):
-                setattr(args, attr, default)
+    args = runner.parse_args(ap, argv)
     if args.cmd == "verify":
         return cmd_verify(args)
     cfg = C.load_config(C.config_path(args.config))

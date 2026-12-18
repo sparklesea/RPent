@@ -47,6 +47,7 @@ from scripts.ecc_robocasa import baseline_evidence as BE  # noqa: E402
 from scripts.ecc_robocasa import common as C  # noqa: E402
 from scripts.ecc_robocasa import cope_evidence as CE  # noqa: E402
 from scripts.ecc_robocasa import hybrid_episode as HE  # noqa: E402
+from scripts.ecc_robocasa import runner  # noqa: E402
 from scripts.ecc_robocasa import stage1 as S1  # noqa: E402
 from scripts.ecc_robocasa.scoring import (  # noqa: E402, F401
     _num,
@@ -84,8 +85,8 @@ IMAGE_CAP_LOG = "history images: at most {n} per request (RPENT_MAX_HISTORY_IMAG
 NO_IDS_LOG = "earlier response item ids are not sent back (RPENT_SEND_REASONING_IDS=0)"
 
 FT_DEFAULTS: dict[str, Any] = {
-    "seeds": [1, 2, 3],
-    "repeats": 1,
+    "seeds": [1, 2],
+    "repeats": 2,
     "tasks": [],  # empty: all 50 Target50 tasks in manifest order
     "run_arms": [],  # empty: every arm in [final_test.arms]
     "order_seed": 20261027,
@@ -95,7 +96,7 @@ FT_DEFAULTS: dict[str, Any] = {
     "render_retries": 6,
     "evidence_policy": "stop",  # stop | warn
     "require_config_row": True,  # the escalation log's config row is the only record of N
-    "launcher": [],  # episode launcher argv prefix (default: hybrid_cell.sh, as stages 2-3)
+    "launcher": [],  # episode launcher argv prefix (default: hybrid_cell.sh, as in stage 2)
     # Frozen stage products (verified with their stage's verify()); s2_rules / s3_corrections
     # name bare folders instead (not verified, e.g. rule files of the original LIBERO runner).
     "products": {"s1": "", "s2": "", "s3": "", "s2_rules": "", "s3_corrections": ""},
@@ -190,9 +191,9 @@ ARM_ENV_KEYS = {
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,39}")
 
 EXAMPLE_CONFIG = """\
-# RC-ECC final test (scripts/ecc_robocasa/final_test.py). Add to the S2/S3 config, outside the repository.
+# RC-ECC final test (scripts/ecc_robocasa/final_test.py). Add to the stage 2 config, outside the repository.
 [final_test]
-seeds = [1, 2]                     # held-out Target50 seeds (S1 explored seed 0, S2 seed 11, S3 seed 12)
+seeds = [1, 2]                     # held-out Target50 seeds (S1 explored seed 0, S2 seed 11)
 repeats = 2                        # episodes per (task, seed) per arm
 tasks = []                         # empty: all 50 Target50 tasks
 run_arms = ["s2_rules"]   # which defined arms run (empty: all defined)
@@ -209,7 +210,7 @@ pairs = []
 [final_test.products]              # frozen products; each must pass its stage's verify
 s1 = "/path/to/ecc/runs/s1_full/product"    # corpus/ (memory "s1")
 s2 = "/path/to/ecc/runs/s2_full/product"    # rules/<Task>.json (rule "s2"), searched on this S1 corpus
-s3 = "/path/to/ecc/runs/s3_full/product"    # final/<Task>.md (corrections "s3"), built under these S2 rules
+# s3 = "/path/to/ecc/runs/s3_full/product"    # final/<Task>.md (corrections "s3"), built under these S2 rules
 
 # [final_test.s2_products]         # more frozen stage-2 products by name, for arms with s2_product
 # s2t2 = "/path/to/ecc/runs/s2t2_full/product"
@@ -222,12 +223,6 @@ planner = "hybrid"
 memory = "s1"
 rule = "s2"
 corrections = "none"
-
-[final_test.arms.s3_rules_corr]    # stage-2 rule + stage-3 corrections for the senior
-planner = "hybrid"
-memory = "s1"
-rule = "s2"
-corrections = "s3"
 
 # [final_test.arms.s2t2_rules]     # s2_rules with the rules of s2_products.s2t2, on the same cells
 # planner = "hybrid"
@@ -890,7 +885,7 @@ def parse_rule(
 
     The rung is the rule's place on the ladder of the search that wrote it: ``ladder`` (its product's
     RULES.json), else the rule file's own ``ladder`` (the names stage 2 writes into every rule file), else
-    the leader's ladder (rule files without one). The product's ladder and the file's own must agree.
+    the default ladder (rule files without one). The product's ladder and the file's own must agree.
     """
     if not isinstance(doc, Mapping) or not isinstance(doc.get("rule"), Mapping):
         raise ValueError('no "rule" object')
@@ -1009,7 +1004,7 @@ def verified_product(stage: str, product: Path) -> dict[str, Any]:
         check, doc_name, sub = S2.verify(product), "RULES.json", "rules"
         name = "{task}.json"
     else:
-        from scripts.ecc_robocasa import stage3 as S3
+        from scripts.ecc_robocasa import corrections as S3
 
         check, doc_name, sub = S3.verify(product), "PRODUCT.json", "final"
         name = "{task}.md"
@@ -1067,6 +1062,7 @@ def read_rules(
     tasks: list[tuple[str, str]],
     *,
     allow_off_ladder: bool,
+    search_seed: int | None = None,
     ladder: Sequence[HE.Rule] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Each task's stage-2 rule file in ``source``: plan, K, N, rung, path and sha256.
@@ -1080,11 +1076,20 @@ def read_rules(
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
             rule = parse_rule(doc, ladder=ladder, allow_off_ladder=allow_off_ladder)
+            seed = doc.get("search_seed")
+            for value in (seed, search_seed):
+                if value is not None and (type(value) is not int or value < 0):
+                    raise ValueError(f"invalid search seed {value!r}")
+            if seed is not None and search_seed is not None and seed != search_seed:
+                raise ValueError(
+                    f"search seed {seed} disagrees with product seed {search_seed}"
+                )
         except (OSError, ValueError) as exc:
             problems.append(f"{task}: {exc}")
             continue
         rules[task] = {
             **rule,
+            "search_seed": seed if seed is not None else search_seed,
             "source": str(path),
             "sha256": C.sha256_file(path),
             "solved_in_search": doc.get("solved_in_search"),
@@ -1138,6 +1143,7 @@ def read_inputs(
             tasks,
             allow_off_ladder=allow_off,
             ladder=_rules_ladder(s2_doc, "products.s2"),
+            search_seed=(s2_doc or {}).get("seed"),
         )
     named_docs: dict[str, Mapping[str, Any]] = {}
     for name in sorted({d["s2_product"] for d in defs if "s2_product" in d}):
@@ -1150,7 +1156,11 @@ def read_inputs(
         inputs.setdefault("s2_products", {})[name] = {
             **source,
             "rules": read_rules(
-                source, tasks, allow_off_ladder=allow_off, ladder=ladder
+                source,
+                tasks,
+                allow_off_ladder=allow_off,
+                ladder=ladder,
+                search_seed=named_docs[name].get("seed"),
             ),
         }
     if any(d.get("corrections") == "s3" for d in defs):
@@ -1189,6 +1199,36 @@ def read_inputs(
         )
     inputs["chain_problems"] = chain
     return inputs
+
+
+def check_search_seeds(
+    ft: Mapping[str, Any], inputs: Mapping[str, Any], jobs: list[C.Job]
+) -> None:
+    """Check only scheduled cells, including arms with their own search product."""
+    unknown = set()
+    for job in jobs:
+        name = job.meta["arm"]
+        arm = ft["arms"][name]
+        if arm.get("rule") != "s2":
+            continue
+        product = arm.get("s2_product")
+        source = inputs["s2_products"][product] if product else inputs
+        rule = source["rules"][job.task]
+        seed = rule.get("search_seed")
+        if "search_seed" not in rule and rule.get("snapshot"):
+            # Snapshots from before seed tracking still contain the original rule file.
+            seed = (C.read_json(Path(rule["snapshot"])) or {}).get("search_seed")
+        if seed is None:
+            unknown.add(name)
+        elif seed == job.seed:
+            raise SystemExit(
+                f"arm {name}, task {job.task}: evaluation would reuse search seed {seed}"
+            )
+    if unknown:
+        print(
+            f"WARNING: missing search seed for some rules in {sorted(unknown)}. Check the search logs.",
+            file=sys.stderr,
+        )
 
 
 def arm_s2_sources(
@@ -1335,7 +1375,6 @@ def build_jobs(
     names = [task for _, task in tasks]
     plays: dict[str, set[tuple[str, int]] | None] = {}
     for arm in arms:
-        # Callers may pass configs without arm tables (jobs never needed them before ``cells``).
         blocks = ((ft.get("arms") or {}).get(arm) or {}).get("cells")
         if blocks is None:
             plays[arm] = None
@@ -1440,7 +1479,7 @@ def resolve_knobs(
             plan=triple.plan,
             checkin=triple.checkin,
             errors=triple.errors,
-            # A stage-2 rule's rung on its own product's ladder (read_rules); a fixed rule's on the leader's.
+            # A stage-2 rule's rung on its own product's ladder (read_rules); a fixed rule's on the default ladder.
             rung=rule["rung"]
             if arm["rule"] == "s2"
             else HE.LEADER_LADDER.index(triple) + 1
@@ -1448,12 +1487,11 @@ def resolve_knobs(
             else None,
             rule_source=source,
         )
-        if named:  # only for such arms: every other arm's knobs stay as they were
+        if named:
             knobs["s2_product"] = named
-        # likewise only for a lightweight-trigger arm
         if any(k in arm for k in LITE_KEYS):
             knobs["lite"] = lite_knobs(arm, int(timeout_s[job.split]))
-        if arm.get("vla_takeover"):  # likewise only for a VLA-takeover arm
+        if arm.get("vla_takeover"):
             knobs["vla_takeover"] = {
                 "tmax": int(arm.get("vla_takeover_tmax", VLA_TAKEOVER_TMAX)),
                 "max": int(arm.get("vla_takeover_max", VLA_TAKEOVER_MAX)),
@@ -2174,10 +2212,7 @@ class FinalTest(C.Stage):
                 if log.exists()
                 else None
             )
-        rows, _ = HE.read_rows(log)
-        config = next(
-            (r["config"] for r in rows if isinstance(r.get("config"), dict)), None
-        )
+        config = HE.read_config_row(try_dir)
         if config is None:
             return None
         if self.knobs[job.job_id].get("baseline"):
@@ -2288,7 +2323,7 @@ class FinalTest(C.Stage):
         }
 
 
-class FinalScheduler(C.Scheduler):
+class FinalScheduler(HE.RoutingScheduler):
     """``common.Scheduler`` with the routing check of stage 2.
 
     A running launch's config row is checked as soon as it appears (a wrongly
@@ -2302,7 +2337,7 @@ class FinalScheduler(C.Scheduler):
 
     def __init__(self, *args: Any, **kwargs: Any):
         super().__init__(*args, **kwargs)
-        self._config_checked: set[str] = set()
+        self.stop_on_mismatch = self.cfg["final_test"]["evidence_policy"] == "stop"
         self._usage_priced = 0.0
 
     def save(self, state: dict[str, Any]) -> None:
@@ -2349,41 +2384,6 @@ class FinalScheduler(C.Scheduler):
 
     def poll(self) -> None:
         super().poll()
-        for job_id, last in self.running(self.all_states()):
-            if last["dir"] in self._config_checked or last.get("status") != "running":
-                continue
-            try:
-                problems = self.stage.config_row_problems(
-                    self.jobs[job_id], Path(last["dir"])
-                )
-            except Exception as exc:  # noqa: BLE001 - checked again when the launch ends
-                self.log(
-                    {
-                        "event": "config_row_unreadable",
-                        "job": job_id,
-                        "error": f"{type(exc).__name__}: {exc}",
-                    }
-                )
-                continue
-            if problems is None:
-                continue
-            self._config_checked.add(last["dir"])
-            if problems:
-                self._mismatch(
-                    job_id,
-                    last,
-                    problems,
-                    "config row of a running launch",
-                    stop=self.cfg["final_test"]["evidence_policy"] == "stop",
-                )
-                if (
-                    self.cfg["final_test"]["evidence_policy"] == "stop"
-                    and last.get("pid")
-                    and C.pid_alive(int(last["pid"]))
-                ):
-                    C.kill_group(
-                        int(last["pid"]), grace_s=float(self.sched["kill_grace_s"])
-                    )
         self._price_running_alone()
 
     def finish_try(
@@ -2414,7 +2414,7 @@ class FinalScheduler(C.Scheduler):
                     last,
                     check["problems"],
                     "finished launch",
-                    stop=self.cfg["final_test"]["evidence_policy"] == "stop",
+                    stop=self.stop_on_mismatch,
                 )
         super().finish_try(job_id, state, exit_code)
 
@@ -2484,10 +2484,6 @@ def make_manifest(
     }
 
 
-def run_layout(cfg: Mapping[str, Any], args: argparse.Namespace) -> C.RunLayout:
-    return S1.run_layout(cfg, args)
-
-
 def load_run(
     cfg: Mapping[str, Any], args: argparse.Namespace
 ) -> tuple[C.RunLayout, dict[str, Any], FinalTest, dict[str, Any]]:
@@ -2496,7 +2492,7 @@ def load_run(
     The run keeps the final_test values it was created with (the manifest's
     ``experiment``); the config supplies the machine values, guards and endpoints.
     """
-    layout = run_layout(cfg, args)
+    layout = runner.run_layout(cfg, args)
     manifest = C.read_json(layout.manifest)
     if manifest is None:
         raise SystemExit(f"no run at {layout.root}")
@@ -2519,27 +2515,11 @@ def load_run(
     return layout, manifest, FinalTest(run_cfg, layout, jobs, inputs), run_cfg
 
 
-def job_states(layout: C.RunLayout, stage: FinalTest) -> dict[str, dict[str, Any]]:
-    return {
-        job.job_id: C.read_json(layout.job_state(job.job_id))
-        or {
-            "job_id": job.job_id,
-            "task": job.task,
-            "split": job.split,
-            "seed": job.seed,
-            "tries": [],
-            "final": None,
-        }
-        for job in stage.jobs()
-    }
-
-
 def episode_records(layout: C.RunLayout, stage: FinalTest) -> list[dict[str, Any]]:
     """Every final job's record (written by ``on_final``; rebuilt when missing)."""
     out = []
-    states = job_states(layout, stage)
     for job in stage.jobs():
-        state = states[job.job_id]
+        state = C.job_state(layout, job)
         if state.get("final"):
             out.append(
                 C.read_json(stage.record_path(job)) or stage.episode_record(job, state)
@@ -2603,6 +2583,15 @@ def baseline_line(base: Mapping[str, Any]) -> str:
     )
 
 
+def arm_credentials(ft: Mapping[str, Any]) -> dict[str, Path]:
+    """Credential overrides for the arms selected after CLI or resume settings."""
+    return {
+        name: Path(path)
+        for name in ft["run_arms"]
+        if (path := ft["arms"][name].get("launcher_env", {}).get("ECC_RC_CRED_FILE"))
+    }
+
+
 def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
     """The dry run: every input, arm and job --go would use; creates and starts nothing."""
     C.require(cfg, "paths.code_dir", "paths.cloud_corpus", "paths.runs_dir")
@@ -2653,6 +2642,7 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
     for problem in inputs["chain_problems"]:
         print(f"  WARNING  {problem} (accepted: allow_product_mismatch)")
     jobs = build_jobs(run_cfg, arms, tasks)
+    check_search_seeds(ft, inputs, jobs)
     by_split: dict[str, int] = {}
     for split, _ in tasks:
         by_split[split] = by_split.get(split, 0) + 1
@@ -2666,6 +2656,8 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
         f"{ft['repeats']} repeat(s) = {n_cells} cells; {len(arms)} arms; {len(jobs)} episodes; "
         f"order {ft['cell_order']} (seed {ft['order_seed']})"
     )
+    if any(ft[k] != FT_DEFAULTS[k] for k in ("seeds", "repeats")):
+        print("  custom evaluation schedule (Table I uses seeds 1 and 2 twice each)")
     print(f"  timeouts {timeouts(run_cfg)} s, {run_cfg['episode']['max_turns']} turns")
     for arm in arms:
         print(f"  arm {arm}: {json.dumps(ft['arms'][arm], sort_keys=True)}")
@@ -2725,7 +2717,7 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
             supported = f"not checked ({type(exc).__name__})"
         print(f"  config row required; this code writes it: {supported}")
     if args.run_id or getattr(args, "run_root", None):
-        layout = run_layout(run_cfg, args)
+        layout = runner.run_layout(run_cfg, args)
         print(
             f"  run root {layout.root} ({'exists: --go resumes it' if layout.manifest.exists() else 'new'})"
         )
@@ -2765,13 +2757,14 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
         print(
             f"  credentials file {cred} ({'exists' if cred.is_file() else 'MISSING'}; never read by the runner)"
         )
+    credentials = arm_credentials(ft)
     for arm in arms:
         own = ft["arms"][arm].get("launcher_env")
         if own:
-            path = Path(own.get("ECC_RC_CRED_FILE") or "")
+            path = credentials.get(arm)
             note = (
                 f"; credentials file {path} ({'exists' if path.is_file() else 'MISSING'})"
-                if path.name
+                if path
                 else ""
             )
             print(f"  arm {arm} launcher_env: {json.dumps(own, sort_keys=True)}{note}")
@@ -2852,43 +2845,18 @@ def print_plan(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
 def cmd_run(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
     if not args.go:
         return print_plan(cfg, args)
-    C.require(
-        cfg,
-        "paths.code_dir",
-        "paths.venv",
-        "paths.cloud_corpus",
-        "paths.runs_dir",
-        "paths.assets",
-        "paths.hf_home",
-        "paths.rldx_checkpoint",
-        "paths.llvmpipe_index_script",
-        "credentials.file",
-        "credentials.worker_key_var",
-        "credentials.senior_base_url_var",
-        "credentials.senior_key_var",
-        "worker.base_url",
-        "gpus.allowed",
-    )
-    if not Path(cfg["credentials"]["file"]).is_file():
-        raise SystemExit("credentials file missing")
-    for name, arm in cfg["final_test"]["arms"].items():
-        own = (arm.get("launcher_env") or {}).get("ECC_RC_CRED_FILE")
-        if own and not Path(own).is_file():
-            raise SystemExit(f"arm {name}: launcher_env credentials file missing")
-    try:
-        import numpy  # noqa: F401
-        import PIL  # noqa: F401
-    except ImportError:
-        raise SystemExit(
-            "run the runner with the venv's Python: the render-noise check needs numpy and Pillow"
-        )
-    layout = run_layout(cfg, args)
+    runner.require_runtime(cfg, "paths.cloud_corpus")
+    layout = runner.run_layout(cfg, args)
+    lock = C.acquire_lock(layout)  # noqa: F841 - keep the lock until the runner exits
     resume = layout.manifest.exists()
     if resume:
         layout, manifest, stage, run_cfg = load_run(cfg, args)
     else:
         run_cfg = stage_cfg(apply_cli(cfg, args))
     ft = run_cfg["final_test"]
+    for name, path in arm_credentials(ft).items():
+        if not path.is_file():
+            raise SystemExit(f"arm {name}: launcher_env credentials file missing")
     if not launcher_script(run_cfg).is_file():
         raise SystemExit(
             f"the cell launcher {launcher_script(run_cfg)} does not exist (final_test.launcher)"
@@ -2940,7 +2908,6 @@ def cmd_run(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
             "this code's escalation wrapper writes no config row, so N cannot be checked; use a code dir "
             "with it or set final_test.require_config_row = false"
         )
-    lock = C.acquire_lock(layout)  # noqa: F841 - held for the process lifetime
     if resume:
         code = C.code_identity(run_cfg["paths"]["code_dir"])
         problems = []
@@ -2960,135 +2927,32 @@ def cmd_run(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
                 "run needs a new run id; resume with the config and --arms/--tasks/"
                 "--seeds/--repeats/--limit it was created with)"
             )
-        if (
-            code["tree_sha256"] != manifest["code"]["tree_sha256"]
-            and not args.allow_code_change
-        ):
-            problems.append(
-                "code differs from the manifest (pass --allow-code-change to accept and record it)"
-            )
         if C.canonical_hash(stage.knobs) != manifest["knobs_sha256"]:
             problems.append("the episodes' knobs differ from the manifest")
         problems += verify_snapshot(layout, stage.inputs)
-        if problems:
-            raise SystemExit("refusing to resume: " + "; ".join(problems))
-        if code["tree_sha256"] != manifest["code"]["tree_sha256"]:
-            manifest["history"].append(
-                {"at": C.now_iso(), "event": "code_changed", "code": code}
-            )
-        manifest["history"].append(
-            {"at": C.now_iso(), "event": "resumed", "pid": os.getpid()}
-        )
-        C.atomic_write_json(layout.manifest, manifest)
+        if not problems:
+            check_search_seeds(ft, stage.inputs, stage.jobs())
+        runner.resume(layout, manifest, code, args.allow_code_change, problems)
     else:
         tasks, arms = run_tasks(run_cfg), ft["run_arms"]
-        env = {
-            **S1.base_env(run_cfg),
-            "PYTHONPATH": run_cfg["paths"]["code_dir"],
-            "RPENT_REPO_ROOT": run_cfg["paths"]["code_dir"],
-        }
-        origin = C.import_origin(
-            C.python_for(run_cfg), run_cfg["paths"]["code_dir"], env
-        )
-        if not origin.get("ok"):
-            raise SystemExit(
-                f"episode processes would not import rpent/robots from the code dir: {origin}"
-            )
-        mine = S1.runner_origin(run_cfg["paths"]["code_dir"])
-        if not mine["ok"]:
-            raise SystemExit(f"the runner does not import from the code dir: {mine}")
-        inputs = snapshot_inputs(layout, read_inputs(run_cfg, arms, tasks), tasks)
-        stage = FinalTest(run_cfg, layout, build_jobs(run_cfg, arms, tasks), inputs)
+        origins = runner.checked_origins(run_cfg)
+        jobs = build_jobs(run_cfg, arms, tasks)
+        inputs = read_inputs(run_cfg, arms, tasks)
+        check_search_seeds(ft, inputs, jobs)
+        stage = FinalTest(run_cfg, layout, jobs, snapshot_inputs(layout, inputs, tasks))
         manifest = make_manifest(
             run_cfg, layout.root.name, tasks, stage.jobs(), inputs, stage.knobs
         )
-        manifest.update(import_origin=origin, runner_import_origin=mine)
-        C.atomic_write_json(
-            layout.root / "config.snapshot.json",
-            {k: v for k, v in run_cfg.items() if k != "_path"},
-        )
-        C.atomic_write_json(layout.manifest, manifest)
-    servers = FinalServerPool(
-        run_cfg,
-        layout,
-        S1.base_env(run_cfg),
-        lambda row: C.append_jsonl(layout.progress, row),
-    )
-    scheduler = FinalScheduler(
-        run_cfg,
-        layout,
-        stage,
-        servers,
-        infra_retries=ft["infra_retries"],
-        render_retries=ft["render_retries"],
-        max_slots=args.max_slots,
-    )
-    C.append_jsonl(
-        layout.progress,
-        {
-            "event": "start",
-            "pid": os.getpid(),
-            "jobs": len(stage.jobs()),
-            "max_slots": scheduler.max_slots,
-        },
-    )
-    if args.concurrency:
-        C.atomic_write_text(layout.concurrency, f"{args.concurrency}\n")
-    for job in stage.jobs():  # records an earlier runner did not write
-        state = scheduler.state(job.job_id)
-        if state["final"]:
-            stage.on_final(job, state)
-    states = scheduler.all_states()
-    pending = not all(s["final"] for s in states.values())
-    up = servers.ensure(force_gpus=args.force_gpu or ()) if pending else []
-    print(
-        f"endpoints up: {[(ep.name, ep.url, ep.slots) for ep in up]}; "
-        f"down: {[(ep.name, ep.note) for ep in servers.endpoints if not ep.up]}",
-        flush=True,
-    )
-    result = "no_endpoint" if pending else "done"
-    # With share_own_gpus a server refused for lack of room is tried again every
-    # servers.retry_busy_s (at most servers.max_refusals times) inside the run loop,
-    # so the runner waits for room instead of exiting with no endpoint up.
-    waiting = bool(
-        ft["share_own_gpus"] and pending and not up and servers.restart_after
-    )
-    if waiting:
-        print(
-            f"no endpoint up yet: waiting for GPU room (a refused server is tried again every "
-            f"{run_cfg['servers']['retry_busy_s']} s, at most {run_cfg['servers']['max_refusals']} times)",
-            flush=True,
-        )
-    stage.cells_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        if up or scheduler.running(states) or waiting:
-            # Episodes cannot list cells/ while they run, so another arm's folder is not discoverable.
-            stage.cells_dir.chmod(0o311)
-            result = scheduler.run()
-    finally:
-        still = scheduler.running(scheduler.all_states())
-        if not still:
-            stage.cells_dir.chmod(0o755)
-            if run_cfg["servers"]["stop_on_exit"]:
-                servers.stop_all()
-        C.append_jsonl(
-            layout.progress, {"event": "end", "result": result, "running": len(still)}
-        )
-    print(f"runner finished: {result}", flush=True)
+        manifest.update(origins)
+        runner.save_new(run_cfg, layout, manifest)
+    result = runner.run(stage, args, ft, FinalScheduler, FinalServerPool)
     return 0 if result in ("done", "stopped") else 1
 
 
 def cmd_status(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
     """Progress bar, per-split and per-arm overview, endpoints, guards, evidence and cost."""
     layout, manifest, stage, run_cfg = load_run(cfg, args)
-    states = job_states(layout, stage)
-    for state in states.values():
-        if state["tries"] and state["tries"][-1].get("status") in (
-            "launching",
-            "running",
-        ):
-            pid = state["tries"][-1].get("pid")
-            state["tries"][-1]["alive"] = bool(pid and C.pid_alive(pid))
+    states = runner.status_states(stage)
     total, final = len(states), sum(1 for s in states.values() if s["final"])
     print(
         f"RC-ECC final test {manifest['run_id']}  {C.progress_bar(final, total)} episodes final"
@@ -3120,41 +2984,8 @@ def cmd_status(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
             f"{sum(1 for s in mine.values() if (s['final'] or {}).get('success')):>7} "
             f"{sum(1 for j in mine if j in mismatches):>9}"
         )
-    holder = C.lock_holder(layout)
-    stop = C.read_json(layout.stop) if layout.stop.exists() else None
-    print(
-        f"  runner: {'pid %s' % holder if holder else 'not running'}; stop file: {stop['reason'] if stop else 'absent'}"
-    )
-    load: dict[str, int] = {}
-    for s in states.values():
-        if s["tries"] and s["tries"][-1].get("status") == "running":
-            load[s["tries"][-1].get("endpoint")] = (
-                load.get(s["tries"][-1].get("endpoint"), 0) + 1
-            )
-    shown = []
-    for ep in C.endpoints_from_config(run_cfg):
-        info = C.read_json(layout.servers_dir / f"{ep.name}.json", {}) or {}
-        alive = bool(
-            info.get("pid") and C.pid_alive(info["pid"]) and not info.get("stopped_at")
-        )
-        shown.append(
-            f"{ep.name} {'up' if alive else 'down'} {load.get(ep.name, 0)}/{ep.slots}"
-        )
-    print("  endpoints: " + (", ".join(shown) or "none configured"))
-    ft = run_cfg["final_test"]
-    ceiling = C.launch_ceiling(
-        run_cfg["scheduler"], total, total, ft["infra_retries"], ft["render_retries"]
-    )
-    print(f"  launches: {C.counted_launches(states)} of ceiling {ceiling}")
-    stale = [
-        j
-        for j, s in states.items()
-        if s["tries"] and s["tries"][-1].get("alive") is False
-    ]
-    if stale:
-        print(
-            f"  NOTE: {len(stale)} episode(s) marked running have no live process; the next --go scores them"
-        )
+    for line in runner.status_lines(stage, states, run_cfg["final_test"]):
+        print(f"  {line}")
     if mismatches:
         print(f"  evidence mismatches: {', '.join(sorted(mismatches)[:6])}")
     print(f"  cost so far (list price, all launches): ${stage.total_cost(states):.2f}")
@@ -3162,28 +2993,8 @@ def cmd_status(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
 
 
 def cmd_stop(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
-    layout, _, stage, run_cfg = load_run(cfg, args)
-    C.write_stop(layout, "operator", now=bool(args.now))
-    print(f"wrote {layout.stop}: no new launches; the runner drains and exits")
-    grace = float(run_cfg["scheduler"]["kill_grace_s"])
-    if args.now:
-        killed = C.kill_running(layout, [j.job_id for j in stage.jobs()], grace_s=grace)
-        print(
-            f"stopped {killed} running episode(s); they are relaunched (not counted) on the next --go"
-        )
-    running = []
-    for job in stage.jobs():
-        last = ((C.read_json(layout.job_state(job.job_id)) or {}).get("tries") or [{}])[
-            -1
-        ]
-        if last.get("status") == "running" and C.pid_alive(last.get("pid")):
-            running.append(job.job_id)
-    if C.lock_holder(layout) is None and not running:
-        C.ServerPool(
-            run_cfg, layout, {}, lambda row: C.append_jsonl(layout.progress, row)
-        ).stop_all()
-        print("no runner and no running episode: stopped this run's RLDX servers")
-    return 0
+    _, _, stage, _ = load_run(cfg, args)
+    return runner.stop(stage, args.now)
 
 
 def cmd_score(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
@@ -3228,72 +3039,11 @@ def cmd_score(cfg: Mapping[str, Any], args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    sub = ap.add_subparsers(dest="cmd")
-
-    def common_args(p: argparse.ArgumentParser) -> None:
-        p.add_argument(
-            "--config", help="TOML/JSON config outside the repo (or ECC_RC_CONFIG)"
-        )
-        p.add_argument("--run-id", help="run root name under paths.runs_dir")
-        p.add_argument("--run-root", help="explicit run root (instead of --run-id)")
-
-    for name in ("plan", "run"):
-        p = sub.add_parser(name, help="dry run (default) / launch with --go")
-        common_args(p)
-        p.add_argument(
-            "--arms",
-            help="comma list of defined arms (default: final_test.run_arms, else all)",
-        )
-        p.add_argument(
-            "--tasks",
-            help="comma list of Target50 tasks (default: final_test.tasks, else all 50)",
-        )
-        p.add_argument(
-            "--seeds", help="comma list of seeds (default: final_test.seeds)"
-        )
-        p.add_argument(
-            "--repeats", type=int, default=0, help="episodes per (task, seed) per arm"
-        )
-        p.add_argument(
-            "--limit", type=int, default=0, help="first N tasks only (smoke)"
-        )
-        p.add_argument(
-            "--max-slots",
-            type=int,
-            default=0,
-            help="lower the concurrent-episode ceiling",
-        )
-        p.add_argument(
-            "--force-gpu",
-            type=int,
-            action="append",
-            help="start a server on this GPU without the free check",
-        )
-        p.add_argument(
-            "--concurrency",
-            type=int,
-            default=0,
-            help="write <run>/concurrency before launching",
-        )
-        p.add_argument(
-            "--go", action="store_true", help="really launch (otherwise print the plan)"
-        )
-        p.add_argument(
-            "--allow-code-change",
-            action="store_true",
-            help="resume although the code tree changed",
-        )
-    p = sub.add_parser("status", help="progress bar, per-split and per-arm overview")
-    common_args(p)
-    p = sub.add_parser(
-        "stop", help="write the stop file (drain); --now also stops running episodes"
-    )
-    common_args(p)
-    p.add_argument("--now", action="store_true")
+    sub = runner.commands(ap, "final_test")
     p = sub.add_parser(
         "score", help="per-arm success, GPT-6 calls and cost; paired tests"
     )
-    common_args(p)
+    runner.common_args(p)
     p.add_argument(
         "--pair",
         action="append",

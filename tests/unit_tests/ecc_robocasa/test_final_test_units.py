@@ -488,9 +488,10 @@ def test_the_example_config_section_is_valid():
     section = tomllib.loads(FT.EXAMPLE_CONFIG)["final_test"]
     cfg = {"final_test": FT.C._deep_merge(FT.FT_DEFAULTS, section)}
     FT.validate_final_test(cfg)
+    assert section["seeds"] == FT.FT_DEFAULTS["seeds"] == [1, 2]
+    assert section["repeats"] == FT.FT_DEFAULTS["repeats"] == 2
     assert set(section["arms"]) == {
         "s2_rules",
-        "s3_rules_corr",
         "base_hybrid",
         "qwen_only",
         "gpt6_plan_k12",

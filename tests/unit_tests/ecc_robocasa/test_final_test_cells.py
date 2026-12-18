@@ -14,9 +14,8 @@
 
 """The final test's per-arm ``cells`` and a GPT-6-alone arm's ``launcher_env``, offline.
 
-An arm with ``cells`` plays only the cells of its blocks; an arm without it plays every
-cell with the jobs, knobs and launch environment it had before the key existed. No model
-request, simulator or GPU.
+An arm with ``cells`` runs only the selected task and seed pairs. Other arms
+run the full grid.
 """
 
 from __future__ import annotations
@@ -27,11 +26,13 @@ import pytest
 
 from scripts.ecc_robocasa import common as C
 from scripts.ecc_robocasa import final_test as FT
-from tests.unit_tests.ecc_robocasa.test_final_test_gpt6 import (  # noqa: F401 - fixture
+from tests.unit_tests.ecc_robocasa.final_support import (  # noqa: F401 - fixture
+    ARMS,
     GPT6,
+    THREE,
+    _stage,
     gfe,
 )
-from tests.unit_tests.ecc_robocasa.test_final_test_runner import ARMS, THREE, _stage
 
 PARENT = {"PATH": "/usr/bin:/bin"}
 ENDPOINT = C.Endpoint("gpu4", 4, 29999, 2)

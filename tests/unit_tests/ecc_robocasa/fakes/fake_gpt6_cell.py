@@ -16,7 +16,7 @@
 
 Called like ``hybrid_cell.sh SPLIT TASK SEED OUT_DIR MEMORY_DIR``. Without
 ``ECC_RC_SENIOR_ALONE=1`` it runs the final test's fake cell
-(``test_final_test_fake_cell.py``) unchanged. With it, it writes what RPent's api
+(``fake_final_cell.py``) unchanged. With it, it writes what RPent's api
 planner with GPT-6 alone leaves: ``run.log`` with the planner command, the image
 cap and reasoning-id lines RPent logs, a ``[usage]`` line per turn (with cached
 input), a transcript with the run's stats (none after a planner timeout) and
@@ -38,16 +38,15 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-FAKE_CELL = HERE.parent / "test_final_test_fake_cell.py"
+FAKE_CELL = HERE / "fake_final_cell.py"
 
 
 def main() -> int:
     if os.environ.get("ECC_RC_SENIOR_ALONE") != "1":
         os.execv(sys.executable, [sys.executable, str(FAKE_CELL), *sys.argv[1:]])
     sys.path.insert(0, str(HERE))
-    sys.path.insert(0, str(FAKE_CELL.parent))
     from fake_cell import png, write_result
-    from test_final_test_fake_cell import spec_for
+    from fake_final_cell import spec_for
 
     split, task, seed, out = (
         sys.argv[1],

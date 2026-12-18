@@ -14,7 +14,7 @@
 # limitations under the License.
 #
 # One RC-ECC hybrid evaluation episode: Qwen worker plus GPT-6 senior under one call rule, on one RoboCasa
-# Target50 task (stage 2 rungs, stage 3 episodes, the final test).
+# Target50 task (rule search and evaluation).
 #   hybrid_cell.sh SPLIT TASK SEED OUT_DIR MEMORY_DIR
 # Started by the stage runners, which pass every machine value in ECC_RC_* variables from their config (nothing
 # host-specific is in this file) plus RC_GPU, VLA_ENDPOINT, RC_RENDER=cpu and RC_LP_THREADS.

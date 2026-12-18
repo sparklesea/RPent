@@ -32,8 +32,8 @@ import pytest
 
 from scripts.ecc_robocasa import final_test as FT
 from scripts.ecc_robocasa import hybrid_episode as HE
-from tests.unit_tests.ecc_robocasa.test_final_test_runner import ARMS, FinalEnv
-from tests.unit_tests.ecc_robocasa.test_gpt6_launcher import (  # noqa: F401
+from tests.unit_tests.ecc_robocasa.final_support import ARMS
+from tests.unit_tests.ecc_robocasa.launch_support import (  # noqa: F401
     _knobs,
     launch,
 )
@@ -528,11 +528,6 @@ def test_takeover_counts_reach_the_episode_record(tmp_path):
 
 
 # -- end to end ----------------------------------------------------------------------------
-
-
-@pytest.fixture
-def fe(ecc, tmp_path):
-    return FinalEnv(ecc, tmp_path)
 
 
 def test_two_arms_run_end_to_end_with_their_evidence(fe, monkeypatch):

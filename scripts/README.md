@@ -3,7 +3,7 @@
 The [paper](https://arxiv.org/pdf/2612.20788#page=7) uses a six-rule search (T1),
 shared VLA servers (T2) and a shorter RoboTwin tool interface (T3).
 The scripts call memory exploration Stage 1 and rule search Stage 2.
-Stage 3 builds optional correction memory. The commands below evaluate Stage 2.
+Evaluation uses the rules from Stage 2.
 
 | Benchmark | Search | Evaluation | K | GPT-6 Astra effort |
 |---|---|---|---|---|

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared pieces of the RC-ECC RoboCasa runners (stage 1 now, stages 2-3 later).
+"""Shared pieces of the RC-ECC RoboCasa runners.
 
 - configuration (a TOML or JSON file kept outside the repository) and its hashes;
 - run layout, manifests, atomic writes and tree hashes;
@@ -1370,10 +1370,28 @@ class Job:
     meta: dict[str, Any] = field(default_factory=dict)
 
 
+def job_state(layout: RunLayout, job: Job) -> dict[str, Any]:
+    """Load persistent job state or initialize an unstarted job."""
+    return read_json(layout.job_state(job.job_id)) or {
+        "job_id": job.job_id,
+        "task": job.task,
+        "split": job.split,
+        "seed": job.seed,
+        "tries": [],
+        "final": None,
+    }
+
+
 class Stage:
-    """What a stage provides to the scheduler (stage 1 implements it; 2-3 will too)."""
+    """What a stage provides to the scheduler."""
 
     name = "stage"
+    cfg: Mapping[str, Any]
+    layout: RunLayout
+
+    @property
+    def cells_dir(self) -> Path:
+        return self.layout.tasks_dir
 
     def jobs(self) -> list[Job]:  # pragma: no cover - interface
         raise NotImplementedError
@@ -1462,18 +1480,17 @@ class Scheduler:
         append_jsonl(self.layout.progress, row)
 
     def state(self, job_id: str) -> dict[str, Any]:
-        job = self.jobs[job_id]
-        return read_json(self.layout.job_state(job_id)) or {
-            "job_id": job_id,
-            "task": job.task,
-            "split": job.split,
-            "seed": job.seed,
-            "tries": [],
-            "final": None,
-        }
+        return job_state(self.layout, self.jobs[job_id])
 
     def save(self, state: dict[str, Any]) -> None:
         atomic_write_json(self.layout.job_state(state["job_id"]), state)
+
+    def restore_records(self) -> None:
+        """Complete records left unwritten by an interrupted runner."""
+        for job in self.jobs.values():
+            state = self.state(job.job_id)
+            if state["final"]:
+                self.stage.on_final(job, state)
 
     def all_states(self) -> dict[str, dict[str, Any]]:
         return {job_id: self.state(job_id) for job_id in self.jobs}

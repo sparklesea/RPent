@@ -24,20 +24,16 @@ byte for byte with the old launcher's.
 
 from __future__ import annotations
 
-import json
 import os
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 
-from scripts.ecc_robocasa import common as C
-from scripts.ecc_robocasa import final_test as FT
 from scripts.ecc_robocasa import hybrid_episode as H
 from tests.unit_tests.ecc_robocasa.conftest import REPO
+from tests.unit_tests.ecc_robocasa.launch_support import _knobs
+from tests.unit_tests.ecc_robocasa.launch_support import launch as launch
 
-HYBRID = REPO / "scripts" / "ecc_robocasa" / "hybrid_cell.sh"
 #: What a GPT-6-alone launch changes against the hybrid launch of the same cell.
 GPT6_VS_HYBRID = {
     "OPENAI_API_KEY",
@@ -47,114 +43,6 @@ GPT6_VS_HYBRID = {
     "RPENT_SEND_REASONING_IDS",
 }
 GPT6_VS_QWEN = GPT6_VS_HYBRID - {"RPENT_ESCALATION"}
-
-
-def _dumper(path: Path) -> Path:
-    path.write_text(
-        f"#!{sys.executable}\nimport json, os, sys\n"
-        "json.dump({'argv': sys.argv, 'env': dict(os.environ), 'cwd': os.getcwd()}, open(os.environ['FAKE_DUMP'], 'w'))\n"
-    )
-    path.chmod(0o755)
-    return path
-
-
-def _knobs(planner: str, **extra) -> dict:
-    """Knobs as final_test.resolve_knobs makes them (the hybrid rule = the unused routing values
-    the runner passes for the alone arms: plan on, K = senior.checkin (5), N = 2)."""
-    knobs = {
-        "planner": planner,
-        "escalation": planner == "hybrid",
-        "timeout_s": 1800,
-        "corrections": None,
-        "plan": True if planner == "hybrid" else None,
-        "checkin": 5 if planner == "hybrid" else None,
-        "errors": 2 if planner == "hybrid" else None,
-    }
-    if planner == "gpt6":
-        knobs.update(
-            model="openai:gpt-6-astra",
-            reasoning_effort="low",
-            max_images=40,
-            reasoning_ids=False,
-        )
-    knobs.update(extra)
-    return knobs
-
-
-@pytest.fixture
-def launch(ecc, tmp_path):
-    venv = tmp_path / "fakevenv"
-    (venv / "bin").mkdir(parents=True)
-    python = venv / "bin" / "python"
-    python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
-    python.chmod(0o755)
-    _dumper(venv / "bin" / "rpent")
-    llvmpipe = tmp_path / "llvmpipe.sh"
-    llvmpipe.write_text("echo 8\n")
-    config = ecc.config(tasks=["CloseFridge"], endpoints=((4, 2),))
-    raw = json.loads(config.read_text())
-    raw["paths"].update(venv=str(venv), llvmpipe_index_script=str(llvmpipe))
-    raw["episode"]["env"] = {"HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "1"}
-    config.write_text(json.dumps(raw))
-    cfg = C.load_config(config)
-    corpus = tmp_path / "corpus"
-    (corpus / "global").mkdir(parents=True)
-    (corpus / "task-specific").mkdir()
-    (corpus / "global" / "GLOBAL_MEMORY.md").write_text("# global\n")
-    for path in (corpus / "global", corpus / "task-specific", corpus):
-        path.chmod(0o555)
-    job = C.Job(
-        job_id="a__CloseFridge_s1_r1",
-        task="CloseFridge",
-        split="atomic",
-        seed=1,
-        order=0,
-    )
-
-    def run(knobs, *, overrides=None, script=HYBRID, corrections=None, stage_rule=None):
-        endpoint = C.endpoints_from_config(cfg)[0]
-        parent = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
-        if stage_rule is not None:
-            # A stage-2 rung or stage-3 episode: hybrid_env alone (no ECC_RC_ESCALATION), as
-            # stage2.py and stage3.py launch them; stage 3 adds its corrections file and sha256.
-            env = H.hybrid_env(
-                cfg,
-                split="atomic",
-                try_n=1,
-                endpoint=endpoint,
-                rule=stage_rule,
-                timeout_s=1800,
-                corrections=corrections,
-                corrections_sha256=C.sha256_file(corrections) if corrections else "",
-                parent=parent,
-            )
-        else:
-            if corrections:
-                knobs = dict(
-                    knobs, corrections={"file": str(corrections), "sha256": ""}
-                )
-            env = FT.cell_env(cfg, job, 1, endpoint, knobs, parent=parent)
-        env.update(FAKE_DUMP=str(tmp_path / "dump.json"), **(overrides or {}))
-        (tmp_path / "dump.json").unlink(missing_ok=True)
-        out = tmp_path / "out"
-        proc = subprocess.run(
-            ["bash", str(script), "atomic", "CloseFridge", "1", str(out), str(corpus)],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        dump = (
-            json.loads((tmp_path / "dump.json").read_text())
-            if proc.returncode == 0
-            else None
-        )
-        return proc, dump
-
-    run.cfg, run.venv, run.corpus = cfg, venv, corpus
-    yield run
-    for path in (corpus, corpus / "global", corpus / "task-specific"):
-        path.chmod(0o755)
 
 
 def _flag(argv: list[str], flag: str) -> str:
@@ -291,7 +179,7 @@ def test_hybrid_and_qwen_launches_are_unchanged_from_the_old_launcher(launch):
     reason="needs the launcher before the GPT-6-alone mode (ECC_RC_OLD_HYBRID_CELL)",
 )
 def test_stage_launches_are_unchanged_from_the_old_launcher(launch, tmp_path):
-    """Stage-2 rungs and stage-3 episodes (with their corrections file) launch as before."""
+    """Compare rule launches with and without archived corrections."""
     old = Path(os.environ["ECC_RC_OLD_HYBRID_CELL"])
     corrections = tmp_path / "corrections_used.md"
     corrections.write_text(

@@ -25,38 +25,17 @@ import json
 import os
 import re
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 
 from scripts.ecc_robocasa import common as C
-from scripts.ecc_robocasa import stage1
+from scripts.ecc_robocasa import runner, stage1
 from tests.unit_tests.ecc_robocasa.conftest import REPO
+from tests.unit_tests.ecc_robocasa.launch_support import _dumper, _venv
 
 EXPLORE = REPO / "scripts" / "ecc_robocasa" / "explore_cell.sh"
 SERVER = REPO / "scripts" / "ecc_robocasa" / "vla_server.sh"
-
-
-def _dumper(path: Path) -> Path:
-    path.write_text(
-        f"#!{sys.executable}\nimport json, os, sys\n"
-        "json.dump({'argv': sys.argv, 'env': dict(os.environ), 'cwd': os.getcwd()}, open(os.environ['FAKE_DUMP'], 'w'))\n"
-    )
-    path.chmod(0o755)
-    return path
-
-
-def _venv(root: Path, *, python_dumps: bool) -> Path:
-    (root / "bin").mkdir(parents=True)
-    python = root / "bin" / "python"
-    if python_dumps:
-        _dumper(python)
-    else:
-        python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
-        python.chmod(0o755)
-    _dumper(root / "bin" / "rpent")
-    return root
 
 
 def _staging(root: Path) -> Path:
@@ -260,7 +239,7 @@ def test_rldx_server_command_and_environment(ecc, tmp_path):
     config.write_text(json.dumps(raw))
     cfg = C.load_config(config)
     env = dict(
-        stage1.base_env(cfg, parent={"PATH": "/usr/bin:/bin"}),
+        runner.base_env(cfg, parent={"PATH": "/usr/bin:/bin"}),
         RC_GPU="7",
         FAKE_DUMP=str(tmp_path / "dump.json"),
     )

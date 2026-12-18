@@ -51,7 +51,114 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
-class EccEnv:
+class RunEnv:
+    """Offline machine settings and process cleanup shared by both stages."""
+
+    def machine_config(self, endpoints, max_slots, scheduler):
+        return {
+            "paths": {
+                "code_dir": str(REPO),
+                "venv": str(self.venv),
+                "cloud_corpus": str(self.cloud),
+                "runs_dir": str(self.runs),
+                "assets": "/nonexistent/assets",
+                "hf_home": "/nonexistent/hf",
+                "rldx_checkpoint": "/nonexistent/ckpt",
+                "llvmpipe_index_script": "/nonexistent/llvmpipe.sh",
+            },
+            "credentials": {
+                "file": str(self.cred),
+                "worker_key_var": "FAKE_WORKER_KEY",
+                "senior_base_url_var": "FAKE_SENIOR_URL",
+                "senior_key_var": "FAKE_SENIOR_KEY",
+            },
+            "worker": {"base_url": "https://worker.invalid/v1"},
+            "episode": {
+                "env": {
+                    "ECC_RC_FAKE_SCENARIO": str(self.scenario),
+                    "ECC_RC_FAKE_LOG": str(self.fake_log),
+                }
+            },
+            "gpus": {
+                "allowed": [4, 5, 6, 7],
+                "query_cmd": [
+                    sys.executable,
+                    str(FAKES / "fake_smi.py"),
+                    str(self.gpus),
+                ],
+            },
+            "endpoints": [
+                {"gpu": gpu, "port": free_port(), "slots": slots}
+                for gpu, slots in endpoints
+            ],
+            "servers": {
+                "mode": "managed",
+                "cmd": [sys.executable, str(FAKES / "fake_vla_server.py")],
+                "ready_timeout_s": 30,
+            },
+            "scheduler": {
+                "max_slots": max_slots,
+                "launch_stagger_s": 0,
+                "poll_s": 0.1,
+                "min_available_mb": 0,
+                "kill_grace_s": 2,
+                "cost_check_s": 0,
+                **(scheduler or {}),
+            },
+        }
+
+    def set_gpus(self, gpus: dict[int, tuple[int, int]]) -> None:
+        self.gpus.write_text(json.dumps({str(k): list(v) for k, v in gpus.items()}))
+
+    def set_scenario(self, scenario: dict) -> None:
+        self.scenario.write_text(json.dumps(scenario))
+
+    @property
+    def run_root(self) -> Path:
+        return self.runs / self.run_id
+
+    def events(self) -> list[dict]:
+        if not self.fake_log.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in self.fake_log.read_text().splitlines()
+            if line.strip()
+        ]
+
+    def progress(self) -> list[dict]:
+        path = self.run_root / "progress.jsonl"
+        return (
+            [json.loads(line) for line in path.read_text().splitlines()]
+            if path.exists()
+            else []
+        )
+
+    def wait_for(self, predicate, timeout: float = 60.0) -> None:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if predicate():
+                return
+            time.sleep(0.1)
+        raise AssertionError("condition not reached in time")
+
+    def cleanup(self) -> None:
+        """Stop fake servers and cells this test left behind (only processes of this test)."""
+        from scripts.ecc_robocasa.common import cmdline_has
+
+        pids = [e["pid"] for e in self.events()]
+        servers = self.run_root / "servers"
+        for path in servers.glob("gpu*.json") if servers.is_dir() else []:
+            pids.append(json.loads(path.read_text()).get("pid"))
+        for pid in {p for p in pids if p}:
+            if cmdline_has(pid, "fake_") and cmdline_has(pid, str(self.root)):
+                try:
+                    os.killpg(os.getpgid(pid), 9)
+                except OSError:
+                    pass
+
+
+class EccEnv(RunEnv):
     """One test's machine: corpus, fake venv/credentials/GPUs and the runner command."""
 
     def __init__(self, root: Path):
@@ -95,12 +202,6 @@ class EccEnv:
                     f"---\nscope: suite\ntask_id: {task}\n---\n# {task}\n"
                 )
 
-    def set_gpus(self, gpus: dict[int, tuple[int, int]]) -> None:
-        self.gpus.write_text(json.dumps({str(k): list(v) for k, v in gpus.items()}))
-
-    def set_scenario(self, scenario: dict) -> None:
-        self.scenario.write_text(json.dumps(scenario))
-
     def config(
         self,
         *,
@@ -111,63 +212,11 @@ class EccEnv:
         scheduler=None,
         **extra,
     ) -> Path:
-        cfg = {
-            "paths": {
-                "code_dir": str(REPO),
-                "venv": str(self.venv),
-                "cloud_corpus": str(self.cloud),
-                "runs_dir": str(self.runs),
-                "assets": "/nonexistent/assets",
-                "hf_home": "/nonexistent/hf",
-                "rldx_checkpoint": "/nonexistent/ckpt",
-                "llvmpipe_index_script": "/nonexistent/llvmpipe.sh",
-            },
-            "credentials": {
-                "file": str(self.cred),
-                "worker_key_var": "FAKE_WORKER_KEY",
-                "senior_base_url_var": "FAKE_SENIOR_URL",
-                "senior_key_var": "FAKE_SENIOR_KEY",
-            },
-            "worker": {"base_url": "https://worker.invalid/v1"},
-            "episode": {
-                "env": {
-                    "ECC_RC_FAKE_SCENARIO": str(self.scenario),
-                    "ECC_RC_FAKE_LOG": str(self.fake_log),
-                }
-            },
-            "stage1": {"tasks": list(tasks), **(stage1 or {})},
-            "gpus": {
-                "allowed": [4, 5, 6, 7],
-                "query_cmd": [
-                    sys.executable,
-                    str(FAKES / "fake_smi.py"),
-                    str(self.gpus),
-                ],
-            },
-            "endpoints": [
-                {"gpu": gpu, "port": free_port(), "slots": slots}
-                for gpu, slots in endpoints
-            ],
-            "servers": {
-                "mode": "managed",
-                "cmd": [sys.executable, str(FAKES / "fake_vla_server.py")],
-                "ready_timeout_s": 30,
-                "restart_delay_s": 0.2,
-                "retry_busy_s": 0.2,
-            },
-            "launch": {"cell": [sys.executable, str(FAKES / "fake_cell.py")]},
-            "scheduler": {
-                "max_slots": max_slots,
-                "launch_stagger_s": 0,
-                "poll_s": 0.1,
-                "min_available_mb": 0,
-                "kill_grace_s": 2,
-                "cost_check_s": 0,
-                **(scheduler or {}),
-            },
-        }
-        for key, value in extra.items():
-            cfg[key] = value
+        cfg = self.machine_config(endpoints, max_slots, scheduler)
+        cfg["servers"].update(restart_delay_s=0.2, retry_busy_s=0.2)
+        cfg["stage1"] = {"tasks": list(tasks), **(stage1 or {})}
+        cfg["launch"] = {"cell": [sys.executable, str(FAKES / "fake_cell.py")]}
+        cfg.update(extra)
         path = self.root / "config.json"
         path.write_text(json.dumps(cfg, indent=2))
         return path
@@ -214,10 +263,6 @@ class EccEnv:
 
     # -- reading the run -----------------------------------------------------
 
-    @property
-    def run_root(self) -> Path:
-        return self.runs / self.run_id
-
     def state(self, task: str) -> dict:
         return json.loads(
             (self.run_root / "state" / "jobs" / f"{task}.json").read_text()
@@ -226,49 +271,17 @@ class EccEnv:
     def record(self, task: str) -> dict:
         return json.loads((self.run_root / "tasks" / task / "record.json").read_text())
 
-    def events(self) -> list[dict]:
-        if not self.fake_log.exists():
-            return []
-        return [
-            json.loads(line)
-            for line in self.fake_log.read_text().splitlines()
-            if line.strip()
-        ]
-
-    def progress(self) -> list[dict]:
-        path = self.run_root / "progress.jsonl"
-        return (
-            [json.loads(line) for line in path.read_text().splitlines()]
-            if path.exists()
-            else []
-        )
-
-    def wait_for(self, predicate, timeout: float = 60.0) -> None:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if predicate():
-                return
-            time.sleep(0.1)
-        raise AssertionError("condition not reached in time")
-
-    def cleanup(self) -> None:
-        """Stop fake servers and cells this test left behind (only processes of this test)."""
-        from scripts.ecc_robocasa.common import cmdline_has
-
-        pids = [e["pid"] for e in self.events()]
-        servers = self.run_root / "servers"
-        for path in servers.glob("gpu*.json") if servers.is_dir() else []:
-            pids.append(json.loads(path.read_text()).get("pid"))
-        for pid in {p for p in pids if p}:
-            if cmdline_has(pid, "fake_") and cmdline_has(pid, str(self.root)):
-                try:
-                    os.killpg(os.getpgid(pid), 9)
-                except OSError:
-                    pass
-
 
 @pytest.fixture
 def ecc(tmp_path):
     env = EccEnv(tmp_path)
     yield env
     env.cleanup()
+
+
+@pytest.fixture
+def fe(ecc, tmp_path):
+    pytest.importorskip("pydantic_ai")
+    from tests.unit_tests.ecc_robocasa.final_support import FinalEnv
+
+    return FinalEnv(ecc, tmp_path)

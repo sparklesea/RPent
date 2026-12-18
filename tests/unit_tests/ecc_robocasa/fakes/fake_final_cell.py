@@ -188,7 +188,7 @@ def drive(out: Path, spec: dict, settings: dict) -> list[dict]:
 
 
 def main() -> int:
-    sys.path.insert(0, str(Path(__file__).resolve().parent / "fakes"))
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     from fake_cell import png, write_result
 
     sys.path.insert(

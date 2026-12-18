@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Stage-2 rules are read on the ladder of the search that wrote them, not on the leader's ladder."""
+"""A Stage 2 rule keeps its position on the ladder used during search."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ import pytest
 from scripts.ecc_robocasa import final_test as FT
 from scripts.ecc_robocasa import hybrid_episode as HE
 
-#: The s2k63 search's ladder (the leader's K 6/3 ladder of 10-30).
+#: K=6 also appears at a different position on the default ladder.
 K63 = (
     HE.Rule(False, 6, 4),
     HE.Rule(True, 6, 4),
@@ -68,7 +68,7 @@ def test_a_k63_rule_takes_its_rung_from_its_product_or_its_own_ladder(rung):
     with pytest.raises(ValueError, match="disagrees|not a rung"):
         FT.parse_rule(
             _rule_file(K63, rung, own_ladder=False)
-        )  # the leader's ladder: K=3 is off it, K=6 sits elsewhere
+        )  # K=3 is absent from the default ladder and K=6 sits elsewhere.
 
 
 @pytest.mark.parametrize("rung", range(1, 7))
@@ -124,3 +124,15 @@ def test_read_rules_labels_each_product_on_its_own_ladder(tmp_path):
             (ladder[r - 1].plan, ladder[r - 1].checkin, ladder[r - 1].errors)
             for r in rungs
         ]
+
+
+def test_search_seed_metadata_must_agree(tmp_path):
+    path = tmp_path / "CloseFridge.json"
+    source = {"folder": str(tmp_path), "name": "{task}.json"}
+    tasks = [("atomic", "CloseFridge")]
+    path.write_text(json.dumps({**_rule_file(K63, 1), "search_seed": 7}))
+    with pytest.raises(SystemExit, match="disagrees with product seed 11"):
+        FT.read_rules(source, tasks, allow_off_ladder=False, search_seed=11)
+    path.write_text(json.dumps({**_rule_file(K63, 1), "search_seed": True}))
+    with pytest.raises(SystemExit, match="invalid search seed"):
+        FT.read_rules(source, tasks, allow_off_ladder=False)

@@ -38,8 +38,8 @@ from scripts.ecc_robocasa import baseline_evidence as BE
 from scripts.ecc_robocasa import common as C
 from scripts.ecc_robocasa import final_test as FT
 from scripts.ecc_robocasa import hybrid_episode as HE
-from tests.unit_tests.ecc_robocasa.test_final_test_runner import ARMS, THREE, FinalEnv
-from tests.unit_tests.ecc_robocasa.test_gpt6_launcher import (  # noqa: F401
+from tests.unit_tests.ecc_robocasa.final_support import ARMS, THREE
+from tests.unit_tests.ecc_robocasa.launch_support import (  # noqa: F401
     _knobs,
     launch,
 )
@@ -288,7 +288,7 @@ def test_the_launcher_refuses_bad_baseline_launches(launch, tmp_path):  # noqa: 
     reason="needs earlier launchers (ECC_RC_OLD_HYBRID_CELLS, e.g. be214fb's and 25a6a7c's)",
 )
 def test_launches_without_a_baseline_are_byte_identical(launch, tmp_path):  # noqa: F811
-    """hybrid, Qwen-alone, GPT-6-alone, takeover and stage-2/3 launches: argv, environment, stdout."""
+    """Compare commands, environment and output, including launches with archived corrections."""
     corrections = tmp_path / "corrections_used.md"
     corrections.write_text("- [s1_a1.1] (candidate; trigger: checkin) fix: c\n")
     for old in os.environ["ECC_RC_OLD_HYBRID_CELLS"].split(os.pathsep):
@@ -338,11 +338,6 @@ def test_launches_without_a_baseline_are_byte_identical(launch, tmp_path):  # no
 
 
 # -- end to end ------------------------------------------------------------------------------
-
-
-@pytest.fixture
-def fe(ecc, tmp_path):
-    return FinalEnv(ecc, tmp_path)
 
 
 def _config(fe, arms, *, seeds=(1,), tasks=THREE[:2]):

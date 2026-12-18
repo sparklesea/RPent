@@ -15,7 +15,7 @@
 
 """Chain the RC-ECC stages: wait for a frozen product, then gate a smoke before full speed.
 
-    chain.py wait-product --stage s1|s2|s3 --run-root RUN [--poll-s 60] [--grace-s 180] [--timeout-s 0]
+    chain.py wait-product --stage s1|s2 --run-root RUN [--poll-s 60] [--grace-s 180] [--timeout-s 0]
     chain.py wait-idle --run-root RUN [--timeout-s 900]
     chain.py gate --run-root RUN --since ISO [--jobs 2] [--senior-wait-s 2700]
                   [--on-no-senior warn|fail] [--poll-s 30] [--timeout-s 10800]
@@ -26,17 +26,14 @@ seen, is gone for ``grace_s`` without a frozen product, or when the frozen
 product does not verify. ``wait-idle`` waits until no runner holds the run and
 none of its RLDX servers runs (the next stage reuses their ports and GPUs).
 
-``gate`` follows a stage-2 or stage-3 run started at ``since`` with a low
-concurrency. It passes (exit 0) when the first ``jobs`` jobs to finish since
-then are final with a valid result and a matching escalation log (stage 3:
-their reflections are written too), and at least one GPT-6 call returned in
-the run (stage 3: also one reflection reply), which proves the senior's
-credentials and route. If the smoke episodes needed no GPT-6 call, it keeps
+``gate`` checks a low-concurrency stage-2 run. The first ``jobs`` completed
+jobs must have valid results and matching escalation logs. A returned
+GPT-6 call confirms the senior route. If the smoke episodes needed no GPT-6 call, it keeps
 waiting for one up to ``senior_wait_s`` and then passes with a warning
 (``--on-no-senior warn``) or fails. It fails (exit 4) on a STOP file, a
 launch since ``since`` that is an infrastructure error or was stopped, a
 final smoke job without a valid result, an evidence mismatch, a GPT-6 call that ended in an
-error, a failed reflection, or a runner that exits; exit 5 after
+error, or a runner that exits; exit 5 after
 ``timeout_s``. It never changes the run: the caller raises the concurrency.
 """
 
@@ -74,9 +71,7 @@ def verify_product(stage: str, product: Path) -> dict[str, Any]:
         from scripts.ecc_robocasa import stage2 as S
 
         return S.verify(product)
-    from scripts.ecc_robocasa import stage3 as S
-
-    return S.verify(product)
+    raise ValueError(f"unknown stage {stage}")
 
 
 def _epoch(value: str | None) -> float:
@@ -234,9 +229,7 @@ def senior_rows(try_dir: Path) -> tuple[int, list[str], dict[str, Any] | None]:
     return ok, errors, first
 
 
-def launch_checks(
-    stage: str, state: Mapping[str, Any], entry: Mapping[str, Any]
-) -> dict[str, Any]:
+def launch_checks(state: Mapping[str, Any], entry: Mapping[str, Any]) -> dict[str, Any]:
     """What the smoke shows for one launch (console line, config row, run log, first GPT-6 row)."""
     try_dir = Path(entry["dir"])
     console = try_dir.with_name(f"{try_dir.name}.console.log")
@@ -280,39 +273,17 @@ def launch_checks(
         if first
         else None,
     }
-    if stage == "s2":
-        out["evidence_ok"] = (entry.get("evidence") or {}).get("ok")
-        out["evidence_problems"] = (entry.get("evidence") or {}).get("problems")
-    else:
-        evidence = (
-            C.read_json(try_dir.parent / f"try{entry.get('n')}.evidence.json") or {}
-        )
-        out["evidence_ok"] = evidence.get("ok")
-        out["evidence_problems"] = evidence.get("problems")
-        out["corrections_used"] = (try_dir.parent / "corrections_used.md").is_file()
+    evidence = entry.get("evidence") or {}
+    out["evidence_ok"] = evidence.get("ok")
+    out["evidence_problems"] = evidence.get("problems")
     cause = Path(f"{try_dir}.infra")
     if cause.exists():
         out["cause"] = cause.read_text(errors="replace").strip()[:300]
     return out
 
 
-def reflection_view(entry_dir: Path) -> dict[str, Any]:
-    record = C.read_json(entry_dir / "reflection.json")
-    rstate = C.read_json(entry_dir / "reflection" / "state.json") or {}
-    return {
-        "status": (record or {}).get("status"),
-        "skipped": (record or {}).get("skipped"),
-        "call_status": rstate.get("status"),
-        "calls": rstate.get("calls"),
-        "last_error": rstate.get("last_error"),
-        "replied": bool(record) and record.get("status") in ("applied", "unparsed"),
-    }
-
-
-def gate_once(
-    layout: C.RunLayout, stage: str, since: float, n_jobs: int
-) -> dict[str, Any]:
-    """One look at the run: smoke jobs, launches, GPT-6 calls, reflections, problems.
+def gate_once(layout: C.RunLayout, since: float, n_jobs: int) -> dict[str, Any]:
+    """One look at the run: smoke jobs, launches, GPT-6 calls and problems.
 
     The smoke jobs are the first ``n_jobs`` jobs that became final after
     ``since`` (the low-concurrency start), so a long first episode does not
@@ -339,8 +310,8 @@ def gate_once(
             problems.append(
                 f"evidence mismatch {row.get('job')}: {row.get('problems')}"
             )
-    senior_ok, reflections_replied = 0, 0
-    checks, views = [], {}
+    senior_ok = 0
+    checks = []
     for jid, state in states.items():
         for entry in state.get("tries") or []:
             if _epoch(entry.get("launched_at")) < since:
@@ -364,17 +335,11 @@ def gate_once(
                 problems.append(
                     f"launch {jid} try {entry.get('n')} is {entry['class']} ({why})"
                 )
-        if stage == "s3" and state.get("tries"):
-            view = reflection_view(Path(state["tries"][-1]["dir"]).parent)
-            reflections_replied += int(view["replied"])
-            if view["call_status"] == "failed":
-                problems.append(f"reflection of {jid} failed: {view['last_error']}")
-            views[jid] = view
     done = bool(smoke) and len(smoke) == n_jobs
     for jid in smoke:
         state = states.get(jid) or {}
         for entry in state.get("tries") or []:
-            check = launch_checks(stage, state, entry)
+            check = launch_checks(state, entry)
             checks.append(check)
             if (
                 entry.get("status") == "done"
@@ -390,19 +355,13 @@ def gate_once(
             continue
         if final.get("class") != "valid":
             problems.append(f"smoke job {jid} ended {final.get('class')}")
-        if stage == "s3":
-            view = views.get(jid) or {}
-            if view.get("status") is None:
-                done = False
     return {
         "runner_started": bool(started),
         "smoke": smoke,
         "smoke_done": done,
         "senior_ok": senior_ok,
-        "reflections_replied": reflections_replied,
         "problems": problems,
         "checks": checks,
-        "reflections": {j: views.get(j) for j in smoke} if stage == "s3" else None,
         "launches": sum(1 for r in rows if r.get("event") == "launch"),
     }
 
@@ -425,9 +384,10 @@ def gate(
     while True:
         manifest = C.read_json(layout.manifest) or {}
         stage = manifest.get("stage")
-        view = (
-            gate_once(layout, stage, since, n_jobs) if stage in ("s2", "s3") else None
-        )
+        if stage and stage != "s2":
+            say(f"gate needs a stage-2 run, got {stage}")
+            return FAIL
+        view = gate_once(layout, since, n_jobs) if stage else None
         alive = runner_alive(
             layout
         )  # after the view: a start row implies the lock was taken
@@ -437,23 +397,15 @@ def gate(
             return FAIL
         if view and view["smoke_done"]:
             done_at = done_at or clock()
-            need = ["a GPT-6 call that returned"] if view["senior_ok"] < 1 else []
-            if stage == "s3" and view["reflections_replied"] < 1:
-                need.append("a reflection reply")
-            if not need:
+            if view["senior_ok"]:
                 say(
                     f"SMOKE PASSED: {view['smoke']} valid with matching escalation logs; "
                     f"GPT-6 calls returned: {view['senior_ok']}"
-                    + (
-                        f"; reflection replies: {view['reflections_replied']}"
-                        if stage == "s3"
-                        else ""
-                    )
                 )
                 print(json.dumps(view, indent=2, default=str), flush=True)
                 return PASS
             if clock() - done_at >= senior_wait_s:
-                text = f"smoke episodes passed, but still no {' and no '.join(need)} after {senior_wait_s:.0f} s"
+                text = f"smoke episodes passed, but still no GPT-6 call that returned after {senior_wait_s:.0f} s"
                 print(json.dumps(view, indent=2, default=str), flush=True)
                 if on_no_senior == "warn":
                     say(f"SMOKE PASSED WITH WARNING: {text}")
@@ -477,11 +429,6 @@ def gate(
             say(
                 f"smoke: jobs {view['smoke']} done={view['smoke_done']} launches={view['launches']} "
                 f"GPT-6 returned={view['senior_ok']}"
-                + (
-                    f" reflection replies={view['reflections_replied']}"
-                    if stage == "s3"
-                    else ""
-                )
             )
             last_note = clock()
         sleep(poll_s)
@@ -491,7 +438,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("wait-product", help="wait for a frozen, verified product")
-    p.add_argument("--stage", choices=("s1", "s2", "s3"), required=True)
+    p.add_argument("--stage", choices=("s1", "s2"), required=True)
     p.add_argument("--run-root", required=True)
     p.add_argument("--poll-s", type=float, default=60.0)
     p.add_argument("--grace-s", type=float, default=180.0)
@@ -502,7 +449,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--run-root", required=True)
     p.add_argument("--poll-s", type=float, default=10.0)
     p.add_argument("--timeout-s", type=float, default=900.0)
-    p = sub.add_parser("gate", help="pass or fail the smoke of a stage-2/3 run")
+    p = sub.add_parser("gate", help="pass or fail the smoke of a stage-2 run")
     p.add_argument("--run-root", required=True)
     p.add_argument("--since", required=True, help="ISO time just before the launch")
     p.add_argument("--jobs", type=int, default=2)

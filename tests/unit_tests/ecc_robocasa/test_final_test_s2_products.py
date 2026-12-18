@@ -32,8 +32,9 @@ from scripts.ecc_robocasa import final_test as FT
 from scripts.ecc_robocasa import hybrid_episode as HE
 from scripts.ecc_robocasa import stage1 as S1
 from tests.unit_tests.ecc_robocasa.conftest import TASKS
-from tests.unit_tests.ecc_robocasa.test_final_test_runner import (
+from tests.unit_tests.ecc_robocasa.final_support import (
     ARMS,
+    OLD_KNOBS,
     RUNGS,
     THREE,
     FinalEnv,
@@ -50,21 +51,6 @@ T2_ARM = {
     "s2_product": "s2t2",
 }
 PAIR_ARMS = {**ARMS, "s2t2_rules": T2_ARM}
-#: Expected knob keys of an arm without an explicit ``s2_product`` override.
-OLD_KNOBS = {
-    "arm",
-    "planner",
-    "escalation",
-    "memory",
-    "memory_dir",
-    "timeout_s",
-    "plan",
-    "checkin",
-    "errors",
-    "rung",
-    "rule_source",
-    "corrections",
-}
 
 
 @pytest.fixture
@@ -459,3 +445,13 @@ def test_an_episode_launched_with_the_other_products_rule_is_a_mismatch(pfe):
     proc = pfe.go(config)
     assert "runner finished: done" in proc.stdout, proc.stdout + proc.stderr
     assert pfe.record(job)["evidence_ok"] and pfe.record(job)["success"]
+
+
+def test_only_the_selected_product_reserves_its_search_seed(pfe):
+    doc = pfe.s2t2 / "RULES.json"
+    doc.write_text(json.dumps({**json.loads(doc.read_text()), "seed": 7}))
+    path = pfe.pair_config(seeds=(7,))
+    args = ("plan", "--config", str(path), "--run-id", "ft1")
+    assert pfe.cli(*args, "--arms", "s2_rules").returncode == 0
+    result = pfe.cli(*args)
+    assert result.returncode != 0 and "reuse search seed 7" in result.stderr

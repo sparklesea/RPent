@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""One hybrid RC-ECC episode: Qwen worker plus GPT-6 senior (stages 2, 3 and the test).
+"""One hybrid RC-ECC episode: Qwen worker plus GPT-6 senior (rule search and evaluation).
 
 - the call rules (GPT-6 plan turn, check-in every K requests, N consecutive tool
   errors) and the ECC rule's six-rung ladder;
@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from scripts.ecc_robocasa import common as C
+from scripts.ecc_robocasa import runner
 from scripts.ecc_robocasa.common import read_rows as read_rows
 
 SPLIT = "target"
@@ -156,35 +157,17 @@ def hybrid_env(
     parent: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Everything ``hybrid_cell.sh`` needs; it sources the credentials file itself."""
-    from scripts.ecc_robocasa.stage1 import base_env
-
-    cred, worker, senior = cfg["credentials"], cfg["worker"], cfg["senior"]
+    senior = cfg["senior"]
     if split not in TARGET50_TIMEOUT_S:
         raise ValueError(f"unknown split {split!r}")
-    env = base_env(cfg, parent)
+    env = runner.launch_env(cfg, endpoint, try_n, parent)
     env.update(
-        RC_GPU=str(endpoint.gpu),
-        VLA_ENDPOINT=endpoint.url,
-        ECC_RC_TRY=str(try_n),
-        ECC_RC_CRED_FILE=str(cred.get("file") or ""),
-        ECC_RC_WORKER_KEY_VAR=str(cred.get("worker_key_var") or ""),
-        ECC_RC_SENIOR_BASE_URL_VAR=str(cred.get("senior_base_url_var") or ""),
-        ECC_RC_SENIOR_KEY_VAR=str(cred.get("senior_key_var") or ""),
-        ECC_RC_WORKER_BASE_URL=str(worker.get("base_url") or ""),
-        ECC_RC_WORKER_MODEL=str(worker["model"]),
-        ECC_RC_WORKER_EFFORT=str(worker["reasoning_effort"]),
-        ECC_RC_SENIOR_MODEL=str(senior["model"]),
-        ECC_RC_SENIOR_EFFORT=str(senior["reasoning_effort"]),
-        ECC_RC_MAX_SHARE=str(senior["max_share"]),
         ECC_RC_PLAN="1" if rule.plan else "0",
         ECC_RC_CHECKIN=str(rule.checkin),
         ECC_RC_ERRORS=str(rule.errors),
         ECC_RC_CORRECTIONS=str(corrections or ""),
         ECC_RC_CORRECTIONS_SHA256=corrections_sha256 if corrections else "",
         ECC_RC_TIMEOUT_S=str(int(timeout_s)),
-        ECC_RC_MAX_TURNS=str(cfg["episode"]["max_turns"]),
-        ECC_RC_LLVMPIPE_SCRIPT=str(cfg["paths"].get("llvmpipe_index_script") or ""),
-        ECC_RC_MESA_EGL_VENDOR=str(cfg["paths"]["mesa_egl_vendor_json"]),
     )
     for key in ("stall", "max_vetoes"):
         if key in senior:
@@ -1016,3 +999,53 @@ def file_tool_audit(
         else:
             found["outside"].add(real)
     return {"calls": len(calls), **{k: sorted(v)[:100] for k, v in found.items()}}
+
+
+def read_config_row(try_dir: Path) -> dict[str, Any] | None:
+    rows, _ = read_rows(try_dir / "escalation.jsonl")
+    return next((r["config"] for r in rows if isinstance(r.get("config"), dict)), None)
+
+
+class RoutingScheduler(C.Scheduler):
+    """Check each active routing configuration as soon as the log is available."""
+
+    stop_on_mismatch = True
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._config_checked: set[str] = set()
+
+    def poll(self) -> None:
+        super().poll()
+        stop = self.stop_on_mismatch
+        for job_id, last in self.running(self.all_states()):
+            if last["dir"] in self._config_checked or last.get("status") != "running":
+                continue
+            try:
+                problems = self.stage.config_row_problems(
+                    self.jobs[job_id], Path(last["dir"])
+                )
+            except Exception as exc:  # noqa: BLE001 - checked again when the launch ends
+                self.log(
+                    {
+                        "event": "config_row_unreadable",
+                        "job": job_id,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+                continue
+            if problems is None:
+                continue
+            self._config_checked.add(last["dir"])
+            if problems:
+                self._mismatch(
+                    job_id,
+                    last,
+                    problems,
+                    "config row of a running launch",
+                    stop=stop,
+                )
+                if stop and last.get("pid") and C.pid_alive(int(last["pid"])):
+                    C.kill_group(
+                        int(last["pid"]), grace_s=float(self.sched["kill_grace_s"])
+                    )

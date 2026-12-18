@@ -31,33 +31,16 @@ import pytest
 
 from scripts.ecc_robocasa import common as C
 from scripts.ecc_robocasa import final_test as FT
-from tests.unit_tests.ecc_robocasa.conftest import FAKES
-from tests.unit_tests.ecc_robocasa.test_final_test_runner import (
+from tests.unit_tests.ecc_robocasa.final_support import (
     ARMS,
+    GPT6,
+    OLD_KNOBS,
     THREE,
-    FinalEnv,
     _stage,
 )
+from tests.unit_tests.ecc_robocasa.final_support import gfe as gfe
 
-FAKE_GPT6 = FAKES / "fake_gpt6_cell.py"
-GPT6 = {"planner": "gpt6", "memory": "cloud"}
-ALL_ARMS = {**ARMS, "gpt6_only": GPT6}
 PRICING = C.DEFAULTS["pricing"]
-#: The knob keys of the hybrid and Qwen-alone arms (unchanged by the GPT-6-alone arm).
-OLD_KNOBS = {
-    "arm",
-    "planner",
-    "escalation",
-    "memory",
-    "memory_dir",
-    "timeout_s",
-    "plan",
-    "checkin",
-    "errors",
-    "rung",
-    "rule_source",
-    "corrections",
-}
 
 
 def senior_usd(tokens_in: int, cached: int, tokens_out: int) -> float:
@@ -66,23 +49,6 @@ def senior_usd(tokens_in: int, cached: int, tokens_out: int) -> float:
         + cached * PRICING["senior_cached_input_per_mtok"]
         + tokens_out * PRICING["senior_output_per_mtok"]
     ) / 1e6
-
-
-@pytest.fixture
-def gfe(ecc, tmp_path):
-    """FinalEnv whose configs define the GPT-6-alone arm and launch the fake GPT-6 cell."""
-    fe = FinalEnv(ecc, tmp_path)
-
-    def config(*, arms=("gpt6_only", "qwen_only"), **ft):
-        path = fe.config(arms=arms, cell=[sys.executable, str(FAKE_GPT6)], **ft)
-        raw = json.loads(path.read_text())
-        # the run arms' definitions, the GPT-6-alone arm included
-        raw["final_test"]["arms"] = ALL_ARMS
-        path.write_text(json.dumps(raw, indent=2))
-        return path
-
-    fe.gpt6_config = config
-    return fe
 
 
 # -- configuration and knobs ---------------------------------------------------------------

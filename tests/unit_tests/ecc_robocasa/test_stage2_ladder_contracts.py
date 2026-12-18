@@ -281,9 +281,11 @@ def test_ladder_stops_at_first_valid_success_and_retries_never_count(s2):
 
 @pytest.mark.parametrize("strict", [False, True])
 def test_rung_one_of_every_task_runs_before_any_rung_two(s2, strict):
-    s2.set_scenario(
-        {task: {"default": {"kind": "fail", "requests": 3}} for task in TASKS[:4]}
-    )
+    failure = {"kind": "fail", "requests": 3}
+    scenario = {task: {"r1": failure, "default": failure} for task in TASKS[:4]}
+    # Leave one first-round job running while another slot becomes available.
+    scenario[TASKS[3]]["r1"] = {**failure, "sleep_s": 1.0}
+    s2.set_scenario(scenario)
     s2.config(
         tasks=TASKS[:4],
         max_slots=2,

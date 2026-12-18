@@ -15,7 +15,7 @@
 """Stage 2 with ``successes_to_accept = 2`` and fake hybrid cells: two valid successes in a
 row accept a rung, a valid failure moves on; the episode counts of the ECC rule's
 threshold-2 runs, attempt order across tasks, resume between attempts, blocked attempts,
-the frozen product and its readers (verify, the final test, stage 3)."""
+product verification and the final evaluation."""
 
 from __future__ import annotations
 
@@ -33,7 +33,6 @@ from scripts.ecc_robocasa import common as C
 from scripts.ecc_robocasa import final_test as FT
 from scripts.ecc_robocasa import hybrid_episode as HE
 from scripts.ecc_robocasa import stage2 as S2
-from scripts.ecc_robocasa import stage3 as S3
 from tests.unit_tests.ecc_robocasa.conftest import TASKS
 from tests.unit_tests.ecc_robocasa.s2_support import S2Env, build_s1_product
 
@@ -279,7 +278,7 @@ def test_the_frozen_product_verifies_and_loads(searched, tmp_path):
     assert not S2.verify(copy)["ok"]
 
 
-def test_the_final_test_and_stage3_read_the_product(searched, s1):
+def test_the_final_test_reads_the_product(searched, s1):
     product = searched.run_root / "product"
     cfg = json.loads(searched.config_path.read_text())
     tasks = list(PATTERNS)
@@ -289,7 +288,7 @@ def test_the_final_test_and_stage3_read_the_product(searched, s1):
         "run_arms": ["s2_rules"],
         "launcher": [
             sys.executable,
-            str(Path(__file__).parent / "test_final_test_fake_cell.py"),
+            str(Path(__file__).parent / "fakes" / "fake_final_cell.py"),
         ],
         "products": {"s1": str(s1[1]), "s2": str(product)},
         "arms": {
@@ -328,22 +327,6 @@ def test_the_final_test_and_stage3_read_the_product(searched, s1):
             triple.errors,
             rung,
         )
-    s3_rules, info = S3.rules_input(
-        {
-            "stage3": {
-                "s2_product": str(product),
-                "s2_rules": "",
-                "s2_rule_name": "{task}.json",
-            }
-        },
-        [("atomic", t) for t in tasks],
-    )
-    assert info["kind"] == "s2_product" and info["seed"] == 11
-    assert s3_rules == {t: HE.LEADER_LADDER[PATTERNS[t][1] - 1] for t in tasks}
-    assert (
-        info["s1_corpus_tree_sha256"]
-        == json.loads((s1[1] / "PRODUCT.json").read_text())["corpus_tree_sha256"]
-    )
 
 
 # -- configuration, plan, order, resume, blocked attempts --------------------------------

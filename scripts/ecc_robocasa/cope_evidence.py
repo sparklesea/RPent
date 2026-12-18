@@ -12,20 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Evidence checks for the final test's COPE arms (``planner = "cope"``, ``RPENT_BASELINE=cope``).
+"""Independently replay COPE sampling, gate decisions and senior selections.
 
-Validates COPE's ``escalation.jsonl`` log layout (:mod:`rpent.planner.cope`):
-one ``cope_step`` row per worker step (steps 1..N, only the last may be ERROR)
-holding the sampled-step summary under ``spec`` (:func:`step_problems` with
-:func:`draft_problems` and :func:`gate_problems`: samples, drafts, codes, the
-gate's cuts, retries, parse route and path, the candidate that ran, and senior
-selection attempts and tool errors), paired with per-call rows in the
-escalation row schema: a ``worker``/``cope_sample`` row per sample the step row
-lists (index, latency, error, tokens), a ``gate``/``cope_gate`` row exactly when
-the step row has a gate (its error or tokens and retries), the senior's
-``select`` rows (one per attempt the step row lists, the one after a tool error
-numbered ``attempt`` 2; none on a gate pick) and the worker's ``fallback`` row
-of a step whose every sample failed. No other row may appear.
+The expected values stay separate from the planner so the checks detect changes
+to the runtime configuration, gate prompt and routing.
 """
 
 from __future__ import annotations
@@ -39,25 +29,9 @@ from typing import Any
 
 from scripts.ecc_robocasa.common import read_rows as read_rows
 
-#: ``checkin`` of a spec ``s2`` rule: GPT-6 comes in once the window holds k act calls
-#: (``rpent.planner.spec_verify.WINDOW``); also the reason of those turns.
-WINDOW = "window"
-#: Spec modes of a final-test arm (``RPENT_SPEC_MODE``): ``s1`` keeps the check-ins, ``s2`` the window.
-SPEC_MODES = ("s1", "s2", "b4", "mv", "qg4")
-#: Modes that sample every worker step (``rpent.planner.spec_steps``): ``b4``, GPT-6 selects (a
-#: hybrid arm without a call rule); ``mv``, the majority of Qwen's samples (a Qwen-alone arm);
-#: ``qg4``, Qwen's gate picks a sample and GPT-6 selects as in ``b4`` when it picks none (hybrid).
-STEP_MODES = ("b4", "mv", "qg4")
 QG4 = "qg4"
-#: The sampled-step modes of a hybrid arm without a call rule (GPT-6 selects at worker steps).
-SELECT_MODES = ("b4", QG4)
-#: The senior row reason of a ``b4`` selection, and the worker row reason of a step whose every
-#: sample failed (the worker's own request).
 SELECT = "select"
 FALLBACK = "fallback"
-#: Verdicts of a ``b4``, an ``mv`` and a ``qg4`` step row.
-B4_VERDICTS = ("SELECT", "FALLBACK", "NO_DRAFTS", "ERROR")
-MV_VERDICTS = ("VOTE", "NO_DRAFTS", "ERROR")
 QG4_VERDICTS = ("GATE", "SELECT", "FALLBACK", "NO_DRAFTS", "ERROR")
 #: ``qg4``'s decision paths (``rpent.planner.spec_steps.QG4_PATHS``), those on which GPT-6
 #: selects, and the gate reply a step row keeps.
@@ -105,25 +79,6 @@ GATE_RETRIES = ("wrapper", "none")
 #: (``rpent.planner.retry.retry_from_env``); a qg4 gate request through it retries at most
 #: that often (it has no tools, so no empty-argument re-requests either).
 API_RETRIES = 8
-#: How many times a ``b4`` step asks GPT-6 before draft A runs.
-SELECT_ATTEMPTS = 2
-#: RPent's verify-turn defaults (``rpent.planner.spec_verify``); the launcher passes only k0,
-#: which has no default (an ``s2`` arm sets ``window_k0``).
-SPEC_SAMPLES = 4
-SPEC_COORD_TOL_M = 0.02
-SPEC_SAMPLE_TIMEOUT_S = 120.0
-SPEC_K_MIN = 1
-SPEC_K_MAX = 8
-#: RPent's verify-turn choices without a default (final-test arm keys ``draft_time``, and
-#: in ``s2`` ``aimd_scope`` and ``aimd_match``; the launcher passes each).
-SPEC_DRAFT_TIMES = ("count", "exclude")
-SPEC_AIMD_SCOPES = ("all", WINDOW, "no_giveup")
-SPEC_AIMD_MATCHES = ("override", "draft")
-#: RPent's ``choose_draft`` enum (final-test arm key ``choice_enum``, no default): ``present`` lists
-#: the codes offered, and the tool comes only with drafts; ``fixed`` lists A-D in every senior request.
-SPEC_CHOICE_ENUMS = ("present", "fixed")
-#: Verdicts of a spec row; ``ERROR``: the senior call failed or the turn was cancelled.
-SPEC_VERDICTS = ("ACCEPT", "PICK", "OVERRIDE", "NO_DRAFTS", "ERROR")
 #: Tool errors a verify turn returns for ``choose_draft`` without an offered code
 #: (``rpent.planner.spec_verify.MAX_CHOICE_ERRORS``): the senior is asked again in the turn.
 SPEC_CHOICE_ERRORS = 1
@@ -145,77 +100,25 @@ ACT_TOOLS = frozenset(
 )
 
 
-def spec_config(
-    mode: str,
-    k0: int | None = None,
-    *,
-    draft_time: str | None = None,
-    aimd_scope: str | None = None,
-    aimd_match: str | None = None,
-    choice_enum: str | None = None,
-    gate_retry: str | None = None,
-) -> dict[str, Any]:
-    """The config row's ``spec`` entry of a launch in ``mode`` (RPent's ``SpecConfig.as_row``).
-
-    ``draft_time`` (``s1``/``s2``), ``choice_enum`` (all but ``mv``; ``qg4``:
-    ``fixed``) and ``gate_retry`` (``qg4`` only, which alone lists it), and in
-    ``s2`` ``k0``, ``aimd_scope`` and ``aimd_match``, have no default. ``b4``,
-    ``mv`` and ``qg4`` take no draft time: their samples are the steps and
-    always count.
-    """
-    if mode not in SPEC_MODES:
-        raise ValueError(f"spec mode must be one of {SPEC_MODES}, got {mode!r}")
-    window = mode == "s2"
-    if not window and (k0, aimd_scope, aimd_match) != (None, None, None):
-        raise ValueError("spec k0, aimd_scope and aimd_match apply to mode s2 only")
-    if window and k0 is None:
-        raise ValueError("spec mode s2 needs k0, the window's first k (no default)")
-    if mode in STEP_MODES:
-        if draft_time is not None:
-            raise ValueError(
-                f"spec mode {mode} takes no draft_time (its samples always count)"
-            )
-        draft_time = "count"
-    elif draft_time not in SPEC_DRAFT_TIMES:
+def spec_config(mode: str, *, choice_enum: str, gate_retry: str) -> dict[str, Any]:
+    """The frozen sampling settings of the COPE baseline."""
+    if mode != QG4 or choice_enum != "fixed" or gate_retry not in GATE_RETRIES:
         raise ValueError(
-            f"spec draft_time must be one of {SPEC_DRAFT_TIMES} (no default), got {draft_time!r}"
+            "COPE requires qg4 with a fixed choice enum and wrapper or none retries"
         )
-    if window and (
-        aimd_scope not in SPEC_AIMD_SCOPES or aimd_match not in SPEC_AIMD_MATCHES
-    ):
-        raise ValueError(
-            f"spec mode s2 needs aimd_scope in {SPEC_AIMD_SCOPES} and aimd_match in "
-            f"{SPEC_AIMD_MATCHES} (no default), got {aimd_scope!r}, {aimd_match!r}"
-        )
-    if mode == "mv" and choice_enum is not None:
-        raise ValueError("spec mode mv has no GPT-6: choice_enum does not apply")
-    if mode != "mv" and choice_enum not in SPEC_CHOICE_ENUMS:
-        raise ValueError(
-            f"spec choice_enum must be one of {SPEC_CHOICE_ENUMS} (no default), got {choice_enum!r}"
-        )
-    if mode == QG4 and choice_enum != "fixed":
-        raise ValueError(
-            f"spec mode qg4 needs choice_enum 'fixed', got {choice_enum!r}"
-        )
-    if mode == QG4 and gate_retry not in GATE_RETRIES:
-        raise ValueError(
-            f"spec mode qg4 needs gate_retry in {GATE_RETRIES} (no default), got {gate_retry!r}"
-        )
-    if mode != QG4 and gate_retry is not None:
-        raise ValueError(f"spec gate_retry applies to mode qg4 only, not {mode}")
     return {
-        "mode": mode,
-        "samples": SPEC_SAMPLES,
-        "coord_tol_m": SPEC_COORD_TOL_M,
-        "sample_timeout_s": SPEC_SAMPLE_TIMEOUT_S,
-        "k0": k0,
-        "k_min": SPEC_K_MIN if window else None,
-        "k_max": SPEC_K_MAX if window else None,
-        "draft_time": draft_time,
-        "aimd_scope": aimd_scope,
-        "aimd_match": aimd_match,
-        "choice_enum": choice_enum,
-        **({"gate_retry": gate_retry} if mode == QG4 else {}),
+        "mode": QG4,
+        "samples": 4,
+        "coord_tol_m": 0.02,
+        "sample_timeout_s": 120.0,
+        "k0": None,
+        "k_min": None,
+        "k_max": None,
+        "draft_time": "count",
+        "aimd_scope": None,
+        "aimd_match": None,
+        "choice_enum": "fixed",
+        "gate_retry": gate_retry,
     }
 
 
@@ -406,28 +309,13 @@ def step_problems(
     *,
     gate_max_retries: int = API_RETRIES,
 ) -> list[str]:
-    """Where one sampled step's row disagrees with itself (``b4``, ``mv``, ``qg4``; :func:`check_steps`).
-
-    Beyond :func:`draft_problems`: unanimity (one draft made by every sample);
-    the code that ran (``b4``: GPT-6's, else draft A; ``mv``: draft A) and its
-    first sample's reply, all its calls, as the step; without a draft the first
-    sample that returned, or the worker's own request when none did. In ``b4``
-    also GPT-6's answers: a first ``choose_draft`` without an offered code gets
-    one tool error (``choice_errors``) and one more request, a second answer
-    without an offered code, or a first one that is not ``choose_draft``, is a
-    FALLBACK; then the chose-most-frequent and chose-A flags and the
-    ``choose_draft`` codes of the arm's enum. In ``qg4`` the gate first
-    (:func:`gate_problems`, its retries at most ``gate_max_retries``): its
-    pick (GATE) runs that candidate's own sample and asks GPT-6 nothing; on
-    every other path GPT-6's answers are ``b4``'s.
-    """
-    mode, samples = spec["mode"], int(spec["samples"])
+    """Verify the gate choice, executed draft, fallbacks and senior retries."""
+    samples = int(spec["samples"])
     verdict = row.get("verdict")
-    if verdict not in {"b4": B4_VERDICTS, QG4: QG4_VERDICTS}.get(mode, MV_VERDICTS):
+    if verdict not in QG4_VERDICTS:
         return [f"{where}: unknown verdict {verdict!r}"]
     problems = draft_problems(where, row, samples)
-    if mode == QG4:
-        problems += gate_problems(where, row, spec, max_retries=gate_max_retries)
+    problems += gate_problems(where, row, spec, max_retries=gate_max_retries)
     if verdict == "ERROR":
         return problems
     drafts = list(row.get("drafts") or [])
@@ -471,8 +359,6 @@ def step_problems(
             )
         if row.get("fallback") != ("most_frequent" if verdict == "FALLBACK" else None):
             problems.append(f"{where}: {verdict} with fallback {row.get('fallback')!r}")
-    if mode not in SELECT_MODES:
-        return problems
     attempts = list(row.get("attempts") or [])
     tried = [(a.get("code"), bool(a.get("problem"))) for a in attempts]
     errors = list(row.get("choice_errors") or [])
@@ -521,12 +407,7 @@ def step_problems(
         problems.append(
             f"{where}: chose_most_frequent/chose_vote {flags} without GPT-6's choice"
         )
-    enum = (
-        list(string.ascii_uppercase[:samples])
-        if spec.get("choice_enum") == "fixed"
-        else codes
-    )
-    # GPT-6 was asked at every step with drafts (b4), or when the gate picked none (qg4)
+    enum = list(string.ascii_uppercase[:samples])
     asked = bool(drafts) and verdict != "GATE"
     if row.get("choice_codes") != (enum if asked else None):
         problems.append(
@@ -709,27 +590,13 @@ def _count(value: Any) -> float:
     return value if numeric else 0
 
 
-def steps_summary(rows: Sequence[Mapping[str, Any]], mode: str) -> dict[str, Any]:
-    """One sampled-steps episode for the score: verdicts, unanimity, GPT-6's choices, samples, time.
-
-    ``fallbacks`` counts the steps by the row's ``fallback``: ``most_frequent``
-    (``b4``: GPT-6 chose no offered code, draft A ran), ``first_sample`` and
-    ``worker_request`` (no draft). ``b4`` and ``qg4`` also count GPT-6's tool
-    errors (``choice_errors``) and the selections made after one. ``qg4`` also
-    counts the steps by path (``by_path``), the gate's requests, failures,
-    tokens, latency, message cuts (``gate_cuts``), retries and their backoff,
-    GPT-6's requests on ``gate_error`` steps (``gate_error_gpt6_requests``), and
-    the steps whose sample is draft A's (``ran_vote``).
-    """
-    kinds = ("most_frequent",) * (mode in SELECT_MODES) + (
-        "first_sample",
-        "worker_request",
-    )
-    verdicts = {"b4": B4_VERDICTS, QG4: QG4_VERDICTS}.get(mode, MV_VERDICTS)
+def steps_summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Aggregate one episode's samples, gate decisions, senior calls and costs."""
+    kinds = ("most_frequent", "first_sample", "worker_request")
     out: dict[str, Any] = {
-        "mode": mode,
+        "mode": QG4,
         "steps": len(rows),
-        "by_verdict": dict.fromkeys(verdicts, 0),
+        "by_verdict": dict.fromkeys(QG4_VERDICTS, 0),
         "fallbacks": dict.fromkeys(kinds, 0),
         "unanimous": 0,
         "samples": 0,
@@ -738,33 +605,27 @@ def steps_summary(rows: Sequence[Mapping[str, Any]], mode: str) -> dict[str, Any
         "sample_input_tokens": 0,
         "sample_output_tokens": 0,
         "samples_latency_s": 0.0,
+        "gpt6_requests": 0,
+        "choice_errors": 0,
+        "selected_after_error": 0,
+        "chose_most_frequent": 0,
+        "chose_vote": 0,
+        "unanimous_selections": 0,
+        "gpt6_output_tokens": 0,
+        "gpt6_latency_s": 0.0,
+        "by_path": dict.fromkeys(QG4_PATHS, 0),
+        "gpt6_steps": 0,
+        "gate_requests": 0,
+        "gate_errors": 0,
+        "gate_input_tokens": 0,
+        "gate_output_tokens": 0,
+        "gate_latency_s": 0.0,
+        "gate_cuts": 0,
+        "gate_retries": 0,
+        "gate_retry_wait_s": 0.0,
+        "gate_error_gpt6_requests": 0,
+        "ran_vote": 0,
     }
-    if mode in SELECT_MODES:
-        out.update(
-            gpt6_requests=0,
-            choice_errors=0,
-            selected_after_error=0,
-            chose_most_frequent=0,
-            chose_vote=0,
-            unanimous_selections=0,
-            gpt6_output_tokens=0,
-            gpt6_latency_s=0.0,
-        )
-    if mode == QG4:
-        out.update(
-            by_path=dict.fromkeys(QG4_PATHS, 0),
-            gpt6_steps=0,
-            gate_requests=0,
-            gate_errors=0,
-            gate_input_tokens=0,
-            gate_output_tokens=0,
-            gate_latency_s=0.0,
-            gate_cuts=0,
-            gate_retries=0,
-            gate_retry_wait_s=0.0,
-            gate_error_gpt6_requests=0,
-            ran_vote=0,
-        )
     for row in rows:
         verdict = (
             row.get("verdict") if row.get("verdict") in out["by_verdict"] else "ERROR"
@@ -782,61 +643,48 @@ def steps_summary(rows: Sequence[Mapping[str, Any]], mode: str) -> dict[str, Any
             out["sample_input_tokens"] += int(sample.get("input_tokens") or 0)
             out["sample_output_tokens"] += int(sample.get("output_tokens") or 0)
         out["samples_latency_s"] += float(row.get("drafts_latency_s") or 0.0)
-        if mode == QG4:
-            gate = row.get("gate") if isinstance(row.get("gate"), Mapping) else None
-            if row.get("path") in out["by_path"]:
-                out["by_path"][row["path"]] += 1
-            out["gpt6_steps"] += bool(row.get("attempts"))
-            out["gate_requests"] += gate is not None
-            out["gate_errors"] += bool(gate and gate.get("error"))
-            out["gate_input_tokens"] += int((gate or {}).get("input_tokens") or 0)
-            out["gate_output_tokens"] += int((gate or {}).get("output_tokens") or 0)
-            out["gate_latency_s"] += float((gate or {}).get("latency_s") or 0.0)
-            cuts, retries, wait_s = (
-                (gate or {}).get(k) for k in ("truncated", "retries", "retry_wait_s")
-            )
-            out["gate_cuts"] += len(cuts) if isinstance(cuts, list) else 0
-            out["gate_retries"] += _count(retries)
-            out["gate_retry_wait_s"] += _count(wait_s)
-            if row.get("path") == GATE_ERROR:
-                out["gate_error_gpt6_requests"] += len(row.get("attempts") or [])
-            out["ran_vote"] += row.get("ran_vote") is True
-        if mode in SELECT_MODES:
-            attempts = row.get("attempts") or []
-            out["gpt6_requests"] += len(attempts)
-            errors = len(row.get("choice_errors") or [])
-            out["choice_errors"] += errors
-            out["selected_after_error"] += bool(errors) and verdict == "SELECT"
-            out["chose_most_frequent"] += row.get("chose_most_frequent") is True
-            out["chose_vote"] += row.get("chose_vote") is True
-            out["unanimous_selections"] += (
-                bool(row.get("unanimous")) and verdict == "SELECT"
-            )
-            out["gpt6_output_tokens"] += sum(
-                int(a.get("output_tokens") or 0) for a in attempts
-            )
-            out["gpt6_latency_s"] += sum(
-                float(a.get("latency_s") or 0.0) for a in attempts
-            )
+        gate = row.get("gate") if isinstance(row.get("gate"), Mapping) else None
+        if row.get("path") in out["by_path"]:
+            out["by_path"][row["path"]] += 1
+        out["gpt6_steps"] += bool(row.get("attempts"))
+        out["gate_requests"] += gate is not None
+        out["gate_errors"] += bool(gate and gate.get("error"))
+        out["gate_input_tokens"] += int((gate or {}).get("input_tokens") or 0)
+        out["gate_output_tokens"] += int((gate or {}).get("output_tokens") or 0)
+        out["gate_latency_s"] += float((gate or {}).get("latency_s") or 0.0)
+        cuts, retries, wait_s = (
+            (gate or {}).get(k) for k in ("truncated", "retries", "retry_wait_s")
+        )
+        out["gate_cuts"] += len(cuts) if isinstance(cuts, list) else 0
+        out["gate_retries"] += _count(retries)
+        out["gate_retry_wait_s"] += _count(wait_s)
+        if row.get("path") == GATE_ERROR:
+            out["gate_error_gpt6_requests"] += len(row.get("attempts") or [])
+        out["ran_vote"] += row.get("ran_vote") is True
+        attempts = row.get("attempts") or []
+        out["gpt6_requests"] += len(attempts)
+        errors = len(row.get("choice_errors") or [])
+        out["choice_errors"] += errors
+        out["selected_after_error"] += bool(errors) and verdict == "SELECT"
+        out["chose_most_frequent"] += row.get("chose_most_frequent") is True
+        out["chose_vote"] += row.get("chose_vote") is True
+        out["unanimous_selections"] += (
+            bool(row.get("unanimous")) and verdict == "SELECT"
+        )
+        out["gpt6_output_tokens"] += sum(
+            int(a.get("output_tokens") or 0) for a in attempts
+        )
+        out["gpt6_latency_s"] += sum(float(a.get("latency_s") or 0.0) for a in attempts)
     for key in (
         "samples_latency_s",
         "gpt6_latency_s",
         "gate_latency_s",
         "gate_retry_wait_s",
     ):
-        if key in out:
-            out[key] = round(out[key], 3)
+        out[key] = round(out[key], 3)
     return out
 
 
-# The verbatim copy ends here.
-
-
-# ---------------------------------------------------------------------------
-# COPE's log layout (new; not in qg4)
-# ---------------------------------------------------------------------------
-
-#: The step rows' key (``rpent.planner.cope.STEP_KEY``) and the reasons of the per-call rows.
 STEP_KEY = "cope_step"
 SAMPLE = "cope_sample"
 GATE = "cope_gate"
@@ -844,30 +692,6 @@ GATE = "cope_gate"
 #: (``rpent.planner.cope.BATCH_KEY``, ``BATCH_RULE``).
 BATCH_KEY = "cope_batch"
 BATCH_RULE = "max_F"
-#: The gate retry setting of COPE arms (qg4's Run B choice, QG4_SPEC Amendments 2.5).
-DEFAULT_GATE_RETRY = "wrapper"
-
-
-def expected_config(
-    *,
-    worker: str,
-    senior: str,
-    task: str,
-    senior_effort: str,
-    senior_max_images: int | None,
-    gate_retry: str,
-) -> dict[str, Any]:
-    """The config row a COPE launch must write (``rpent.planner.cope.CopeModel``)."""
-    return {
-        "baseline": "cope",
-        "worker": worker,
-        "senior": senior,
-        "task": task,
-        "senior_effort": senior_effort,
-        "senior_max_images": senior_max_images,
-        "spec": spec_config(QG4, choice_enum="fixed", gate_retry=gate_retry),
-        "gate_template_sha256": gate_template_sha256(),
-    }
 
 
 def qwen_wait_rule(env: Mapping[str, str]) -> tuple[float, float, float, float] | None:
@@ -1194,11 +1018,9 @@ def check(
             problems.append(f"request {n}: GPT-6 rows numbered {numbered}")
     counts["requests"] = len(numbers)
     counts["baseline"].update(
-        steps_summary([steps[n][0] for n in numbers if len(steps[n]) == 1], QG4)
+        steps_summary([steps[n][0] for n in numbers if len(steps[n]) == 1])
     )
-    if (
-        qwen_wait is not None
-    ):  # only with the rule on, so the counts are otherwise unchanged
+    if qwen_wait is not None:
         counts["baseline"]["qwen_batches"] = sum(len(v) for v in batches.values())
         counts["baseline"]["qwen_batch_excluded_s"] = round(
             sum(float(r.get("excluded_s") or 0.0) for v in batches.values() for r in v),

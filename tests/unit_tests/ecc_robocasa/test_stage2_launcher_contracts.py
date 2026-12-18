@@ -26,7 +26,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -34,50 +33,18 @@ import pytest
 from scripts.ecc_robocasa import common as C
 from scripts.ecc_robocasa import hybrid_episode as H
 from tests.unit_tests.ecc_robocasa.conftest import REPO
-
-HYBRID = REPO / "scripts" / "ecc_robocasa" / "hybrid_cell.sh"
-
-
-def _dumper(path: Path) -> Path:
-    path.write_text(
-        f"#!{sys.executable}\nimport json, os, sys\n"
-        "json.dump({'argv': sys.argv, 'env': dict(os.environ), 'cwd': os.getcwd()}, open(os.environ['FAKE_DUMP'], 'w'))\n"
-    )
-    path.chmod(0o755)
-    return path
-
-
-def _venv(root: Path) -> Path:
-    (root / "bin").mkdir(parents=True)
-    python = root / "bin" / "python"
-    python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
-    python.chmod(0o755)
-    _dumper(root / "bin" / "rpent")
-    return root
-
-
-def _frozen_corpus(root: Path) -> Path:
-    (root / "global").mkdir(parents=True)
-    (root / "task-specific").mkdir()
-    (root / "global" / "GLOBAL_MEMORY.md").write_text("# global\n")
-    for path in (root / "global", root / "task-specific", root):
-        path.chmod(0o555)
-    return root
+from tests.unit_tests.ecc_robocasa.launch_support import (
+    HYBRID,
+    _dumper,
+    _frozen_corpus,
+    launcher_files,
+)
 
 
 @pytest.fixture
 def launch(ecc, tmp_path):
     """Run hybrid_cell.sh with the runner's own environment builder, as stage2.py launches it."""
-    venv = _venv(tmp_path / "fakevenv")
-    llvmpipe = tmp_path / "llvmpipe.sh"
-    llvmpipe.write_text("echo 8\n")
-    config = ecc.config(tasks=["CloseFridge"], endpoints=((4, 2),))
-    raw = json.loads(config.read_text())
-    raw["paths"].update(venv=str(venv), llvmpipe_index_script=str(llvmpipe))
-    raw["episode"]["env"] = {"HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "1"}
-    config.write_text(json.dumps(raw))
-    cfg = C.load_config(config)
-    corpus = _frozen_corpus(tmp_path / "corpus")
+    cfg, venv, corpus = launcher_files(ecc, tmp_path)
 
     def run(
         rule=H.Rule(False, 12, 4),

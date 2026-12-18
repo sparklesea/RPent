@@ -10,7 +10,7 @@ seeds 1 and 2 twice each, for 200 episodes.
 | Explore seed 0 | `stage1.py` | Frozen task memory |
 | Search seed 11 | `stage2.py` | First successful routing rule per task, or the last rule |
 | Evaluate | `final_test.py` | Episode records and scores computed in `scoring.py` |
-| Optional corrections | `stage3.py` | Verified corrections for an additional evaluation arm |
+
 
 The [experiment guide](../README.md) maps the paper to the runners. See
 `rpent/planner/baselines.py` for the baseline adapters and `hybrid_episode.py`
@@ -21,10 +21,10 @@ for the routing checks shared by search and evaluation.
 Stage 1 (edge task memory) of the edge-cloud collaborative RSI rule, on the 50 RoboCasa Target50
 tasks. Qwen alone explores every task on seed 0 with RPent `--explore`, starting from the cloud
 (GPT-6) memory of that task; a solved task's own audit, recipe and task-family note replace the
-cloud task files; the result is frozen as a hashed corpus that stages 2 and 3 read.
+cloud task files; the result is frozen as a hashed corpus for rule search and evaluation.
 
 Files: `stage1.py` (CLI), `common.py` (config, layout, GPU checks, RLDX servers, outcome rules,
-scheduler, status; shared with stages 2-3), `explore_cell.sh` (one exploration cell),
+scheduler, status; shared with search and evaluation), `explore_cell.sh` (one exploration cell),
 `vla_server.sh` (one shared RLDX server), `config.example.toml`.
 
 ## What one task does
@@ -183,7 +183,7 @@ task's folder or a shared corpus (`freeze --allow-cross-task-writes` accepts and
     FROZEN               the corpus tree hash; written last
 ```
 
-**What stages 2 and 3 consume.** `product/corpus` as a read-only `--memory-dir` (local profile),
+**What search and evaluation read.** `product/corpus` as a read-only `--memory-dir` (local profile),
 after `stage1.py verify <run>/product` (or recomputing `corpus_tree_sha256` from
 `PRODUCT.json`). The corpus is assembled from a fresh copy of the cloud corpus with every task
 published in Target50 order, so it depends only on the task outcomes, not on finishing order. All
@@ -191,10 +191,8 @@ published in Target50 order, so it depends only on the task outcomes, not on fin
 `<Task>_target_s0.*`, its task-family note and `global/*.md`; any other task loads its cloud
 files and `global/*.md`. Qwen's global drafts reach every task.
 
-`common.py` gives stages 2-3 the same config loading, layout, manifest and hash helpers, the
-`Scheduler` (jobs, endpoints, retries, guards, resume, stop file) and `Stage` interface (`jobs`,
-`try_dir`, `prepare_try`, `launch`, `on_final`), the outcome and render rules, the cost from
-`escalation.jsonl` or `run.log`, and the status table.
+`runner.py` handles startup, checkpoints, status and shutdown for all three
+commands. `common.py` manages the scheduler, GPU slots and RLDX servers.
 
 ## Concurrency safety and the file-tool boundary
 
@@ -245,7 +243,7 @@ ECC rule's ladder on seed 11, one hybrid evaluation episode per rung, from the r
 cloud help to the most; the first rung with a valid success becomes the task's rule, and a task
 whose rungs all fail validly gets the strongest rung. Files: `stage2.py` (CLI), `hybrid_episode.py`
 (rules, the cell environment, the escalation evidence check and the episode record; shared with
-stage 3 and the final test), `hybrid_cell.sh` (one hybrid episode).
+the final test), `hybrid_cell.sh` (one hybrid episode).
 
 | Item | Value (config key) |
 |---|---|
@@ -272,9 +270,7 @@ without a launch (`skipped`: the rest of a failed rung and everything after the 
 file keeps the schema below plus `successes_required` = N and one `history` row per attempt
 (with `attempt`); `RULES.json` and the manifest's budget record `successes_to_accept`. N = 1, or
 the key left out, keeps the job ids, folders, files, hashes and launches of the first-success
-ladder: `test_stage2_accept_equivalence.py` compares them with values recorded before the
-option, and with `ECC_RC_OLD_S2_CODE` set to a checkout from before it, runs the same fake
-scenario with both runners. The final test and stage 3 read either product.
+ladder. Both forms are covered by `test_stage2_accept_contracts.py`.
 
 **Escalation evidence.** RPent's escalation wrapper writes a `config` row first in
 `escalation.jsonl` (plan, K, N, share cap, corrections length and sha256, models). For every launch
@@ -332,91 +328,10 @@ $PY $S rules /path/to/runs/s2_full/product      # one line per task, and the sum
     FROZEN               the rules tree hash; written last
 ```
 
-**What stage 3 and the test read.** `product/rules/<Task>.json` (field `rule`) after
+**What evaluation reads.** `product/rules/<Task>.json` (field `rule`) after
 `stage2.py verify <run>/product`; in Python, `stage2.load_rules(<run>/product)` verifies and
 returns `{task: Rule}`. `gpt_calls` counts GPT-6 calls that returned (`scripts/ecc/run_ecc_stage2.py` also
 counted senior rows that ended in an error; those are `gpt_errors` in `episode.json`).
-
-# Stage 3: the cloud correction memory (`stage3.py`)
-
-Stage 3 builds, per task, the correction memory GPT-6 keeps for that task. Every task runs hybrid
-episodes on seed 12 under its frozen stage-2 rule, with the frozen stage-1 corpus read-only: up to
-`stage3.sessions` x `stage3.attempts_per_session` = 5 x 3 = 15 independent single-shot episodes
-(labels `s1_a1` .. `s5_a3`, as in `scripts/ecc/run_ecc_stage3.py`), stopping at the first valid
-success. Files: `stage3.py` (CLI), `reflect.py` (digest, prompt, reply parsing and entry
-bookkeeping, ported from `scripts/ecc/run_ecc_stage3.py`), `reflect_call.sh` and
-`reflect_client.py` (one GPT-6 reflection call).
-
-| Item | Value (config key) |
-|---|---|
-| Episodes | `hybrid_cell.sh` with the task's rule (`stage3.s2_product`/rules/`<Task>.json`, verified with `stage2.verify` and searched on the same stage-1 corpus), planner timeout `stage3.timeout_s_by_split` (default Target50) |
-| Correction memory | before each episode the task's memory is frozen as `corrections_used.md` (0444) and passed as `RPENT_CLOUD_CORRECTIONS` (appended to every senior note, never shown to Qwen); its existence, sha256 and size are checked and logged before every launch, the cell launcher checks the sha256 again, and the escalation log's config row and every senior row must show its length |
-| Reflection | after every valid episode, one offline GPT-6 call at the senior's model and effort (`stage3.reflection`); skipped when the episode has no senior turn, or no planner turn in the transcript or `run.log`; a content-filter refusal is recorded as skipped; other failures are retried (`max_calls`), then the run stops |
-| Bookkeeping | as `run_ecc_stage3.apply`: an entry counts as used only when listed in `applied`; success verifies; `fails_to_drop` failures without a success drop an entry; a revision resets its failures; at most `max_entries` entries of `field_chars` per field |
-| RoboCasa changes | tool results show their outcome first (skill, `ok`/`status`/`error`, `task_progress`, ...) before anything is clipped; an episode cut by the planner timeout is rebuilt from `run.log` with robot results from `states.json`; the prompt describes RoboCasa and names the termination reason |
-| Invalid episodes | relaunched under `stage3.infra_retries` / `stage3.render_retries`, never reflected on and never counted; a task whose episode exhausts them stops (`requeue --task T` reruns it) |
-| Cost guard | `stage3.cost_ceiling_usd` over episodes and reflections (else `scheduler.cost_ceiling_usd`) |
-| Parallel sessions | `stage3.parallel_attempts = true` (default false: the order above) runs the attempts of a session at once, all with the memory at the session's start; see below |
-
-**Parallel sessions** (`stage3.parallel_attempts = true`). The attempts of a session (`s<k>_a1` ..
-`s<k>_a<n>`) run at the same time, all with the memory as it was when the session started (their
-`corrections_used.md` are identical). Once every episode of the session is final, invalid ones
-relaunched first under the same caps, GPT-6 reflects on its valid episodes one after another in
-label order (`a1`, `a2`, ...), each reflection editing the memory the previous one left; the next
-session starts with the result. The task stops after the first session with a valid success,
-whose episodes are all reflected on first. The digest, prompt, skips, refusals and `apply` are
-unchanged, with one rule the order requires: an id a reflection lists in `applied` counts as used
-only if that episode was shown the entry as it still stands (an entry an earlier reflection of the
-same session wrote or revised was not), so an entry is never verified or failed by an episode
-that did not see it; the others are recorded as `applied_not_shown`. Scheduling: a session starts
-only when the concurrency limit and the endpoints' free slots fit all its attempts (so
-`--concurrency` should be a multiple of the attempts), its remaining attempts launch before
-anything else (one block, a launch stagger apart), relaunches of started sessions come next, and
-new sessions start in the order (session, task): every task's first session before any second
-one. A run keeps the mode it was created in: a resume in the other mode is refused (the switch is
-in the experiment hash only when on, so sequential runs keep their hash), and `status`, `freeze`
-and `requeue` read the mode from the run's manifest.
-
-```bash
-S=/path/to/ecc-code/scripts/ecc_robocasa/stage3.py
-$PY /path/to/ecc-code/scripts/ecc_robocasa/stage2.py verify /path/to/runs/s2_full/product   # "ok": true
-$PY $S plan --run-id s3_full                     # dry run: inputs verified, rules per task, first launch
-setsid -f nohup $PY $S run --run-id s3_full --go --concurrency 2 > /path/to/s3_full.out 2>&1 < /dev/null
-$PY $S status --run-id s3_full --tasks-table     # progress bar, per split, reflections, entries, $
-$PY $S verify /path/to/runs/s3_full/product      # recompute the frozen memories' hashes
-$PY $S reflect-only EPISODE_DIR                  # the digest and prompt of one finished episode (no call)
-```
-
-The product is `product/final/<Task>.md` (verified entries only, rendered as `run_ecc_stage3.render`;
-empty when there are none) and `<Task>.json`, with `PRODUCT.json` (schema `rc-ecc-s3-product/1`).
-
-## Stage 3 v2: scene-free entries verified on another scene
-
-Opt-in switches (all off by default; off, a run is the stage 3 above, with the same experiment hash and the
-same files). They test one hypothesis: a correction note helps on new scenes only if it is written for any
-scene of the task and has been shown to help on a scene other than the one it was written on.
-
-| Switch (`[stage3]`) | Default | What it changes |
-|---|---|---|
-| `session_seeds` | `[]` | One seed per session (e.g. `[12, 13, 14, 15, 16]`); a session's attempts share it. The first must be `stage3.seed`; Target50 cells (0-10), stage 1's and stage 2's seeds are refused |
-| `scene_free` | `false` | The reflection asks for rules that hold in any scene; every added or revised entry is checked (`reflect.SCENE_RULES`: coordinate or pixel lists, pixel positions, step/turn/seed numbers, numbers with 2+ decimals, object instance ids, the episode's task language); a reply with rejected items gets one rewrite request (`fix_prompt.txt`, `fix_request.json`, a second call of the same reflection with its own `max_calls`); a rewrite that still fails, is missing or refused drops the item. Every rejection and its outcome is in `reflection.json` (`scene_free`) |
-| `scene_free_allowed_numbers` | `[]` | Task-level constants (strings, e.g. `"0.95"`) exempt from the decimals rule |
-| `cross_scene_verify` | `false` | An entry becomes verified only when GPT-6 lists it in `applied` in a successful episode whose seed differs from `text_seed` (the seed of the episode that wrote or last revised it); written or revised from a success it stays a candidate; a verified entry's text is frozen (revisions ignored, removal allowed). Entries carry `written_seed`, `text_seed`, `text_from`, `applied_in` (episode, seed, success) and `verified_by`. Needs `session_seeds` |
-| `stop_rule` | `"first_success"` | `"cross_scene"`: a task stops after the session that leaves a verified entry (`verified`), after `unneeded_sessions` sessions in a row whose every valid episode succeeded without a GPT-6 turn (`no_correction_needed`), or after the last session (`budget`); `record.json` names the reason (`stop_reason`, also `infra_exhausted`). Needs `cross_scene_verify` |
-| `unneeded_sessions` | `2` | See `stop_rule` |
-
-The drop rule, the 8-entry cap, the digest, skips, refusals, the S2 rule per task, the read-only S1 memory
-and the corrections file are unchanged. `freeze` also checks that every episode ran on its session's seed,
-that every entry verified in a reflection was in that episode's corrections file as it stood and applied in
-that successful episode on another seed, and that every field a reflection added or changed (an added
-entry's trigger too) passes the scene check against that episode's task language, as the runner checked it;
-`verify` checks each kept entry's provenance and that `<Task>.md` renders `<Task>.json`'s entries. The final
-test reads `<Task>.md` as before.
-`stage3.py reflect-only EPISODE_DIR --config CONFIG` prints the prompt of the config's mode (no call).
-
-Tests: `test_stage3_v2_reflect.py`, `test_stage3_v2_runner.py`; with `ECC_RC_OLD_CODE` set to a checkout
-of the code before these switches, `test_stage3_v2_equivalence.py` runs the same fake stage-3 runs with both
-and requires the same files.
 
 # The final test (`final_test.py`)
 
@@ -431,6 +346,15 @@ trigger fired, cost per episode and per success, and paired tests (McNemar on ce
 over tasks, a task-clustered sign-flip test, a bootstrap interval). `final_test.py example-config`
 prints a `[final_test]` section.
 
+The default evaluation uses seeds 1 and 2 twice each. Each scheduled rule-based
+episode must use a different seed from its rule search. For older rule folders
+without search metadata, check the search logs before reporting results.
+
+To evaluate existing correction files, use `corrections = "s3"` and point
+`final_test.products.s3` at the frozen product. The evaluator checks its hashes,
+corpus and rule provenance. The optional correction generator and its separate
+configuration are available at Git revision `b8f4c36`.
+
 A rule-`s2` arm reads `final_test.products.s2` unless it names another frozen stage-2 product:
 `s2_product = "<name>"` with `[final_test.s2_products]` mapping that name to the product, so one run
 can play the rules of two stage-2 searches on the same cells, interleaved as any two arms. Each
@@ -438,8 +362,7 @@ such product is verified and checked to be searched on the run's S1 corpus like 
 its rules are copied to `inputs/s2_products/<name>/` and recorded under `s2_products` in
 `inputs.json`; the manifest's `arm_s2_products` says which product each rule-`s2` arm read; the
 arm's knobs carry `s2_product`, and its escalation log is checked against its own product's rule.
-The table holds machine values like `products` (the arm's name for it is in the experiment hash);
-without it, configs, hashes and launches are unchanged. Such an arm takes no stage-3 corrections.
+An arm with a named search product cannot also use archived corrections.
 
 A `gpt6` arm runs the senior's model alone on every turn: `ECC_RC_SENIOR_ALONE=1` makes
 `hybrid_cell.sh` start RPent's api planner with `senior.model` at `senior.reasoning_effort`, the
@@ -468,7 +391,7 @@ after exactly `tmax`). `vla_takeover_trigger = "random"` with `vla_takeover_p` i
 everything stays the same except that a takeover (reason `random_takeover`) starts at each request
 after the plan turn outside a takeover with probability p, drawn from sha256 of the job id and the
 request number; the evidence check recomputes every draw. Every other arm's log must show no
-takeover; without the key, knobs, launches and hashes are unchanged.
+takeover.
 
 `final_test.share_own_gpus = true` lets the runner claim a GPU that holds only this machine's ECC
 processes (started from `paths.venv`) when its free memory covers this run's servers and slots
@@ -477,13 +400,10 @@ on it plus `servers.fit_margin_mb`; until then the servers are tried again every
 
 # Chaining the stages (`chain.py`)
 
-`chain.py wait-product --stage s1|s2|s3 --run-root RUN` returns once `RUN/product` is frozen and
-verifies, and gives up when the run's runner ended without one; `chain.py wait-idle --run-root RUN`
-waits until the run's runner and RLDX servers are gone (stages 2 and 3 share ports). `chain.py gate --run-root RUN
---since ISO` follows a stage-2/3 run started at `ISO` at low concurrency: it passes when the first
-two jobs to finish are final with a valid result and a matching escalation log (stage 3: and their
-reflections are written), and one GPT-6 call (stage 3: and one reflection reply) returned; it fails
-on a STOP file, an infrastructure or stopped launch, an evidence mismatch, a GPT-6 call that ended
-in an error, a failed reflection, or a runner that exits. If the smoke episodes needed no
-GPT-6 call it waits for one (`--senior-wait-s`), then passes with a warning or fails
-(`--on-no-senior`). It never changes the run; the caller raises `RUN/concurrency`.
+`chain.py wait-product --stage s1|s2 --run-root RUN` waits for a verified product.
+`chain.py wait-idle --run-root RUN` waits for the runner and its RLDX servers to exit.
+Start stage 2 at low concurrency and use `chain.py gate --run-root RUN --since ISO`
+to check the first two completed jobs. Both need valid results and matching
+escalation logs. If neither uses GPT-6, the gate waits up to `--senior-wait-s`
+for a successful call, then follows `--on-no-senior`. Raise `RUN/concurrency`
+after the gate passes.
