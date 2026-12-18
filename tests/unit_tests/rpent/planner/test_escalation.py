@@ -432,3 +432,43 @@ def test_corrections_also_reach_control_turns():
     assert len(senior.notes) == 3
     assert all("lift 8 cm" in note for note in senior.notes)
     assert not any("lift 8 cm" in note for note in worker.notes)
+
+
+def test_action_errors_count_once_and_reading_a_previous_step_breaks_the_streak():
+    def action(i):
+        return {
+            "step": i,
+            "log": {"command": {"action": "move_to"}, "result": {"error": "IK failed"}},
+        }
+
+    for n in (2, 3, 4):
+        model, _, _ = build(
+            lambda m: call("worker"),
+            lambda m: call("cloud"),
+            plan=False,
+            errors=n,
+            checkin=12,
+            max_share=1,
+        )
+        history = START + [result("move_to", action(i), i) for i in range(n - 1)]
+        assert ask(model, history).parts[0].tool_name == "worker"
+        history.append(result("view_env_state", action(n - 2), n))
+        assert ask(model, history).parts[0].tool_name == "worker"
+        history += [result("move_to", action(i), i) for i in range(n + 1, 2 * n)]
+        assert ask(model, history).parts[0].tool_name == "worker"
+        history.append(result("move_to", action(2 * n), 2 * n))
+        assert ask(model, history).parts[0].tool_name == "cloud"
+
+
+def test_text_guidance_counts_the_immediate_worker_request():
+    model, worker, senior = build(
+        lambda m: call("move_to"),
+        lambda m: ModelResponse(parts=[TextPart("guide")]),
+        checkin=3,
+        max_share=1,
+    )
+    for _ in range(3):
+        ask(model, READY)
+    assert (len(worker.notes), len(senior.notes)) == (3, 1)
+    ask(model, READY)
+    assert len(senior.notes) == 2

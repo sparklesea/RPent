@@ -12,67 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Sampled steps: every worker step is sampled and one sample is taken (opt-in).
-
-``RPENT_SPEC_MODE=b4`` ("best of 4", in the escalation wrapper): at every
-worker request the worker's exact request is sent ``RPENT_SPEC_SAMPLES`` times
-(default 4) in parallel, as a verify turn's drafts are, and the samples with a
-call are grouped into drafts A-D (a sample is its reply's whole call sequence,
-as in a verify turn). The senior is asked at every such step, also when all
-samples made the same calls. Its request is the worker's (the shared
-history under the senior's image window, at the senior's settings) plus the
-verify message (the worker's state-changing calls since the senior's previous
-request, then the drafts), with ``choose_draft`` as its only tool and
-``tool_choice="required"``. It can only select. A first ``choose_draft`` call
-without an offered code (unoffered, missing or unparsable) gets the verify
-turns' tool error naming the valid codes, without their "or act as usual",
-once, in the same step; a second answer without an offered code, or one whose
-first call is not ``choose_draft``, is a FALLBACK: the most frequent draft runs
-(ties: the lowest sample index), the draft ``mv`` takes. The chosen draft's
-sample reply is returned unchanged as the worker's own turn, so every call the
-senior saw in that draft runs, and no other; the senior's reply never enters
-the history. There are no other senior turns. The senior's requests are logged
-as ``select`` rows.
-
-``RPENT_SPEC_MODE=mv`` (majority of 4, :class:`VoteModel`, without the
-escalation wrapper): the most frequent draft's sample is the step (the majority
-over whole call sequences).
-
-``RPENT_SPEC_MODE=qg4`` (in the escalation wrapper, with
-``RPENT_SPEC_CHOICE_ENUM=fixed``): the samples with a call are the candidates,
-numbered 1..k in sample order and not grouped. The worker is asked first, as a
-gate: its request is the samples' own (the same history and settings, its
-thinking switch included) plus one user message, :data:`GATE_HEADER` and one
-:data:`GATE_CANDIDATE` line per candidate (its text cut at
-:data:`GATE_TEXT_CHARS`, each call's arguments at :data:`GATE_ARGS_CHARS`),
-without tools or a tool choice. ``RPENT_SPEC_GATE_RETRY`` (no default) sends
-it through the worker's retry wrapper (``wrapper``: only a request that still
-fails is a gate error) or once (``none``). Its reply's text decides
-(:func:`parse_gate`): the first JSON object in it by its ``selection`` (a JSON
-integer, or a string of ASCII digits), or, only when no object decodes (as
-Qwen's JSON with a single-quoted reason), the first ``"selection": n`` inside
-braces. 1..k runs that candidate's own sample reply (path ``gate_pick``,
-verdict GATE); 0, no such selection, a selection out of range, or a failed
-request leads to ``b4``'s selection over the candidates' drafts (path
-``gate_zero``, ``gate_unparsable``, ``gate_out_of_range`` or ``gate_error``;
-verdict SELECT or FALLBACK). Its message is ``b4``'s with the window header
-:data:`QG4_SELECT_HEADER`; a gate pick is a selection too, so the window holds
-the calls since the previous selection, the gate's or the senior's, as in
-``b4``. The gate's reply, like the senior's, never enters the history. Its row
-also has ``candidates`` (sample indices), ``gate`` (tokens, latency, the
-message's cuts, retries and their backoff, the reply cut at
-:data:`GATE_REPLY_CHARS`, the parsed selection and reason, the route that read
-the selection, ``parse``, any error), ``path`` and ``ran_vote`` (whether the
-sample that ran is in draft A, ``mv``'s pick).
-
-In all three, a step without a draft (every sample text-only or failed) takes
-the first sample that returned, as the worker alone would (no gate in
-``qg4``: path ``no_candidates``), and a step whose every sample failed makes
-the worker's own request (with its retries, logged as a ``fallback`` worker
-row). Each step logs one row (``spec`` in ``b4`` and ``qg4``, ``vote`` in
-``mv``); the samples', the gate's and the senior's time counts toward the
-planner budget.
-"""
+"""Render COPE selection prompts and parse the local gate response."""
 
 from __future__ import annotations
 
@@ -80,40 +20,22 @@ import dataclasses
 import hashlib
 import json
 import re
-import time
-from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager
-from pathlib import Path
+from collections.abc import Sequence
 from typing import Any
 
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
-from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
-from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.messages import ModelResponse, ToolCallPart
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
 
 from rpent.planner import spec_verify as spec_
 
-#: The senior row reason of a ``b4`` selection request.
 SELECT = "select"
-#: The worker row reason of a step whose every sample failed.
 FALLBACK = "fallback"
-#: The ``mv`` log, next to the escalation wrapper's (which an ``mv`` run never writes).
-VOTE_LOG = "vote.jsonl"
-#: ``b4``: the senior chose an offered code (SELECT) or did not (FALLBACK: draft A runs).
-B4_VERDICTS = ("SELECT", "FALLBACK", "NO_DRAFTS", "ERROR")
-#: ``mv``: draft A runs (VOTE).
-MV_VERDICTS = ("VOTE", "NO_DRAFTS", "ERROR")
-#: Selection requests of a ``b4`` step at most: the first, and one per tool error.
-SELECT_ATTEMPTS = 1 + spec_.MAX_CHOICE_ERRORS
-#: ``b4``'s verify message: the role note (its first line), the window header (the
-#: first selection of an episode has the no-calls line instead), the closing line.
 SELECT_ROLE = (
     "[b4 selection] Each step, a small model (Qwen) proposes up to 4 candidate next "
     "calls for the robot. Select the one that should run next. You select only; you "
     "cannot write your own call."
 )
-SELECT_HEADER = "Since your last selection, these state-changing calls ran:"
-#: ``qg4``'s window header: the last selection may be the gate's pick, not the senior's.
 QG4_SELECT_HEADER = "Since the last selection, these state-changing calls ran:"
 SELECT_FIRST = "No state-changing calls have run yet."
 SELECT_FOOTER = "Call choose_draft with the code of the candidate that should run next."
@@ -223,22 +145,13 @@ def selection_message(
     sampled: int,
     *,
     first: bool,
-    gated: bool = False,
 ) -> str:
-    """``b4``'s verify message: role note, window, drafts (as in a verify turn), closing line.
-
-    The window is the worker's state-changing calls since the last selection.
-    At the episode's ``first`` selection an empty window is the no-calls line;
-    any other empty window is ``- (none)`` under the header. ``gated``
-    (``qg4``, where the last selection may be the gate's pick) changes only
-    the header, to :data:`QG4_SELECT_HEADER`.
-    """
+    """Show the state-changing calls since the last local or cloud selection."""
     lines = [SELECT_ROLE]
     if first and not window:
         lines.append(SELECT_FIRST)
     else:
-        header = QG4_SELECT_HEADER if gated else SELECT_HEADER
-        lines += [header, *spec_.window_lines(window)]
+        lines += [QG4_SELECT_HEADER, *spec_.window_lines(window)]
     lines += [*spec_.draft_lines(drafts, sampled), SELECT_FOOTER]
     return "\n".join(lines)
 
@@ -399,7 +312,7 @@ def gate_path(selection: int | None, candidates: int) -> str:
 
 
 def new_row(mode: str) -> dict[str, Any]:
-    """A step row before its samples (the ``b4``-only keys are added by the caller)."""
+    """Initialize the step before collecting samples."""
     return {
         "mode": mode,
         "samples": [],
@@ -445,147 +358,3 @@ def taken_row(reply: ModelResponse, sample: int | None) -> dict[str, Any]:
         "sequence": spec_.call_rows(calls),
         "tool_call_ids": [part.tool_call_id for part in calls],
     }
-
-
-def append_row(path: Path | None, row: dict[str, Any]) -> None:
-    """One JSON line (no file without a path); a lone surrogate is written escaped.
-
-    As in the escalation log: such a character (a model's escaped one, decoded) has
-    no UTF-8 form, and its escape keeps the row JSON; other rows are unchanged.
-    """
-    if path is None:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8", errors="backslashreplace") as stream:
-        stream.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
-
-
-class VoteModel(WrapperModel):
-    """The worker alone; each step is the majority of its sampled replies (``RPENT_SPEC_MODE=mv``)."""
-
-    def __init__(
-        self,
-        worker: Model,
-        spec: spec_.SpecConfig,
-        *,
-        worker_settings: dict[str, Any] | None = None,
-        log_path: Path | None = None,
-    ) -> None:
-        super().__init__(worker)
-        if spec.mode != "mv":
-            raise ValueError(f"VoteModel runs spec mode mv, got {spec.mode!r}")
-        self.spec = spec
-        # The agent loop adds the worker's provider settings only to a bare model (Qwen's
-        # thinking switch), so the wrapper adds them, as the escalation wrapper does.
-        self.worker_settings = worker_settings or {}
-        self.log_path = log_path
-        self.requests = 0
-        append_row(
-            log_path, {"config": {"worker": worker.model_name, "spec": spec.as_row()}}
-        )
-
-    async def request(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-    ) -> ModelResponse:
-        spec, request = self.spec, self.requests + 1
-        row = new_row(spec.mode)
-        settings = merge_settings(model_settings, self.worker_settings)
-        try:
-            entries, latency = await spec_.send_samples(
-                without_retry(self.wrapped),
-                messages,
-                settings,
-                model_request_parameters,
-                spec.samples,
-                spec.sample_timeout_s,
-            )
-            drafts, replies = record_samples(row, entries, latency, spec)
-            if drafts:
-                sample = drafts[0].samples[0]
-                row.update(verdict="VOTE", code=drafts[0].code)
-            elif replies:
-                sample = min(replies)
-                row.update(verdict="NO_DRAFTS", fallback="first_sample")
-            else:
-                sample = None
-                row.update(verdict="NO_DRAFTS", fallback="worker_request")
-            reply = (
-                replies[sample]
-                if sample is not None
-                else await self._worker_request(
-                    request, messages, settings, model_request_parameters
-                )
-            )
-        except BaseException as exc:
-            row["verdict"] = "ERROR"
-            row["errors"].append(f"{type(exc).__name__}: {exc}"[:2000])
-            append_row(self.log_path, {"request": request, "vote": row})
-            raise
-        row["taken"] = taken_row(reply, sample)
-        self.requests += 1
-        append_row(self.log_path, {"request": request, "vote": row})
-        return reply
-
-    async def _worker_request(
-        self,
-        request: int,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        params: ModelRequestParameters,
-    ) -> ModelResponse:
-        """The worker's own request (with its retries), logged as a ``fallback`` worker row."""
-        record = {
-            "request": request,
-            "role": "worker",
-            "reason": FALLBACK,
-            "model": self.wrapped.model_name,
-        }
-        started = time.monotonic()
-        try:
-            response = await self.wrapped.request(messages, model_settings, params)
-        except Exception as exc:
-            append_row(
-                self.log_path,
-                record
-                | {
-                    "latency_s": round(time.monotonic() - started, 3),
-                    "error": f"{type(exc).__name__}: {exc}"[:2000],
-                },
-            )
-            raise
-        usage = response.usage
-        append_row(
-            self.log_path,
-            record
-            | {
-                "latency_s": round(time.monotonic() - started, 3),
-                "input_tokens": usage.input_tokens,
-                "cached_input_tokens": usage.cache_read_tokens,
-                "output_tokens": usage.output_tokens,
-                "tools": [
-                    p.tool_name for p in response.parts if isinstance(p, ToolCallPart)
-                ],
-            },
-        )
-        return response
-
-    @asynccontextmanager
-    async def request_stream(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-        run_context: Any = None,
-    ) -> AsyncIterator[StreamedResponse]:
-        # The vote needs complete replies, so stream the finished one.
-        from rpent.planner.escalation import _ReplayStream
-
-        response = await self.request(
-            messages, model_settings, model_request_parameters
-        )
-        yield _ReplayStream(
-            model_request_parameters=model_request_parameters, _response=response
-        )

@@ -28,7 +28,6 @@ import json
 import os
 import subprocess
 import sys
-import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
@@ -49,7 +48,8 @@ CONFIGS = [
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from twin_runtime import (  # noqa: E402
     load_tasks,
-    parse_episode,
+    routing_controls,
+    search_episode,
     start_shared_vla,
     stop_shared_vla,
     utc_now,
@@ -91,69 +91,19 @@ def run_episode(
         if (
             row.get("worker_model") != settings["model"]
             or row.get("seed") != task["seed"]
+            or row.get("routing", settings["routing"]) != settings["routing"]
         ):
             raise ValueError(
-                f"Different model in {result_path}. Use a separate run directory."
+                f"Different search settings in {result_path}. Use a separate run directory."
             )
-        if row.get("environment_success") is not None:
+        if isinstance(row.get("environment_success"), bool):
             return row
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    environment = os.environ.copy()
-    environment.update(
-        {
-            "RACE_WORKER_MODEL": settings["model"],
-            "TASK_NAME": task["task_name"],
-            "SEED": str(task["seed"]),
-            "OUTPUT_DIR": str(output_dir),
-            "MEMORY_DIR": str(memory_dir),
-            "GPU": gpu,
-            "ROBOTWIN_ASSETS_PATH": settings["assets_path"],
-            "LINGBOT_MODEL_PATH": settings["model_path"],
-            "INFINI_BASE_URL": settings["worker_base_url"],
-            "RPENT_BASE_URL": settings["senior_base_url"],
-            "SESSION_TIMEOUT_S": str(settings["timeout_s"]),
-            "TOOL_TIMEOUT_S": str(settings["timeout_s"]),
-            "MAX_TURNS": str(settings["max_turns"]),
-            "MAX_EPISODE_STEPS": str(settings["max_episode_steps"]),
-            "RPENT_ESCALATION_PLAN": "1" if gpt_plan else "0",
-            "RPENT_ESCALATION_CHECKIN": str(checkin),
-            "RPENT_ESCALATION_ERRORS": str(errors),
-            "VLA_ENDPOINT": settings["vla_endpoints"][gpu],
-        }
-    )
-    if settings["rpent"]:
-        environment["RPENT_BIN"] = settings["rpent"]
-
-    started = time.monotonic()
-    timed_out = False
-    with (output_dir / "stdout.log").open("w", encoding="utf-8") as stdout:
-        try:
-            completed = subprocess.run(
-                [str(RUNNER)],
-                cwd=ROOT,
-                env=environment,
-                stdout=stdout,
-                stderr=subprocess.STDOUT,
-                timeout=settings["subprocess_timeout_s"],
-                check=False,
-            )
-            return_code = completed.returncode
-        except subprocess.TimeoutExpired:
-            return_code = 124
-            timed_out = True
-            stdout.write(
-                f"\n[runner] subprocess timeout after "
-                f"{settings['subprocess_timeout_s']}s\n"
-            )
-
     result = {
+        **search_episode(RUNNER, output_dir, task, config, memory_dir, gpu, settings),
         "phase": 2,
-        "task": task["task_name"],
-        "seed": task["seed"],
-        "task_language": task["task_language"],
-        "gpu": gpu,
         "worker_model": settings["model"],
+        "routing": settings["routing"],
         "worker_reasoning_effort": "none",
         "senior_model": SENIOR_MODEL,
         "senior_reasoning_effort": "high",
@@ -164,13 +114,6 @@ def run_episode(
         },
         "success_threshold": settings["success_threshold"],
         "attempt": attempt,
-        "planner_timeout_s": settings["timeout_s"],
-        "tool_timeout_s": settings["timeout_s"],
-        "exit_code": return_code,
-        "subprocess_timeout": timed_out,
-        "elapsed_s": round(time.monotonic() - started, 1),
-        **parse_episode(output_dir),
-        "finished_at": utc_now(),
     }
     write_json(result_path, result)
     return result
@@ -235,6 +178,7 @@ def run_rung(
         "task": task_name,
         "search_seed": task["seed"],
         "worker_model": settings["model"],
+        "routing": settings["routing"],
         "rule": {
             "gpt_plan": config[0],
             "checkin_K": config[1],
@@ -272,6 +216,7 @@ def update_status(
         {
             "phase": 2,
             "worker_model": settings["model"],
+            "routing": settings["routing"],
             "worker_reasoning_effort": "none",
             "senior_model": SENIOR_MODEL,
             "senior_reasoning_effort": "high",
@@ -348,6 +293,7 @@ def main(*, default_model: str = WORKER_MODEL) -> int:
 
     settings = {
         "model": args.model,
+        "routing": routing_controls(),
         "assets_path": str(Path(args.assets_path).resolve()),
         "model_path": str(Path(args.model_path).resolve()),
         "worker_base_url": args.worker_base_url,
@@ -368,6 +314,7 @@ def main(*, default_model: str = WORKER_MODEL) -> int:
             rule.get("worker_model", WORKER_MODEL) != args.model
             or rule.get("success_threshold", 1) != args.success_threshold
             or rule.get("search_seed") != seeds.get(rule["task"])
+            or rule.get("routing", settings["routing"]) != settings["routing"]
             or rule.get("algorithm")
         ):
             raise ValueError(
@@ -379,6 +326,7 @@ def main(*, default_model: str = WORKER_MODEL) -> int:
         {
             "stage": "ECC RoboTwin stage 2 call-rule search",
             "worker_model": settings["model"],
+            "routing": settings["routing"],
             "worker_reasoning_effort": "none",
             "senior_model": SENIOR_MODEL,
             "senior_reasoning_effort": "high",

@@ -29,6 +29,11 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
+if __package__:
+    from .rule import evaluation_rule
+else:
+    from rule import evaluation_rule
+
 ROOT = Path(__file__).resolve().parent
 SUITES = [
     "libero_10_swap",
@@ -102,7 +107,8 @@ def run_one(
     task: int,
     rep: int | None = None,
     seed: int = SEED,
-) -> None:
+    policy: dict | None = None,
+) -> dict:
     out = run_dir / (
         f"{index:02d}_{suite}_task{task}_seed{seed}"
         + (f"_r{rep}" if rep is not None else "")
@@ -111,8 +117,14 @@ def run_one(
         f" r{rep}" if rep is not None else ""
     )
     path = out / "result.json"
-    if path.is_file() and json.loads(path.read_text())["started"]:
-        return
+    if path.is_file():
+        cached = json.loads(path.read_text())
+        if cached.get("policy", policy) != policy:
+            raise ValueError(
+                f"Different evaluation policy in {path}. Use a new run directory."
+            )
+        if cached["started"]:
+            return cached
     res = launch(
         out,
         suite,
@@ -122,7 +134,7 @@ def run_one(
         os.environ.get("RUNNER_SCRIPT", "run_escalation_smoke.sh"),
         os.environ,
     )
-    res["repeat"] = rep
+    res.update(repeat=rep, policy=policy)
     write_json(out / "result.json", res)
     prune_npz(out)
     print(
@@ -130,6 +142,7 @@ def run_one(
         f"retries={res['api_retries']} rc={res['returncode']}",
         flush=True,
     )
+    return res
 
 
 def launch(
@@ -221,6 +234,22 @@ def main() -> None:
     seeds = [int(x) for x in args.seeds.split(",")]
     if args.repeats < 1 or args.parallel < 1:
         ap.error("repeats and parallel must be positive")
+    if len(set(seeds)) != len(seeds):
+        ap.error("Use --repeats for multiple runs of the same seed")
+    runner = os.getenv("RUNNER_SCRIPT", "run_escalation_smoke.sh")
+    cells = []
+    for seed in seeds:
+        for index, (suite, task) in enumerate(TASKS, 1):
+            if only and (suite, task) not in only:
+                continue
+            policy = {
+                "runner": runner,
+                "planner": args.planner_label,
+                "mode": os.getenv("PLANNER_MODE"),
+            }
+            if Path(runner).name == "run_ecc_rules.sh":
+                policy["rule"] = evaluation_rule(suite, task, seed)
+            cells.append((index, suite, task, seed, policy))
     args.run_dir.mkdir(parents=True, exist_ok=True)
     write_json(
         args.run_dir / "batch.json",
@@ -230,6 +259,8 @@ def main() -> None:
             "seeds": seeds,
             "parallel": args.parallel,
             "planner": args.planner_label,
+            "runner": runner,
+            "planned": len(cells) * args.repeats,
             "attempts_per_task": 1,
             "repeats": args.repeats,
             "started_at": datetime.now(timezone.utc),
@@ -246,21 +277,19 @@ def main() -> None:
                 task,
                 r if args.repeats > 1 else None,
                 seed,
+                policy,
             )
-            for seed in seeds
             for r in range(args.repeats)
-            for index, (suite, task) in enumerate(TASKS, 1)
-            if only is None or (suite, task) in only
+            for index, suite, task, seed, policy in cells
         ]
-        for job in jobs:
-            job.result()
-    rows = [
-        json.loads(p.read_text()) for p in sorted(args.run_dir.glob("*/result.json"))
-    ]
+        rows = [row for job in jobs if (row := job.result())["started"]]
+    pending = len(jobs) - len(rows)
     write_json(
         args.run_dir / "summary.json",
         {
             "only": sorted(only) if only else None,
+            "planned": len(jobs),
+            "pending": pending,
             "finished": len(rows),
             "success": sum(r["success"] for r in rows),
             "by_suite": {
@@ -280,6 +309,8 @@ def main() -> None:
         json.dumps(json.loads((args.run_dir / "summary.json").read_text()), indent=2),
         flush=True,
     )
+    if pending:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

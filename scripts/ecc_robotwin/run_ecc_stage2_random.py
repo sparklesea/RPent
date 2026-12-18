@@ -25,10 +25,8 @@ import argparse
 import json
 import os
 import random
-import signal
 import subprocess
 import sys
-import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
@@ -61,34 +59,16 @@ LONG_CACHED_INPUT_USD_PER_M = 2.0 * GROUP_RATIO
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from twin_runtime import (  # noqa: E402
-    environment_result,
     load_tasks,
+    log_rows,
+    routing_controls,
+    search_episode,
     start_shared_vla,
     stop_shared_vla,
     utc_now,
     validate_memory,
     write_json,
 )
-
-
-def _terminate_process_group(process: subprocess.Popen) -> None:
-    """Terminate an episode runner and every child it started, then reap it."""
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    try:
-        process.wait(timeout=20)
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        return
-    try:
-        process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        pass
 
 
 def config_name(config: tuple[bool, int, int]) -> str:
@@ -148,53 +128,27 @@ def gpt_cost_usd(
     ) / 1_000_000
 
 
-def parse_episode(output_dir: Path) -> dict[str, Any]:
-    """Read task success, GPT usage, turns, and finish status."""
-    gpt_calls = 0
+def gpt_usage(output_dir: Path) -> dict:
     input_tokens = 0
     cached_input_tokens = 0
     output_tokens = 0
     cost = 0.0
-    escalation_path = output_dir / "escalation.jsonl"
-    if escalation_path.is_file():
-        for line in escalation_path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if record.get("role") != "senior":
-                continue
-            prompt = int(record.get("input_tokens") or 0)
-            cached = int(record.get("cached_input_tokens") or 0)
-            completion = int(record.get("output_tokens") or 0)
-            gpt_calls += 1
-            input_tokens += prompt
-            cached_input_tokens += cached
-            output_tokens += completion
-            cost += gpt_cost_usd(prompt, cached, completion)
-
-    turns = None
-    finish_status = None
-    transcripts = sorted(output_dir.glob("transcript_*.json"))
-    if transcripts:
-        try:
-            transcript = json.loads(transcripts[-1].read_text(encoding="utf-8"))
-            turns = (transcript.get("stats") or {}).get("turns_used")
-            finish_status = (transcript.get("finish") or {}).get("status")
-        except (OSError, json.JSONDecodeError):
-            pass
+    for record in log_rows(output_dir / "escalation.jsonl"):
+        if record.get("role") != "senior":
+            continue
+        prompt = int(record.get("input_tokens") or 0)
+        cached = int(record.get("cached_input_tokens") or 0)
+        completion = int(record.get("output_tokens") or 0)
+        input_tokens += prompt
+        cached_input_tokens += cached
+        output_tokens += completion
+        cost += gpt_cost_usd(prompt, cached, completion)
 
     return {
-        **environment_result(output_dir),
-        "gpt_calls": gpt_calls,
         "gpt_input_tokens": input_tokens,
         "gpt_cached_input_tokens": cached_input_tokens,
         "gpt_output_tokens": output_tokens,
         "gpt_cost_usd": cost,
-        "turns": turns,
-        "finish_status": finish_status,
     }
 
 
@@ -214,70 +168,22 @@ def run_episode(
     result_path = output_dir / "result.json"
     if result_path.exists():
         row = json.loads(result_path.read_text(encoding="utf-8"))
-        if row.get("worker_model") != settings["model"]:
+        if (
+            row.get("worker_model") != settings["model"]
+            or row.get("seed") != task["seed"]
+            or row.get("routing", settings["routing"]) != settings["routing"]
+        ):
             raise ValueError(
-                f"Different model in {result_path}. Use a separate run directory."
+                f"Different search settings in {result_path}. Use a separate run directory."
             )
-        if row.get("environment_success") is not None:
+        if isinstance(row.get("environment_success"), bool):
             return row
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    gpt_plan, checkin, errors = config
-    environment = os.environ.copy()
-    environment.update(
-        {
-            "RACE_WORKER_MODEL": settings["model"],
-            "TASK_NAME": task["task_name"],
-            "SEED": str(task["seed"]),
-            "OUTPUT_DIR": str(output_dir),
-            "MEMORY_DIR": str(memory_dir),
-            "GPU": gpu,
-            "ROBOTWIN_ASSETS_PATH": settings["assets_path"],
-            "LINGBOT_MODEL_PATH": settings["model_path"],
-            "INFINI_BASE_URL": settings["worker_base_url"],
-            "RPENT_BASE_URL": settings["senior_base_url"],
-            "SESSION_TIMEOUT_S": str(settings["timeout_s"]),
-            "TOOL_TIMEOUT_S": str(settings["timeout_s"]),
-            "MAX_TURNS": str(settings["max_turns"]),
-            "MAX_EPISODE_STEPS": str(settings["max_episode_steps"]),
-            "RPENT_ESCALATION_PLAN": "1" if gpt_plan else "0",
-            "RPENT_ESCALATION_CHECKIN": str(checkin),
-            "RPENT_ESCALATION_ERRORS": str(errors),
-            "VLA_ENDPOINT": settings["vla_endpoints"][gpu],
-        }
-    )
-    if settings["rpent"]:
-        environment["RPENT_BIN"] = settings["rpent"]
-
-    started = time.monotonic()
-    timed_out = False
-    with (output_dir / "stdout.log").open("w", encoding="utf-8") as stdout:
-        process = subprocess.Popen(
-            [str(RUNNER)],
-            cwd=ROOT,
-            env=environment,
-            stdout=stdout,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        try:
-            return_code = process.wait(timeout=settings["subprocess_timeout_s"])
-        except subprocess.TimeoutExpired:
-            return_code = 124
-            timed_out = True
-            stdout.write(
-                f"\n[runner] subprocess timeout after "
-                f"{settings['subprocess_timeout_s']}s\n"
-            )
-            _terminate_process_group(process)
-
     result = {
+        **search_episode(RUNNER, output_dir, task, config, memory_dir, gpu, settings),
         "phase": "ecc-stage2-random-search",
-        "task": task["task_name"],
-        "seed": task["seed"],
-        "task_language": task["task_language"],
-        "gpu": gpu,
         "worker_model": settings["model"],
+        "routing": settings["routing"],
         "worker_reasoning_effort": "none",
         "senior_model": SENIOR_MODEL,
         "senior_reasoning_effort": "high",
@@ -288,13 +194,7 @@ def run_episode(
         "random_seed": settings["random_seed"],
         "task_random_seed": rng_seed,
         "search_order": search_order,
-        "planner_timeout_s": settings["timeout_s"],
-        "tool_timeout_s": settings["timeout_s"],
-        "exit_code": return_code,
-        "subprocess_timeout": timed_out,
-        "elapsed_s": round(time.monotonic() - started, 1),
-        **parse_episode(output_dir),
-        "finished_at": utc_now(),
+        **gpt_usage(output_dir),
     }
     write_json(result_path, result)
     return result
@@ -306,6 +206,7 @@ def rule_matches(existing: dict[str, Any], settings: dict[str, Any]) -> bool:
         existing.get("algorithm") == "random5_plus_fallback"
         and existing.get("random_seed") == settings["random_seed"]
         and existing.get("worker_model") == settings["model"]
+        and existing.get("routing", settings["routing"]) == settings["routing"]
         and existing.get("task") in settings["seeds"]
         and existing.get("search_seed") == settings["seeds"][existing["task"]]
     )
@@ -388,6 +289,7 @@ def search_task(
         "task": task_name,
         "search_seed": task["seed"],
         "worker_model": settings["model"],
+        "routing": settings["routing"],
         "rule": {
             "gpt_plan": chosen["gpt_plan"],
             "checkin_K": chosen["checkin_K"],
@@ -446,6 +348,7 @@ def update_status(
         {
             "phase": "ecc-stage2-random-search",
             "worker_model": settings["model"],
+            "routing": settings["routing"],
             "worker_reasoning_effort": "none",
             "senior_model": SENIOR_MODEL,
             "senior_reasoning_effort": "high",
@@ -667,6 +570,7 @@ def write_batch(
         {
             "stage": "ECC RoboTwin stage 2 random-search ablation",
             "worker_model": settings["model"],
+            "routing": settings["routing"],
             "worker_reasoning_effort": "none",
             "senior_model": SENIOR_MODEL,
             "senior_reasoning_effort": "high",
@@ -708,8 +612,11 @@ def main(*, default_model: str = WORKER_MODEL) -> int:
     args.rules_dir.mkdir(parents=True, exist_ok=True)
 
     gpus = [gpu.strip() for gpu in args.gpus.split(",") if gpu.strip()]
+    if not gpus or len(set(gpus)) != len(gpus):
+        raise ValueError("--gpus requires distinct GPU ids")
     settings: dict[str, Any] = {
         "model": args.model,
+        "routing": routing_controls(),
         "seeds": {t["task_name"]: t["seed"] for t in tasks},
         "assets_path": str(Path(args.assets_path).resolve()),
         "model_path": str(Path(args.model_path).resolve()),

@@ -14,10 +14,18 @@
 
 """RoboTwin planner launchers must accept the API planner's robot context."""
 
+import asyncio
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from pydantic_ai.messages import (
+    ModelRequest,
+    ModelResponse,
+    ToolCallPart,
+    ToolReturnPart,
+)
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import FunctionModel
 
 from rpent.dashboard.events import NullDashboardEventSink
@@ -70,3 +78,32 @@ def test_build_robotwin_planner(
 
     assert original.call_args.kwargs["robot_name"] == "robotwin"
     assert isinstance(planner._model, model_type)
+
+    history = [
+        ModelRequest(
+            parts=[
+                ToolReturnPart("read_text_file", "{}"),
+                ToolReturnPart("view_env_state", "{}"),
+            ]
+        )
+    ]
+    requests = []
+
+    def respond(messages, info):
+        requests.append(messages[-1].parts[-1].content)
+        return ModelResponse(parts=[ToolCallPart("move_to", {})])
+
+    planner._model.senior = FunctionModel(respond)
+
+    def ask():
+        return asyncio.run(
+            planner._model.request(history, None, ModelRequestParameters())
+        )
+
+    assert ask().parts[0].tool_name == "move_to"
+    if launcher is rpent_brace:
+        planner._model.since_senior = planner._model.checkin
+    else:
+        planner._model._next_time_replan = 0
+    assert ask().parts[0].tool_name == "move_to"
+    assert len(requests) == 2 and requests[0] != requests[1]

@@ -85,9 +85,11 @@ class PlanTimedModel(EscalationModel):
             return TIME_REPLAN_REASON
         return None
 
-    def _senior_note(self, reason: str, proposal: dict | None = None) -> str:
+    def _senior_note(
+        self, reason: str, proposal: dict | None = None, *, write_failed: bool = False
+    ) -> str:
         if reason != TIME_REPLAN_REASON:
-            return super()._senior_note(reason, proposal)
+            return super()._senior_note(reason, proposal, write_failed=write_failed)
         note = (
             "[harness] You are the senior planner. A faster worker model runs "
             "most turns of this shared episode; you take this turn because "
@@ -96,12 +98,7 @@ class PlanTimedModel(EscalationModel):
             "corrected plan in a few sentences for the worker, then make the "
             "next tool call yourself. Do not reply with text only."
         )
-        if self.corrections:
-            note += (
-                "\nCloud correction memory for this task (your diagnoses and "
-                "fixes from earlier episodes; apply an entry only when its "
-                "situation matches):\n" + self.corrections
-            )
+        note += self._corrections_note()
         return note
 
 

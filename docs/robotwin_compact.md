@@ -39,7 +39,7 @@ Compact 隐藏 `read_text_file` 和 `list_dir`。API planner 仍可用 `read_ima
 
 先按[实验入口](../scripts/README.md)准备规则、两份记忆、模型服务和环境变量。
 在仓库根目录执行以下命令。先用 `--task-limit 1` 检查一项任务，再用完整清单。
-每轮使用独立目录，相同目录会复用已有的 `result.json`。
+每轮使用独立目录。同一目录内，已有环境判定的成功局和失败局都会保留，缺少判定的局会补跑。
 
 ```bash
 for repeat in 1 2; do

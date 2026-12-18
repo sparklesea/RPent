@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 # Run one LIBERO-Pro or RoboTwin command using only the plan, K and N triggers.
 set -euo pipefail
+unset RACE_LIBERO_FAST RPENT_QWEN_ROUTER RPENT_CANDIDATE_SELECTION
+export RACE_WORKER_MODEL=openai-chat:qwen3.8-27b
+if [ "${1:-}" = --libero-fast ]; then
+  export RACE_LIBERO_FAST=1 RACE_WORKER_MODEL="${RACE_A3B_MODEL:?Set the served Qwen3.6-35B-A3B model ID}"
+  shift
+fi
 if [ "$#" -eq 0 ]; then
-  echo "Usage: $0 COMMAND [ARGS...]" >&2
+  echo "Usage: $0 [--libero-fast] COMMAND [ARGS...]" >&2
   exit 2
 fi
-export RACE_WORKER_MODEL=openai-chat:qwen3.8-27b
 export RPENT_ESCALATION_MAX_SHARE=1 RPENT_ESCALATION_STALL=off RPENT_ESCALATION_MAX_VETOES=0
 unset RPENT_BASELINE RPENT_ESCALATION_TIME_REPLAN_S RPENT_ESCALATION_TAKEOVER \
   RPENT_ESCALATION_VLA_TAKEOVER RPENT_ESCALATION_STOP_VERDICT RPENT_WORKER_ADAPTIVE_THINK \

@@ -124,19 +124,14 @@ class BRACEEventModel(EscalationModel):
     def _trigger(self, messages: list[ModelMessage]) -> str | None:
         results = list(_results(messages))
         if not self.planned:
-            names = {name for name, _ in results}
-            if {
-                "read_text_file",
-                "view_env_state",
-            } <= names or self.requests + 1 >= escalation.PLAN_FALLBACK_REQUEST:
-                return "plan"
-            return None
+            return "plan" if escalation.plan_ready(results, self.requests) else None
         if self.senior_requests >= self.max_share * (self.requests + 1):
             return None
 
         fresh = results[self.reviewed_results :]
         if len(fresh) >= self.errors and all(
-            "error" in result for _, result in fresh[-self.errors :]
+            escalation.tool_failed(name, result)
+            for name, result in fresh[-self.errors :]
         ):
             return "tool_errors"
 
@@ -150,7 +145,9 @@ class BRACEEventModel(EscalationModel):
             return "periodic_checkin"
         return None
 
-    def _senior_note(self, reason: str, proposal: dict | None = None) -> str:
+    def _senior_note(
+        self, reason: str, proposal: dict | None = None, *, write_failed: bool = False
+    ) -> str:
         why = {
             "plan": "the task memory and initial scene are ready; set the plan",
             "tool_errors": "several consecutive tool calls returned errors",
@@ -158,7 +155,7 @@ class BRACEEventModel(EscalationModel):
             "periodic_checkin": "a periodic progress check-in is due",
         }.get(reason)
         if why is None:
-            return super()._senior_note(reason, proposal)
+            return super()._senior_note(reason, proposal, write_failed=write_failed)
 
         note = (
             "[harness] You are the senior planner in an event-triggered BRACE-style "
@@ -167,12 +164,7 @@ class BRACEEventModel(EscalationModel):
             "few sentences, then make the next tool call yourself. Do not reply with "
             "text only."
         )
-        if self.corrections:
-            note += (
-                "\nCloud correction memory for this task (your diagnoses and fixes "
-                "from earlier episodes; apply an entry only when its situation "
-                "matches):\n" + self.corrections
-            )
+        note += self._corrections_note()
         if proposal is not None:
             summary = str(proposal.get("summary", ""))[:1200]
             note += (

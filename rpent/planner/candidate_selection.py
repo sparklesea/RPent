@@ -57,44 +57,24 @@ import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from pydantic_ai.messages import (
     ModelMessage,
-    ModelRequest,
     ModelResponse,
-    ModelResponseStreamEvent,
     TextPart,
     ToolCallPart,
-    UserPromptPart,
 )
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage
 
+from rpent.planner.model_io import ReplayStream, with_note
 from rpent.planner.usage import merge_request_usage, usage_log_fields, usage_values
 
 SELECTOR_LABEL = "[candidate verifier]"
-
-
-def _has_tool_call(response: ModelResponse) -> bool:
-    """Return whether ``response`` proposes at least one tool call."""
-    return any(isinstance(part, ToolCallPart) for part in response.parts)
-
-
-def _append_note(messages: list[ModelMessage], note: str) -> list[ModelMessage]:
-    """Return a copy of ``messages`` with ``note`` appended to its final request."""
-    out = list(messages)
-    for index in range(len(out) - 1, -1, -1):
-        if isinstance(out[index], ModelRequest):
-            out[index] = dataclasses.replace(
-                out[index], parts=[*out[index].parts, UserPromptPart(note)]
-            )
-            return out
-    return [*out, ModelRequest(parts=[UserPromptPart(note)])]
 
 
 def _candidate_record(response: ModelResponse) -> dict[str, Any]:
@@ -253,42 +233,6 @@ def _parse_gate_selection(text: str, count: int) -> tuple[int | None, bool, str]
         return None, True, ""
     selection, reason = _parse_selection(text, count)
     return selection, False, reason
-
-
-@dataclasses.dataclass
-class _ReplayStream(StreamedResponse):
-    """Present an already completed response through the streaming interface."""
-
-    _response: ModelResponse = dataclasses.field(kw_only=True)
-
-    def __post_init__(self) -> None:
-        self._usage = self._response.usage
-        self.provider_response_id = self._response.provider_response_id
-        self.provider_details = self._response.provider_details
-        self.finish_reason = self._response.finish_reason
-
-    async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
-        for index, part in enumerate(self._response.parts):
-            yield self._parts_manager.handle_part(vendor_part_id=index, part=part)
-
-    async def close_stream(self) -> None:
-        pass
-
-    @property
-    def model_name(self) -> str:
-        return self._response.model_name or ""
-
-    @property
-    def provider_name(self) -> str | None:
-        return self._response.provider_name
-
-    @property
-    def provider_url(self) -> str | None:
-        return self._response.provider_url
-
-    @property
-    def timestamp(self) -> datetime:
-        return self._response.timestamp
 
 
 class CandidateSelectionModel(WrapperModel):
@@ -453,7 +397,7 @@ class CandidateSelectionModel(WrapperModel):
             gate_started = time.monotonic()
             try:
                 gate_choice = await self.gate_selector.request(
-                    _append_note(messages, gate_note),
+                    with_note(messages, gate_note),
                     self._merge_settings(
                         model_settings, self.gate_settings, selector=False
                     ),
@@ -529,7 +473,7 @@ class CandidateSelectionModel(WrapperModel):
         self.gpt_escalations += 1
         try:
             choice = await self.selector.request(
-                _append_note(messages, note),
+                with_note(messages, note),
                 self._merge_settings(
                     model_settings, self.selector_settings, selector=True
                 ),
@@ -594,7 +538,7 @@ class CandidateSelectionModel(WrapperModel):
         response = await self.request(
             messages, model_settings, model_request_parameters
         )
-        yield _ReplayStream(
+        yield ReplayStream(
             model_request_parameters=model_request_parameters, _response=response
         )
 

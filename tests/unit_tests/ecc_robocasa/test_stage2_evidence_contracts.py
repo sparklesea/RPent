@@ -267,3 +267,20 @@ def test_rule_names_and_ladder_match_the_ecc_stage2_runner():
 
     assert H.PLAN_FALLBACK_REQUEST == escalation.PLAN_FALLBACK_REQUEST
     assert set(H.SENIOR_REASONS) == {"plan", "stall", "errors", "checkin", "giveup"}
+
+
+def test_replay_distinguishes_legacy_text_handoffs(tmp_path):
+    log = _log(
+        tmp_path, plan=False, checkin=6, errors=4, requests=14, senior_text_at=[7]
+    )
+    expected = _expected(False, 6, 4)
+    assert H.check_escalation(log, expected)["ok"]
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [r["request"] for r in rows if r.get("role") == "senior"] == [7, 13]
+    guidance = next(r for r in rows if r.get("reason") == "after_checkin")
+    assert guidance.pop("counts_toward_checkin") is True
+    log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert any(
+        "after 5 worker requests" in p
+        for p in H.check_escalation(log, expected)["problems"]
+    )

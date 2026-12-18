@@ -44,24 +44,21 @@ import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from pydantic_ai.messages import (
     ModelMessage,
-    ModelRequest,
     ModelResponse,
-    ModelResponseStreamEvent,
     TextPart,
     ToolCallPart,
-    UserPromptPart,
 )
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage
 
+from rpent.planner.model_io import ReplayStream, object_roots, with_note
 from rpent.planner.usage import merge_request_usage, usage_log_fields
 
 ROUTER_LABEL = "[Qwen router]"
@@ -73,18 +70,6 @@ Use the full conversation and the latest observation above. Return "qwen" when t
 
 Do not solve the task, propose an action, or call a tool. Return exactly one JSON object and no other text:
 {{"route": "qwen" or "gpt", "reason": "<short reason>"}}"""
-
-
-def _append_note(messages: list[ModelMessage], note: str) -> list[ModelMessage]:
-    """Return a copy of ``messages`` with ``note`` added to the newest request."""
-    out = list(messages)
-    for index in range(len(out) - 1, -1, -1):
-        if isinstance(out[index], ModelRequest):
-            out[index] = dataclasses.replace(
-                out[index], parts=[*out[index].parts, UserPromptPart(note)]
-            )
-            return out
-    return [*out, ModelRequest(parts=[UserPromptPart(note)])]
 
 
 def _response_text(response: ModelResponse) -> str:
@@ -120,60 +105,6 @@ def _parse_route(text: str) -> tuple[str | None, str]:
         "cloud": "gpt",
     }
     return aliases.get(route), reason
-
-
-def _object_roots(params: ModelRequestParameters) -> ModelRequestParameters:
-    """Restore object-typed roots for strict OpenAI-compatible endpoints."""
-
-    def fix(tool):
-        schema = tool.parameters_json_schema
-        if schema.get("type") == "object":
-            return tool
-        return dataclasses.replace(
-            tool, parameters_json_schema={**schema, "type": "object"}
-        )
-
-    return dataclasses.replace(
-        params,
-        function_tools=[fix(t) for t in params.function_tools],
-        output_tools=[fix(t) for t in params.output_tools],
-    )
-
-
-@dataclasses.dataclass
-class _ReplayStream(StreamedResponse):
-    """Present an already completed response through the streaming interface."""
-
-    _response: ModelResponse = dataclasses.field(kw_only=True)
-
-    def __post_init__(self) -> None:
-        self._usage = self._response.usage
-        self.provider_response_id = self._response.provider_response_id
-        self.provider_details = self._response.provider_details
-        self.finish_reason = self._response.finish_reason
-
-    async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
-        for index, part in enumerate(self._response.parts):
-            yield self._parts_manager.handle_part(vendor_part_id=index, part=part)
-
-    async def close_stream(self) -> None:
-        pass
-
-    @property
-    def model_name(self) -> str:
-        return self._response.model_name or ""
-
-    @property
-    def provider_name(self) -> str | None:
-        return self._response.provider_name
-
-    @property
-    def provider_url(self) -> str | None:
-        return self._response.provider_url
-
-    @property
-    def timestamp(self) -> datetime:
-        return self._response.timestamp
 
 
 class QwenRouterModel(WrapperModel):
@@ -244,7 +175,7 @@ class QwenRouterModel(WrapperModel):
         self.router_calls += 1
         try:
             response = await self.wrapped.request(
-                _append_note(messages, ROUTER_INSTRUCTIONS),
+                with_note(messages, ROUTER_INSTRUCTIONS),
                 self._merge_settings(model_settings, self.router_settings),
                 ModelRequestParameters(),
             )
@@ -303,11 +234,11 @@ class QwenRouterModel(WrapperModel):
             gpt_started = time.monotonic()
             try:
                 response = await self.senior.request(
-                    _append_note(messages, note),
+                    with_note(messages, note),
                     self._merge_settings(
                         model_settings, self.senior_settings, senior=True
                     ),
-                    _object_roots(model_request_parameters),
+                    object_roots(model_request_parameters),
                 )
             except Exception as exc:
                 self._log(
@@ -387,7 +318,7 @@ class QwenRouterModel(WrapperModel):
         response = await self.request(
             messages, model_settings, model_request_parameters
         )
-        yield _ReplayStream(
+        yield ReplayStream(
             model_request_parameters=model_request_parameters, _response=response
         )
 

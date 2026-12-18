@@ -73,7 +73,6 @@ from pydantic_ai.messages import (
     ModelResponse,
     TextPart,
     ToolCallPart,
-    UserPromptPart,
 )
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.wrapper import WrapperModel
@@ -85,9 +84,8 @@ from rpent.planner import timing as timing_
 from rpent.planner.escalation import (
     SENIOR_LABEL,
     _newest_images,
-    _object_roots,
-    _ReplayStream,
 )
+from rpent.planner.model_io import ReplayStream, object_roots, with_note
 
 #: The ``baseline`` value of the config row and the ``RPENT_BASELINE`` name.
 NAME = "cope"
@@ -101,32 +99,17 @@ STEP_KEY = "cope_step"
 BATCH_KEY = "cope_batch"
 #: The config row's name of the batch rule (``max(0, wall - max_i F_i)``), present only with the rule on.
 BATCH_RULE = "max_F"
-#: ``RPENT_COPE_GATE_RETRY``: qg4's ``RPENT_SPEC_GATE_RETRY`` (no default).
 GATE_RETRY_ENV = "RPENT_COPE_GATE_RETRY"
 
 
 def cope_spec(gate_retry: str) -> spec_.SpecConfig:
     """qg4's settings: mode ``qg4``, ``choose_draft`` enum ``fixed``, 4 samples, the gate retry given."""
-    return spec_.SpecConfig(mode=spec_.QG4, choice_enum="fixed", gate_retry=gate_retry)
+    return spec_.SpecConfig(gate_retry=gate_retry)
 
 
-def _append_note(messages: list[ModelMessage], note: str) -> list[ModelMessage]:
-    """Copy of ``messages`` with ``note`` added to the newest request.
-
-    A lone surrogate in the note (a sample's ``"\\ud800"`` escape, decoded and
-    rendered into a gate, selection or verify message) has no UTF-8 form, and the
-    OpenAI SDK would fail to encode the request body before sending it; it is
-    sent as that escape instead. A note without one is unchanged.
-    """
-    note = note.encode("utf-8", "backslashreplace").decode("utf-8")
-    out = list(messages)
-    for index in range(len(out) - 1, -1, -1):
-        if isinstance(out[index], ModelRequest):
-            out[index] = dataclasses.replace(
-                out[index], parts=[*out[index].parts, UserPromptPart(note)]
-            )
-            break
-    return out
+def _safe_note(messages: list[ModelMessage], note: str) -> list[ModelMessage]:
+    """Escape unpaired surrogates from sampled JSON before UTF-8 encoding."""
+    return with_note(messages, note.encode("utf-8", "backslashreplace").decode("utf-8"))
 
 
 class CopeModel(WrapperModel):
@@ -145,10 +128,6 @@ class CopeModel(WrapperModel):
         senior_max_images: int | None = None,
     ) -> None:
         super().__init__(worker)
-        if spec.mode != spec_.QG4 or spec.choice_enum != "fixed":
-            raise ValueError(
-                f"COPE runs qg4 with choice_enum 'fixed', got {spec.as_row()}"
-            )
         if senior_max_images is not None and senior_max_images < 1:
             raise ValueError(
                 f"senior_max_images must be positive, got {senior_max_images}"
@@ -223,7 +202,7 @@ class CopeModel(WrapperModel):
         model = self.senior if senior else self.wrapped
         extra = self.senior_settings if senior else self.worker_settings
         if senior:
-            params = _object_roots(params)
+            params = object_roots(params)
             if self.senior_max_images is not None:
                 messages = _newest_images(messages, self.senior_max_images)
         started = time.monotonic()
@@ -300,7 +279,7 @@ class CopeModel(WrapperModel):
         response = await self.request(
             messages, model_settings, model_request_parameters
         )
-        yield _ReplayStream(
+        yield ReplayStream(
             model_request_parameters=model_request_parameters, _response=response
         )
 
@@ -318,7 +297,7 @@ class CopeModel(WrapperModel):
         """
         spec = self.spec
         request = self.requests + 1
-        row = steps_.new_row(spec.mode)
+        row = steps_.new_row(spec_.QG4)
         row.update(
             window=None,
             choice_codes=None,
@@ -507,7 +486,7 @@ class CopeModel(WrapperModel):
         cancelled = False
         try:
             response = await model.request(
-                _append_note(self._labeled(messages), message), settings, gate_params
+                _safe_note(self._labeled(messages), message), settings, gate_params
             )
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"[:2000]
@@ -595,7 +574,7 @@ class CopeModel(WrapperModel):
 
         A first answer that calls ``choose_draft`` without an offered code gets the
         verify turns' tool error, without "or act as usual"
-        (:func:`spec_verify.choice_error` with ``select_only``), and the senior is
+        (:func:`spec_verify.choice_error`), and the senior is
         asked again in the step (its row has ``attempt`` 2); a second answer
         without an offered code, or a first one that is not a ``choose_draft``
         call, falls back to the most frequent draft. The message's window header
@@ -607,16 +586,15 @@ class CopeModel(WrapperModel):
         # senior's or the gate's pick, see _gate).
         row["window"] = spec_.window_entries(messages, self.window_from)
         self.window_from = len(spec_.tool_returns(messages))
-        row["choice_codes"] = codes = spec.choice_codes(offered)
+        row["choice_codes"] = codes = spec.choice_codes()
         message = steps_.selection_message(
             row["window"],
             drafts,
             spec.samples,
             first=not self.selections,
-            gated=True,
         )
         self.selections += 1
-        senior_messages = _append_note(messages, message)
+        senior_messages = _safe_note(messages, message)
         settings: dict[str, Any] = {**(model_settings or {}), "tool_choice": "required"}
         senior_params = steps_.select_params(params, codes)
         row["tools_sha256"] = spec_.tools_sha256(senior_params)
@@ -662,7 +640,7 @@ class CopeModel(WrapperModel):
                 )
                 return code
             found = (
-                spec_.choice_error(response, offered, select_only=True)
+                spec_.choice_error(response, offered)
                 if len(errors) < spec_.MAX_CHOICE_ERRORS
                 else None
             )

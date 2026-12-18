@@ -77,10 +77,12 @@ from pydantic_ai.settings import ModelSettings
 from rpent.planner.escalation import (
     PLAN_FALLBACK_REQUEST,
     _newest_images,
-    _object_roots,
     _results,
     plan_ready,
 )
+from rpent.planner.model_io import ReplayStream, object_roots, parse_result
+from rpent.planner.model_io import result_error as result_error
+from rpent.planner.model_io import with_note as with_note
 
 #: The methods ``RPENT_BASELINE`` selects (``hsp_plan_sens``: HSP-Plan's pre-registered sensitivity variant).
 BASELINES = ("hsp_plan", "brace", "hsp_plan_sens", "cope", "routellm")
@@ -98,25 +100,6 @@ MAX_SLO_MS = 3_600_000
 
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def result_error(result: Mapping[str, Any]) -> str | None:
-    """Return error text from either a top-level or Toolkit-wrapped step result.
-
-    Real Toolkit stateful tools capture ``{"step": ..., "log": {"command": ..., "result": <raw>}}``,
-    so an action error returned without raising lives under ``result["log"]["result"]["error"]``.
-    """
-    err = result.get("error")
-    if err:
-        return str(err)
-    log = result.get("log")
-    if isinstance(log, Mapping):
-        if log.get("error"):
-            return str(log["error"])
-        inner = log.get("result")
-        if isinstance(inner, Mapping) and inner.get("error"):
-            return str(inner["error"])
-    return None
 
 
 @dataclasses.dataclass
@@ -141,7 +124,7 @@ def events(messages: list[ModelMessage]) -> list[Event]:
                     Event(
                         "return",
                         part.tool_name,
-                        _parsed(part.content),
+                        parse_result(part),
                         part.tool_call_id,
                     )
                 )
@@ -162,9 +145,9 @@ def plan_due(
 def planner_params(params: ModelRequestParameters) -> ModelRequestParameters:
     """The agent's request parameters (its instructions included) with only the corpus file tools.
 
-    The object roots are restored as for the escalation senior (``_object_roots``).
+    The object roots are restored as for the escalation senior (``object_roots``).
     """
-    return _object_roots(
+    return object_roots(
         dataclasses.replace(
             params,
             function_tools=[t for t in params.function_tools if t.name in READ_TOOLS],
@@ -193,21 +176,6 @@ class PlannerCall:
     extra: dict[str, Any] = dataclasses.field(default_factory=dict)
     round: int = 0
     latency_s: float = 0.0
-
-
-def _parsed(content: Any) -> dict:
-    items = content if isinstance(content, list) else [content]
-    for item in items:
-        if isinstance(item, dict):
-            return item
-        if isinstance(item, str):
-            try:
-                value = json.loads(item)
-            except ValueError:
-                continue
-            if isinstance(value, dict):
-                return value
-    return {}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -269,18 +237,6 @@ def reply_text(response: ModelResponse) -> str:
     return "\n".join(p.content for p in response.parts if isinstance(p, TextPart))
 
 
-def with_note(messages: list[ModelMessage], note: str) -> list[ModelMessage]:
-    """Copy of ``messages`` with ``note`` added to the newest request."""
-    out = list(messages)
-    for index in range(len(out) - 1, -1, -1):
-        if isinstance(out[index], ModelRequest):
-            out[index] = dataclasses.replace(
-                out[index], parts=[*out[index].parts, UserPromptPart(note)]
-            )
-            break
-    return out
-
-
 def _read_calls(response: ModelResponse) -> list[ToolCallPart]:
     return [
         p
@@ -292,42 +248,6 @@ def _read_calls(response: ModelResponse) -> list[ToolCallPart]:
 def labeled(response: ModelResponse, label: str) -> ModelResponse:
     """``response`` with a leading text part (kept in the shared history and the transcript)."""
     return dataclasses.replace(response, parts=[TextPart(label), *response.parts])
-
-
-@dataclasses.dataclass
-class _ReplayStream(StreamedResponse):
-    """Present an already completed response through the streaming interface."""
-
-    _response: ModelResponse = dataclasses.field(kw_only=True)
-
-    def __post_init__(self) -> None:
-        self._usage = self._response.usage
-        self.provider_response_id = self._response.provider_response_id
-        self.provider_details = self._response.provider_details
-        self.finish_reason = self._response.finish_reason
-
-    async def _get_event_iterator(self):
-        for index, part in enumerate(self._response.parts):
-            yield self._parts_manager.handle_part(vendor_part_id=index, part=part)
-
-    async def close_stream(self) -> None:
-        pass
-
-    @property
-    def model_name(self) -> str:
-        return self._response.model_name or ""
-
-    @property
-    def provider_name(self) -> str | None:
-        return self._response.provider_name
-
-    @property
-    def provider_url(self) -> str | None:
-        return self._response.provider_url
-
-    @property
-    def timestamp(self):
-        return self._response.timestamp
 
 
 class BaselineModel(WrapperModel):
@@ -438,7 +358,7 @@ class BaselineModel(WrapperModel):
         response = await self.request(
             messages, model_settings, model_request_parameters
         )
-        yield _ReplayStream(
+        yield ReplayStream(
             model_request_parameters=model_request_parameters, _response=response
         )
 

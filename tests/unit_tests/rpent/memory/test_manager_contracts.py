@@ -504,8 +504,10 @@ def test_replace_mode_swaps_in_the_solved_cells_own_task_memory(
         "libero_terminated": True
     }
     archive = memory_dir / "_internal" / "replaced"
-    assert (archive / f"task-family_libero10_task_t2__before_{cell}.md").read_text().endswith(
-        "Inherited write-up.\n"
+    assert (
+        (archive / f"task-family_libero10_task_t2__before_{cell}.md")
+        .read_text()
+        .endswith("Inherited write-up.\n")
     )
     assert json.loads((archive / cell / f"{cell}.json").read_text()) == {"by": "cloud"}
 

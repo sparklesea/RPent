@@ -114,7 +114,6 @@ import os
 import time
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping
 from contextlib import asynccontextmanager
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -123,7 +122,6 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
-    ModelResponseStreamEvent,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -134,6 +132,14 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 
 from rpent.planner import timing as timing_
+from rpent.planner.model_io import (
+    ReplayStream,
+    is_act,
+    object_roots,
+    parse_result,
+    result_error,
+    with_note,
+)
 
 MOTION_TOOLS = frozenset(
     {
@@ -257,21 +263,14 @@ def _results(messages: list[ModelMessage]) -> Iterator[tuple[str, dict]]:
         for part in message.parts:
             if not isinstance(part, ToolReturnPart):
                 continue
-            content = part.content if isinstance(part.content, list) else [part.content]
-            parsed: dict = {}
-            for item in content:
-                if isinstance(item, dict):
-                    parsed = item
-                    break
-                if isinstance(item, str):
-                    try:
-                        value = json.loads(item)
-                    except ValueError:
-                        continue
-                    if isinstance(value, dict):
-                        parsed = value
-                        break
-            yield part.tool_name, parsed
+            yield part.tool_name, parse_result(part)
+
+
+def tool_failed(name: str, result: dict) -> bool:
+    """A successful state read can contain an earlier action's error."""
+    if name == "view_env_state":
+        return bool(result.get("error"))
+    return bool(result_error(result))
 
 
 def plan_ready(
@@ -282,7 +281,7 @@ def plan_ready(
     """Plan after reading memory and the initial scene, or at the fallback request."""
     if requests + 1 >= fallback:
         return True
-    names = {name for name, result in results if "error" not in result}
+    names = {name for name, result in results if not tool_failed(name, result)}
     return "view_env_state" in names and not names.isdisjoint(
         {"read_text_file", "read_memory"}
     )
@@ -294,18 +293,6 @@ def _eef(result: dict) -> list[float] | None:
     if isinstance(pos, list) and len(pos) == 3:
         return [float(v) for v in pos]
     return None
-
-
-def _acted(tool: str, result: dict) -> bool:
-    """Whether a tool result is a state-changing call's: its ``log.command.action`` is the tool itself.
-
-    The toolkit's state capture after every non-readonly tool records the command,
-    so an act's result names its own tool; ``view_env_state`` shows a recorded
-    step whose command is an earlier act's.
-    """
-    log = result.get("log")
-    command = log.get("command") if isinstance(log, dict) else None
-    return isinstance(command, dict) and command.get("action") == tool
 
 
 def _recorded_step(result: dict) -> tuple[int, dict, bool] | None:
@@ -434,42 +421,6 @@ def _has_tool_call(response: ModelResponse) -> bool:
     return any(isinstance(part, ToolCallPart) for part in response.parts)
 
 
-def _object_roots(params: ModelRequestParameters) -> ModelRequestParameters:
-    """Restore object-typed tool roots for strict OpenAI-compatible endpoints.
-
-    The API planner relaxes numeric leaves for providers that quote numbers,
-    and that relaxation also widens the root to ``["object", "string"]``.
-    OpenAI Responses rejects any function whose parameters root is not an
-    object, so the senior receives the same tools with an object root.
-    """
-
-    def fix(tool):
-        schema = tool.parameters_json_schema
-        if schema.get("type") == "object":
-            return tool
-        return dataclasses.replace(
-            tool, parameters_json_schema={**schema, "type": "object"}
-        )
-
-    return dataclasses.replace(
-        params,
-        function_tools=[fix(t) for t in params.function_tools],
-        output_tools=[fix(t) for t in params.output_tools],
-    )
-
-
-def _append_note(messages: list[ModelMessage], note: str) -> list[ModelMessage]:
-    """Copy of ``messages`` with ``note`` added to the newest request."""
-    out = list(messages)
-    for index in range(len(out) - 1, -1, -1):
-        if isinstance(out[index], ModelRequest):
-            out[index] = dataclasses.replace(
-                out[index], parts=[*out[index].parts, UserPromptPart(note)]
-            )
-            break
-    return out
-
-
 def _prepend_initial_note(
     messages: list[ModelMessage], note: str
 ) -> list[ModelMessage]:
@@ -482,42 +433,6 @@ def _prepend_initial_note(
             )
             break
     return out
-
-
-@dataclasses.dataclass
-class _ReplayStream(StreamedResponse):
-    """Present an already completed response through the streaming interface."""
-
-    _response: ModelResponse = dataclasses.field(kw_only=True)
-
-    def __post_init__(self) -> None:
-        self._usage = self._response.usage
-        self.provider_response_id = self._response.provider_response_id
-        self.provider_details = self._response.provider_details
-        self.finish_reason = self._response.finish_reason
-
-    async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
-        for index, part in enumerate(self._response.parts):
-            yield self._parts_manager.handle_part(vendor_part_id=index, part=part)
-
-    async def close_stream(self) -> None:
-        pass
-
-    @property
-    def model_name(self) -> str:
-        return self._response.model_name or ""
-
-    @property
-    def provider_name(self) -> str | None:
-        return self._response.provider_name
-
-    @property
-    def provider_url(self) -> str | None:
-        return self._response.provider_url
-
-    @property
-    def timestamp(self) -> datetime:
-        return self._response.timestamp
 
 
 def _newest_images(messages: list[ModelMessage], keep: int) -> list[ModelMessage]:
@@ -744,7 +659,7 @@ class EscalationModel(WrapperModel):
                 if max(math.dist(p, center) for p in window) < STALL_SPAN_M:
                     return "stall"
         elif self.stall == "first_frame":
-            frames = [p for name, r in fresh if _acted(name, r) if (p := _eef(r))]
+            frames = [p for name, r in fresh if is_act(name, r) if (p := _eef(r))]
             if len(frames) >= STALL_WINDOW:
                 window = frames[-STALL_WINDOW:]
                 moved = max(math.dist(p, window[0]) for p in window[1:])
@@ -752,7 +667,7 @@ class EscalationModel(WrapperModel):
                     self._seen = {"frames": len(window), "max_disp_m": round(moved, 6)}
                     return "stall"
         if len(fresh) >= self.errors and all(
-            "error" in r for _, r in fresh[-self.errors :]
+            tool_failed(name, r) for name, r in fresh[-self.errors :]
         ):
             return "errors"
         if self.since_senior >= self.checkin:
@@ -1071,7 +986,7 @@ class EscalationModel(WrapperModel):
         model = self.senior if senior else self.wrapped
         extra = dict(self.senior_settings if senior else self.worker_settings)
         if senior:
-            params = _object_roots(params)
+            params = object_roots(params)
             if self.senior_max_images is not None:
                 messages = _newest_images(messages, self.senior_max_images)
         elif self.worker_corrections and self.corrections:
@@ -1088,6 +1003,9 @@ class EscalationModel(WrapperModel):
             "reason": reason,
             "model": model.model_name,
         }
+        if role == "worker" and reason and reason.startswith("after_"):
+            # Older logs omit this marker and reset K after the entire turn.
+            record["counts_toward_checkin"] = True
         if senior and self.corrections:
             record["corrections_chars"] = len(self.corrections)
         if senior and reason in ("stall", TIME_REPLAN) and self._seen is not None:
@@ -1188,7 +1106,7 @@ class EscalationModel(WrapperModel):
         response = await self._call(
             "senior",
             reason,
-            _append_note(messages, note),
+            with_note(messages, note),
             model_settings,
             model_request_parameters,
         )
@@ -1255,7 +1173,8 @@ class EscalationModel(WrapperModel):
                 }
             )
         worker_stopped = False
-        if not _has_tool_call(response):
+        handed_back = not _has_tool_call(response)
+        if handed_back:
             # A text-only reply would end the run; hand the guidance to the worker.
             guidance = "\n".join(
                 p.content for p in response.parts if isinstance(p, TextPart)
@@ -1272,7 +1191,7 @@ class EscalationModel(WrapperModel):
             worker = await self._call(
                 "worker",
                 f"after_{reason}",
-                _append_note(messages, worker_note),
+                with_note(messages, worker_note),
                 model_settings,
                 model_request_parameters,
             )
@@ -1302,6 +1221,9 @@ class EscalationModel(WrapperModel):
             control=reason == "control",
             vla=reason in (VLA_TAKEOVER, RANDOM_TAKEOVER),
         )
+        if handed_back:
+            # The worker acted within this same planner turn, after the senior.
+            self.since_senior = 1
         return response
 
     def _advance(
@@ -1338,7 +1260,7 @@ class EscalationModel(WrapperModel):
         response = await self.request(
             messages, model_settings, model_request_parameters
         )
-        yield _ReplayStream(
+        yield ReplayStream(
             model_request_parameters=model_request_parameters, _response=response
         )
 

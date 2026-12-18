@@ -65,11 +65,9 @@ from pydantic_ai.settings import ModelSettings
 
 from rpent.planner.escalation import (
     SENIOR_LABEL,
-    _append_note,
     _newest_images,
-    _object_roots,
-    _ReplayStream,
 )
+from rpent.planner.model_io import ReplayStream, object_roots, with_note
 
 #: The ``baseline`` value of the config row and the ``RPENT_BASELINE`` name.
 NAME = "routellm"
@@ -498,7 +496,7 @@ class RouterModel(WrapperModel):
             }
         )
         sent = (
-            _append_note(messages, decision.note)
+            with_note(messages, decision.note)
             if decision.note is not None
             else messages
         )
@@ -518,7 +516,7 @@ class RouterModel(WrapperModel):
             worker = await self._call(
                 "worker",
                 "after_routed",
-                _append_note(messages, f"{SENIOR_LABEL} {guidance}"),
+                with_note(messages, f"{SENIOR_LABEL} {guidance}"),
                 model_settings,
                 model_request_parameters,
                 model="worker",
@@ -541,7 +539,7 @@ class RouterModel(WrapperModel):
         response = await self.request(
             messages, model_settings, model_request_parameters
         )
-        yield _ReplayStream(
+        yield ReplayStream(
             model_request_parameters=model_request_parameters, _response=response
         )
 
@@ -591,7 +589,7 @@ class RouterModel(WrapperModel):
         target = self.senior if senior else self.wrapped
         extra = self.senior_settings if senior else self.worker_settings
         if senior:
-            params = _object_roots(params)
+            params = object_roots(params)
             if self.senior_max_images is not None:
                 messages = _newest_images(messages, self.senior_max_images)
         record: dict[str, Any] = {

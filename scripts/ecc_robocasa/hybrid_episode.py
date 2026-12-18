@@ -689,6 +689,7 @@ def check_escalation(
 
     for request in numbers:
         entry = by_request[request]
+        after_senior = int(any(w.get("counts_toward_checkin") for w in entry["worker"]))
         if vla:
             vla_marks_at(request)
         capped = seniors >= max_share * request
@@ -709,7 +710,7 @@ def check_escalation(
                 problems.append(
                     f"VLA takeover request {request} is the takeover's {turns}th (tmax={tmax})"
                 )
-            since = 0  # exempt from the share cap; the check-in count restarts
+            since = after_senior  # VLA takeovers are exempt from the share cap.
             continue
         if active:
             role = "the senior" if entry["senior"] else "the worker"
@@ -838,7 +839,7 @@ def check_escalation(
                             f"takeover #{takeovers_seen} at request {request} exceeds max_takeovers={expected_max_takeovers}"
                         )
                     control_left = expected_takeover
-            since = 0
+            since = after_senior
             planned = True
         elif plain:
             if must_stop_finish:

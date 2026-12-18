@@ -12,73 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Verify turns of the escalation wrapper: the worker drafts, the senior chooses (opt-in).
-
-``RPENT_SPEC=1`` (with ``RPENT_ESCALATION=1``, no takeover, no events mode)
-turns every senior turn into a verify turn. The worker's exact next request is
-sent ``RPENT_SPEC_SAMPLES`` times (default 4) in parallel, with the provider's
-default sampling and without the worker's retry wrapper. A reply's tool calls,
-all of them in order, are its sample, and the samples are grouped into drafts
-A, B, ... (the same tools with the same arguments in the same order, each
-coordinate within ``RPENT_SPEC_COORD_TOL_M``, default 0.02 m, call by call;
-most frequent first, ties by sample index). Samples still running after
-``RPENT_SPEC_SAMPLE_TIMEOUT_S`` (default 120) are cancelled. The senior's request
-is the usual one plus one more user message (the worker's state-changing calls
-since the senior's last turn, then the drafts) and one more tool,
-``choose_draft(code)``. ``RPENT_SPEC_CHOICE_ENUM`` (no default) sets its enum:
-``present`` lists the codes offered, and the tool comes only with drafts;
-``fixed`` lists every code a turn can have (A-D for 4 samples) in every senior
-request, so the senior's tool list never changes. If the senior's first call is
-``choose_draft`` with an offered code, the chosen draft's calls run in its place
-(ACCEPT for A, PICK otherwise): the first under the senior's call id, a later
-one under that id with ``_2``, ``_3``, ...; the senior's other calls are
-dropped. A first ``choose_draft`` call without an offered code gets a tool
-error in the same turn: the senior's next request has its reply up to that call
-and pydantic-ai's retry prompt naming the valid codes, and that reply gives the
-verdict (at most :data:`MAX_CHOICE_ERRORS` such errors per turn; each is logged).
-Anything else is an OVERRIDE and runs as a plain senior turn, without
-``choose_draft`` (a ``choose_draft`` call left in the reply is removed and
-logged as an invalid choice). Without any draft (every sample text-only or
-failed: NO_DRAFTS) the turn is a plain senior turn. A give-up turn takes no
-samples: the worker's intercepted ``finish`` is the only draft.
-
-``RPENT_SPEC_MODE`` selects when the senior comes in:
-
-- ``s1`` (default): at the wrapper's usual turns (plan, stall, errors, check-in
-  every ``RPENT_ESCALATION_CHECKIN`` requests, give-up);
-- ``s2`` (with ``RPENT_ESCALATION_CHECKIN=window``): the check-in counter is
-  replaced by a window of the worker's state-changing calls since the senior's
-  last turn (reason ``window``, once it holds k calls). k starts at
-  ``RPENT_SPEC_K0`` and after a verify turn becomes k + 1 on ACCEPT, stays on
-  PICK or NO_DRAFTS, and halves on OVERRIDE, within ``RPENT_SPEC_KMIN`` (1) and
-  ``RPENT_SPEC_KMAX`` (8). ``RPENT_SPEC_AIMD_SCOPE`` sets which verify turns
-  move k (``all``; ``window``: the window turns only; ``no_giveup``: all but
-  the give-up review) and ``RPENT_SPEC_AIMD_MATCH`` how an OVERRIDE that makes
-  a draft's calls (all of them, in order) counts for k (``override``; ``draft``:
-  as that draft's ACCEPT or PICK; the verdict stays OVERRIDE). These three have
-  no default;
-- ``b4``, ``mv`` and ``qg4`` (:mod:`rpent.planner.spec_steps`): every worker
-  step is sampled; the senior selects one sample (``b4``), the majority is
-  taken (``mv``, without the senior), or the worker itself picks a candidate
-  as a gate and the senior selects as in ``b4`` only when the gate picks none
-  (``qg4``, which needs ``RPENT_SPEC_CHOICE_ENUM=fixed`` and
-  ``RPENT_SPEC_GATE_RETRY``: ``wrapper`` sends the gate's request through the
-  worker's retry wrapper, ``none`` sends it once; no default).
-
-``RPENT_SPEC_DRAFT_TIME`` (``count`` or ``exclude``; no default in ``s1`` and
-``s2``) sets whether a turn's draft batch counts toward the planner's
-active-time budget or is excluded from it like a retry backoff
-(:mod:`rpent.planner.timing`). ``b4``, ``mv`` and ``qg4`` take none: their
-samples are the steps, and their time counts.
-
-A tool result is state-changing (an *act* call) when its JSON names its own
-tool in ``log.command.action``, as the toolkit's state capture after every
-non-readonly tool does; perception and file tools are *look* calls and never
-enter the window. The senior's own calls (a chosen draft included) never enter
-it either; the worker's call after a text-only senior reply does. Every verify
-turn writes one ``spec`` row to ``escalation.jsonl`` and the config row records
-the settings under ``spec``.
-"""
+"""Sample, group and validate COPE candidate actions."""
 
 from __future__ import annotations
 
@@ -87,7 +21,6 @@ import dataclasses
 import hashlib
 import json
 import math
-import os
 import re
 import string
 import time
@@ -108,44 +41,19 @@ from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 
-SPEC_MODES = ("s1", "s2", "b4", "mv", "qg4")
-#: Modes whose senior turns are verify turns (the escalation wrapper's routing).
-VERIFY_MODES = ("s1", "s2")
-#: Modes that sample every worker step (:mod:`rpent.planner.spec_steps`).
-STEP_MODES = ("b4", "mv", "qg4")
-#: The mode whose worker gates its own samples before the senior selects.
+from rpent.planner.model_io import is_act, parse_result
+
 QG4 = "qg4"
-#: ``RPENT_SPEC_GATE_RETRY`` (``qg4`` only, no default): ``wrapper`` sends the gate's
-#: request through the worker's retry wrapper (rate limits, server errors and transient
-#: failures retried, the backoff excluded from the active time); ``none`` sends it once.
 GATE_RETRIES = ("wrapper", "none")
-#: The S2 trigger, and the ``RPENT_ESCALATION_CHECKIN`` value that selects it.
-WINDOW = "window"
 CHOOSE_DRAFT = "choose_draft"
 #: Tool errors a verify turn returns for ``choose_draft`` without an offered code;
 #: pydantic-ai's default retry budget for the agent's own tools.
 MAX_CHOICE_ERRORS = 1
-#: ``RPENT_SPEC_CHOICE_ENUM``: ``present`` lists only the codes offered, and
-#: ``choose_draft`` comes only with drafts; ``fixed`` lists every code a turn can
-#: have (A-D for 4 samples) in every request that can choose.
-CHOICE_ENUMS = ("present", "fixed")
-#: A verify turn that did not complete (the senior call failed, or the turn was cancelled) is ``ERROR``.
-VERDICTS = ("ACCEPT", "PICK", "OVERRIDE", "NO_DRAFTS", "ERROR")
-DEFAULT_K_MIN = 1
-DEFAULT_K_MAX = 8
 DEFAULT_SAMPLES = 4
 #: Draft codes are letters; at most this many samples (codes A-H).
 MAX_SAMPLES = 8
 DEFAULT_COORD_TOL_M = 0.02
 DEFAULT_SAMPLE_TIMEOUT_S = 120.0
-#: ``RPENT_SPEC_DRAFT_TIME``: whether the draft batches count toward the active-time budget.
-DRAFT_TIMES = ("count", "exclude")
-#: ``RPENT_SPEC_AIMD_SCOPE`` (s2): which verify turns move k.
-AIMD_SCOPES = ("all", WINDOW, "no_giveup")
-#: ``RPENT_SPEC_AIMD_MATCH`` (s2): how an OVERRIDE that makes a draft's call counts for k.
-AIMD_MATCHES = ("override", "draft")
-#: The give-up review's trigger (the wrapper's reason).
-GIVEUP = "giveup"
 #: Arguments compared by distance (within the tolerance), per tool.
 COORDINATE_FIELDS: Mapping[str, tuple[str, ...]] = {
     "move_to": ("xyz",),
@@ -157,288 +65,43 @@ WINDOW_ARGS_CHARS = 200
 REASON_CHARS = 160
 #: Error text kept in a spec row's window entry.
 LOG_TEXT_CHARS = 2000
-HEADER = "[spec verify] Since your last turn Qwen made these state-changing calls:"
 EMPTY_WINDOW = "- (none)"
-FOOTER = (
-    "To accept a draft, call choose_draft with its code and nothing else. "
-    "Otherwise act as usual."
-)
-CHOOSE_DRAFT_DESCRIPTION = (
-    "Accept one of Qwen's sampled next calls from the [spec verify] message; "
-    "it then runs as your own call."
-)
-#: Every variable :func:`spec_from_env` reads.
-ENV_VARS = (
-    "RPENT_SPEC",
-    "RPENT_SPEC_MODE",
-    "RPENT_SPEC_K0",
-    "RPENT_SPEC_KMIN",
-    "RPENT_SPEC_KMAX",
-    "RPENT_SPEC_SAMPLES",
-    "RPENT_SPEC_COORD_TOL_M",
-    "RPENT_SPEC_SAMPLE_TIMEOUT_S",
-    "RPENT_SPEC_DRAFT_TIME",
-    "RPENT_SPEC_AIMD_SCOPE",
-    "RPENT_SPEC_AIMD_MATCH",
-    "RPENT_SPEC_CHOICE_ENUM",
-    "RPENT_SPEC_GATE_RETRY",
-)
-#: The window variables, which apply to ``s2`` only.
-WINDOW_VARS = (
-    "RPENT_SPEC_K0",
-    "RPENT_SPEC_KMIN",
-    "RPENT_SPEC_KMAX",
-    "RPENT_SPEC_AIMD_SCOPE",
-    "RPENT_SPEC_AIMD_MATCH",
-)
 _NUMBER = re.compile(r"^\s*-?\d+(\.\d+)?([eE][-+]?\d+)?\s*$")
 
 
 @dataclasses.dataclass(frozen=True)
 class SpecConfig:
-    """Settings of the verify turns and sampled steps (see the module docstring)."""
+    """COPE uses a fixed tool schema across decisions, even with fewer valid drafts."""
 
-    mode: str = "s1"
-    #: The window's first k; ``s2`` needs it (no default), ``s1`` has no window.
-    k0: int | None = None
-    k_min: int = DEFAULT_K_MIN
-    k_max: int = DEFAULT_K_MAX
+    gate_retry: str
     samples: int = DEFAULT_SAMPLES
     coord_tol_m: float = DEFAULT_COORD_TOL_M
     sample_timeout_s: float = DEFAULT_SAMPLE_TIMEOUT_S
-    #: One of :data:`DRAFT_TIMES`; required in ``s1``/``s2`` (no default). ``b4``,
-    #: ``mv`` and ``qg4`` take none: their samples are the steps, which always count.
-    draft_time: str | None = None
-    #: ``s2`` only, required: one of :data:`AIMD_SCOPES` and of :data:`AIMD_MATCHES`.
-    aimd_scope: str | None = None
-    aimd_match: str | None = None
-    #: One of :data:`CHOICE_ENUMS`; required where the senior chooses (not ``mv``);
-    #: ``qg4`` takes ``fixed`` only.
-    choice_enum: str | None = None
-    #: ``qg4`` only, required: one of :data:`GATE_RETRIES` (no default).
-    gate_retry: str | None = None
 
     def __post_init__(self) -> None:
-        if self.mode not in SPEC_MODES:
-            raise ValueError(
-                f"spec mode must be one of {SPEC_MODES}, got {self.mode!r}"
-            )
-        if self.window and (
-            self.k0 is None or not 1 <= self.k_min <= self.k0 <= self.k_max
-        ):
-            raise ValueError(
-                f"spec s2 needs 1 <= k_min <= k0 <= k_max (k0 has no default), got "
-                f"{self.k_min}, {self.k0}, {self.k_max}"
-            )
-        if self.stepwise:
-            if self.draft_time not in (None, "count"):
-                raise ValueError(
-                    f"spec {self.mode} samples every step, and that time always counts"
-                )
-            object.__setattr__(self, "draft_time", "count")
-        elif self.draft_time not in DRAFT_TIMES:
-            raise ValueError(
-                f"spec draft_time must be one of {DRAFT_TIMES} (no default), "
-                f"got {self.draft_time!r}"
-            )
-        if self.window and (
-            self.aimd_scope not in AIMD_SCOPES or self.aimd_match not in AIMD_MATCHES
-        ):
-            raise ValueError(
-                f"spec s2 needs aimd_scope in {AIMD_SCOPES} and aimd_match in "
-                f"{AIMD_MATCHES} (no default), got {self.aimd_scope!r}, {self.aimd_match!r}"
-            )
-        if not self.window and (self.aimd_scope or self.aimd_match):
-            raise ValueError("spec aimd_scope and aimd_match apply to s2 only")
-        if self.senior and self.choice_enum not in CHOICE_ENUMS:
-            raise ValueError(
-                f"spec {self.mode} needs choice_enum in {CHOICE_ENUMS} (no default), "
-                f"got {self.choice_enum!r}"
-            )
-        if not self.senior and self.choice_enum is not None:
-            raise ValueError("spec mv has no senior: choice_enum does not apply")
-        if self.mode == QG4 and self.choice_enum != "fixed":
-            raise ValueError(
-                f"spec qg4 needs choice_enum 'fixed', got {self.choice_enum!r}"
-            )
-        if self.mode == QG4 and self.gate_retry not in GATE_RETRIES:
-            raise ValueError(
-                f"spec qg4 needs gate_retry in {GATE_RETRIES} (no default), "
-                f"got {self.gate_retry!r}"
-            )
-        if self.mode != QG4 and self.gate_retry is not None:
-            raise ValueError(f"spec gate_retry applies to qg4 only, not {self.mode}")
+        if self.gate_retry not in GATE_RETRIES:
+            raise ValueError(f"gate_retry must be one of {GATE_RETRIES}")
         if not 1 <= self.samples <= MAX_SAMPLES:
-            raise ValueError(
-                f"spec samples must be 1-{MAX_SAMPLES}, got {self.samples}"
-            )
+            raise ValueError(f"samples must be 1-{MAX_SAMPLES}")
         if not self.coord_tol_m >= 0 or not self.sample_timeout_s > 0:
-            raise ValueError("spec coord_tol_m must be >= 0 and sample_timeout_s > 0")
+            raise ValueError("coord_tol_m must be >= 0 and sample_timeout_s > 0")
 
-    @property
-    def window(self) -> bool:
-        """Whether the senior comes in on the act-call window (``s2``)."""
-        return self.mode == "s2"
-
-    @property
-    def stepwise(self) -> bool:
-        """Whether every worker step is sampled (``b4``, ``mv``, ``qg4``)."""
-        return self.mode in STEP_MODES
-
-    @property
-    def senior(self) -> bool:
-        """Whether the senior chooses among the drafts (every mode but ``mv``)."""
-        return self.mode != "mv"
-
-    def choice_codes(self, offered: Sequence[str]) -> list[str] | None:
-        """The ``choose_draft`` enum of a request that offers ``offered``; None: no tool.
-
-        ``present``: the offered codes, and no tool without drafts. ``fixed``:
-        every code a turn can have, drafts or not, so the tool list never changes.
-        """
-        if self.choice_enum == "fixed":
-            return list(string.ascii_uppercase[: self.samples])
-        return list(offered) or None
+    def choice_codes(self) -> list[str]:
+        return list(string.ascii_uppercase[: self.samples])
 
     def as_row(self) -> dict[str, Any]:
-        """The config row's ``spec`` entry; the window's k is null outside ``s2``.
-
-        ``gate_retry`` is listed in ``qg4`` only, so the other modes' rows are unchanged.
-        """
+        """Keep legacy window keys for existing benchmark log readers."""
         return {
-            "mode": self.mode,
-            "samples": self.samples,
-            "coord_tol_m": self.coord_tol_m,
-            "sample_timeout_s": self.sample_timeout_s,
-            "k0": self.k0 if self.window else None,
-            "k_min": self.k_min if self.window else None,
-            "k_max": self.k_max if self.window else None,
-            "draft_time": self.draft_time,
-            "aimd_scope": self.aimd_scope if self.window else None,
-            "aimd_match": self.aimd_match if self.window else None,
-            "choice_enum": self.choice_enum,
-            **({"gate_retry": self.gate_retry} if self.mode == QG4 else {}),
+            **dataclasses.asdict(self),
+            "mode": QG4,
+            "k0": None,
+            "k_min": None,
+            "k_max": None,
+            "draft_time": "count",
+            "aimd_scope": None,
+            "aimd_match": None,
+            "choice_enum": "fixed",
         }
-
-
-def spec_from_env(environ: Mapping[str, str] | None = None) -> SpecConfig | None:
-    """The verify-turn settings when ``RPENT_SPEC=1``; None when it is unset or 0.
-
-    Any other value of ``RPENT_SPEC``, any ``RPENT_SPEC_*`` variable while it is
-    off, a window variable outside ``s2``, a draft time in ``b4``/``mv``/``qg4``,
-    a choice enum in ``mv`` and a gate retry outside ``qg4`` are refused rather
-    than ignored. These have no default: ``RPENT_SPEC_DRAFT_TIME``
-    (``s1``/``s2``), ``RPENT_SPEC_CHOICE_ENUM`` (all but ``mv``; ``fixed`` in
-    ``qg4``), ``RPENT_SPEC_GATE_RETRY`` (``qg4``), and in ``s2``
-    ``RPENT_SPEC_K0``, ``RPENT_SPEC_AIMD_SCOPE`` and ``RPENT_SPEC_AIMD_MATCH``.
-    """
-    env = os.environ if environ is None else environ
-    flag = env.get("RPENT_SPEC") or "0"
-    stray = [name for name in ENV_VARS[1:] if env.get(name)]
-    if flag not in ("0", "1") or (flag == "0" and stray):
-        raise ValueError(
-            f"RPENT_SPEC must be 1 for the verify turns (got {flag!r}; also set: {stray})"
-        )
-    if flag == "0":
-        return None
-    mode = env.get("RPENT_SPEC_MODE") or "s1"
-    if mode != "s2" and (window := [n for n in WINDOW_VARS if env.get(n)]):
-        raise ValueError(f"{window} apply only with RPENT_SPEC_MODE=s2")
-    if mode != QG4 and env.get("RPENT_SPEC_GATE_RETRY"):
-        raise ValueError("RPENT_SPEC_GATE_RETRY applies only with RPENT_SPEC_MODE=qg4")
-    refused = {
-        "b4": ["RPENT_SPEC_DRAFT_TIME"],
-        "mv": ["RPENT_SPEC_DRAFT_TIME", "RPENT_SPEC_CHOICE_ENUM"],
-        QG4: ["RPENT_SPEC_DRAFT_TIME"],
-    }
-    if extra := [name for name in refused.get(mode, []) if env.get(name)]:
-        raise ValueError(f"RPENT_SPEC_MODE={mode} takes no {extra}")
-    required = {
-        "s1": ["RPENT_SPEC_DRAFT_TIME", "RPENT_SPEC_CHOICE_ENUM"],
-        "s2": [
-            "RPENT_SPEC_DRAFT_TIME",
-            "RPENT_SPEC_CHOICE_ENUM",
-            "RPENT_SPEC_K0",
-            "RPENT_SPEC_AIMD_SCOPE",
-            "RPENT_SPEC_AIMD_MATCH",
-        ],
-        "b4": ["RPENT_SPEC_CHOICE_ENUM"],
-        QG4: ["RPENT_SPEC_CHOICE_ENUM", "RPENT_SPEC_GATE_RETRY"],
-    }.get(mode, [])
-    if missing := [name for name in required if not env.get(name)]:
-        raise ValueError(f"RPENT_SPEC_MODE={mode} needs {missing} (no default)")
-
-    def number(name: str, default: float | None, kind: type) -> Any:
-        raw = env.get(name)
-        try:
-            return kind(raw) if raw else default
-        except ValueError:
-            raise ValueError(f"{name} must be a {kind.__name__}, got {raw!r}") from None
-
-    return SpecConfig(
-        mode=mode,
-        k0=number("RPENT_SPEC_K0", None, int),
-        k_min=number("RPENT_SPEC_KMIN", DEFAULT_K_MIN, int),
-        k_max=number("RPENT_SPEC_KMAX", DEFAULT_K_MAX, int),
-        samples=number("RPENT_SPEC_SAMPLES", DEFAULT_SAMPLES, int),
-        coord_tol_m=number("RPENT_SPEC_COORD_TOL_M", DEFAULT_COORD_TOL_M, float),
-        sample_timeout_s=number(
-            "RPENT_SPEC_SAMPLE_TIMEOUT_S", DEFAULT_SAMPLE_TIMEOUT_S, float
-        ),
-        draft_time=env.get("RPENT_SPEC_DRAFT_TIME") or None,
-        aimd_scope=env.get("RPENT_SPEC_AIMD_SCOPE") or None,
-        aimd_match=env.get("RPENT_SPEC_AIMD_MATCH") or None,
-        choice_enum=env.get("RPENT_SPEC_CHOICE_ENUM") or None,
-        gate_retry=env.get("RPENT_SPEC_GATE_RETRY") or None,
-    )
-
-
-def aimd(k: int, verdict: str, config: SpecConfig) -> int:
-    """The next window size: k + 1 on ACCEPT, k // 2 on OVERRIDE, else k (within bounds)."""
-    if verdict == "ACCEPT":
-        return min(k + 1, config.k_max)
-    if verdict == "OVERRIDE":
-        return max(k // 2, config.k_min)
-    return k
-
-
-def aimd_verdict(
-    trigger: str, verdict: str, matched: str | None, config: SpecConfig
-) -> str | None:
-    """The verdict an ``s2`` verify turn's k follows; None when the turn leaves k alone.
-
-    Outside ``aimd_scope`` (``window``: a turn of another trigger; ``no_giveup``:
-    the give-up review) k stays. With ``aimd_match="draft"`` an OVERRIDE that
-    makes draft ``matched``'s calls counts as ACCEPT for A, PICK otherwise.
-    """
-    if not config.window:
-        return None
-    if (config.aimd_scope == WINDOW and trigger != WINDOW) or (
-        config.aimd_scope == "no_giveup" and trigger == GIVEUP
-    ):
-        return None
-    if verdict == "OVERRIDE" and matched is not None and config.aimd_match == "draft":
-        return "ACCEPT" if matched == "A" else "PICK"
-    return verdict
-
-
-# -- the window: the worker's state-changing calls since the senior's last turn --
-
-
-def parse_result(part: ToolReturnPart) -> dict:
-    """A tool return's JSON object (the first dict, or JSON-object string, in its content)."""
-    content = part.content if isinstance(part.content, list) else [part.content]
-    for item in content:
-        if isinstance(item, dict):
-            return item
-        if isinstance(item, str):
-            try:
-                value = json.loads(item)
-            except ValueError:
-                continue
-            if isinstance(value, dict):
-                return value
-    return {}
 
 
 def tool_returns(messages: Sequence[ModelMessage]) -> list[ToolReturnPart]:
@@ -461,13 +124,6 @@ def tool_calls(messages: Sequence[ModelMessage]) -> dict[str, ToolCallPart]:
         for part in message.parts
         if isinstance(part, ToolCallPart)
     }
-
-
-def is_act(tool: str, result: Mapping[str, Any]) -> bool:
-    """Whether a result is a state-changing call's: its ``log.command.action`` is ``tool``."""
-    log = result.get("log")
-    command = log.get("command") if isinstance(log, dict) else None
-    return isinstance(command, dict) and command.get("action") == tool
 
 
 def compact(value: Any) -> str:
@@ -745,15 +401,6 @@ def draft_lines(drafts: Sequence[Draft], sampled: int) -> list[str]:
     return [header, *(draft_line(draft, sampled) for draft in drafts)]
 
 
-def verdict_message(
-    window: Sequence[Mapping[str, Any]], drafts: Sequence[Draft], sampled: int
-) -> str:
-    """The user message appended to a verify turn's senior request (``s1``, ``s2``)."""
-    return "\n".join(
-        [HEADER, *window_lines(window), *draft_lines(drafts, sampled), FOOTER]
-    )
-
-
 def draft_line(draft: Draft, sampled: int) -> str:
     """One draft of the verdict message: code, frequency, then every call in order.
 
@@ -764,13 +411,8 @@ def draft_line(draft: Draft, sampled: int) -> str:
     return f"{draft.code} {draft.freq}/{sampled} {calls}"
 
 
-def choose_draft_tool(
-    codes: Sequence[str], description: str = CHOOSE_DRAFT_DESCRIPTION
-) -> ToolDefinition:
-    """The verify turn's extra senior tool; its enum lists only ``codes``.
-
-    ``description`` is the verify turns' unless given (``b4`` has its own).
-    """
+def choose_draft_tool(codes: Sequence[str], description: str) -> ToolDefinition:
+    """Offer the fixed set of draft codes to the senior."""
     return ToolDefinition(
         name=CHOOSE_DRAFT,
         description=description,
@@ -780,15 +422,6 @@ def choose_draft_tool(
             "required": ["code"],
             "additionalProperties": False,
         },
-    )
-
-
-def with_choose_draft(
-    params: ModelRequestParameters, codes: Sequence[str]
-) -> ModelRequestParameters:
-    """``params`` with ``choose_draft`` appended after the existing tools."""
-    return dataclasses.replace(
-        params, function_tools=[*params.function_tools, choose_draft_tool(codes)]
     )
 
 
@@ -811,106 +444,10 @@ def _call_row(part: ToolCallPart) -> dict[str, Any]:
     }
 
 
-def chosen_calls(choice: ToolCallPart, draft: Draft) -> list[ToolCallPart]:
-    """The draft's calls as the senior's, in place of its ``choose_draft`` call ``choice``.
-
-    The first keeps the senior's call id and item id. Each later call of a
-    multi-call draft gets that call id with ``_2``, ``_3``, ... and no item id,
-    so every call pairs with its own result on both wires.
-    """
-    first = dataclasses.replace(
-        choice, tool_name=draft.part.tool_name, args=draft.part.args
-    )
-    return [
-        first,
-        *(
-            dataclasses.replace(
-                choice,
-                tool_name=part.tool_name,
-                args=part.args,
-                tool_call_id=f"{choice.tool_call_id}_{n}",
-                id=None,
-            )
-            for n, part in enumerate(draft.rest, 2)
-        ),
-    ]
-
-
-def apply_verdict(
-    response: ModelResponse, drafts: Sequence[Draft]
-) -> tuple[ModelResponse, dict[str, Any]]:
-    """The senior's reply with its choice applied, and the spec row's verdict fields.
-
-    ACCEPT (code A) or PICK: the reply's first call is ``choose_draft`` with a
-    listed code. That call becomes the chosen draft's calls, all of them in
-    order (:func:`chosen_calls`), and the reply keeps its model name, usage and
-    text, so it stays the senior's turn in the history. The reply's other calls
-    are dropped. Otherwise OVERRIDE (NO_DRAFTS when there are no drafts): every
-    ``choose_draft`` call (a later one, or a first one without an offered code
-    once the turn's :func:`choice_error` budget is spent) is removed, since the
-    agent has no such tool, and the rest of the reply runs.
-    """
-    parts = response.parts
-    calls = [i for i, part in enumerate(parts) if isinstance(part, ToolCallPart)]
-    by_code = {draft.code: draft for draft in drafts}
-    if calls and parts[calls[0]].tool_name == CHOOSE_DRAFT:
-        first = parts[calls[0]]
-        code = first.args_as_dict().get("code")
-        if isinstance(code, str) and code in by_code:
-            chosen = chosen_calls(first, by_code[code])
-            kept: list[Any] = []
-            for i, part in enumerate(parts):
-                if i == calls[0]:
-                    kept += chosen
-                elif i not in calls:
-                    kept.append(part)
-            return dataclasses.replace(response, parts=kept), {
-                "verdict": "ACCEPT" if code == drafts[0].code else "PICK",
-                "code": code,
-                "invalid_choice": None,
-                "executed": [_call_row(part) for part in chosen],
-                "dropped": [_call_row(parts[i]) for i in calls[1:]],
-            }
-    invalid = [
-        {"position": n, **_call_row(parts[i])}
-        for n, i in enumerate(calls)
-        if parts[i].tool_name == CHOOSE_DRAFT
-    ]
-    if invalid:
-        response = dataclasses.replace(
-            response,
-            parts=[
-                part
-                for part in parts
-                if not (
-                    isinstance(part, ToolCallPart) and part.tool_name == CHOOSE_DRAFT
-                )
-            ],
-        )
-    return response, {
-        "verdict": "OVERRIDE" if drafts else "NO_DRAFTS",
-        "code": None,
-        "invalid_choice": invalid or None,
-        "executed": [
-            _call_row(part) for part in response.parts if isinstance(part, ToolCallPart)
-        ],
-        "dropped": [],
-    }
-
-
 def choice_error(
-    response: ModelResponse, offered: Sequence[str], *, select_only: bool = False
+    response: ModelResponse, offered: Sequence[str]
 ) -> tuple[ModelResponse, RetryPromptPart, dict[str, Any]] | None:
-    """The tool error for a reply whose first call is ``choose_draft`` without an offered code.
-
-    None for any other reply. Otherwise the reply up to that call (the senior's
-    next request repeats it), pydantic-ai's retry prompt answering the call and
-    naming the valid codes (``offered``), and the spec row's entry: the call,
-    the error, the reply's later calls (dropped) and its text. A verify turn's
-    senior may act instead ("or act as usual"); ``select_only`` (a ``b4`` or
-    ``qg4`` selection, whose only tool is ``choose_draft``) leaves that out. A
-    selection always has drafts, so the no-drafts text is a verify turn's.
-    """
+    """Retry an invalid code once, preserving the tool call ID and offered choices."""
     parts = response.parts
     calls = [i for i, part in enumerate(parts) if isinstance(part, ToolCallPart)]
     if not calls or parts[calls[0]].tool_name != CHOOSE_DRAFT:
@@ -924,15 +461,12 @@ def choice_error(
         if isinstance(code, str)
         else "No code was given."
     )
-    act = "" if select_only else ", or act as usual"
-    if not offered:
-        valid = "This turn has no drafts, so no code is valid: act as usual."
-    elif len(offered) == 1:
-        valid = f"The only valid code is {offered[0]}: call choose_draft with it{act}."
+    if len(offered) == 1:
+        valid = f"The only valid code is {offered[0]}: call choose_draft with it."
     else:
         valid = (
             f"The valid codes are {', '.join(offered)}: call choose_draft with one "
-            f"of them{act}."
+            f"of them."
         )
     error = RetryPromptPart(
         f"{named} {valid}", tool_name=CHOOSE_DRAFT, tool_call_id=call.tool_call_id
@@ -953,20 +487,6 @@ def choice_error(
 def reply_calls(response: ModelResponse) -> list[ToolCallPart]:
     """A reply's tool calls in order (a sample's whole call sequence)."""
     return [part for part in response.parts if isinstance(part, ToolCallPart)]
-
-
-def matched_draft(
-    response: ModelResponse, drafts: Sequence[Draft], tol_m: float
-) -> str | None:
-    """The code of the draft whose calls are the reply's calls (:func:`same_calls`), or None.
-
-    Recorded for an OVERRIDE: the senior made a draft's calls itself, all of
-    them in order and nothing else, instead of choosing it with ``choose_draft``.
-    """
-    made = reply_calls(response)
-    if not made:
-        return None
-    return next((d.code for d in drafts if same_calls(made, d.parts, tol_m)), None)
 
 
 def reply_text(response: ModelResponse) -> str:

@@ -13,7 +13,8 @@ Evaluation uses the rules from Stage 2.
 
 For each K, try worker planning followed by cloud planning with error threshold N = 4.
 Then keep cloud planning and the shorter K and try N = 3 and 2. Stop at the first
-success and use the last rule if all six fail. K counts worker requests.
+success and use the last rule if all six fail. K counts worker requests, including
+a worker acting immediately after a text-only senior reply.
 
 Run from the repository root with the robot dependencies installed. Use absolute paths.
 Export `INFINI_BASE_URL`, `INFINI_API_KEY`, `RPENT_BASE_URL` and `RPENT_API_KEY` in the
@@ -46,6 +47,22 @@ For the previous search defaults, call `run_ecc_stage2.py` directly with `--lega
 (K = 12, 6, seed 2, Qwen3.6). Run evaluation directly too, so the worker comes
 from the saved rule. Older rules without a worker field default to Qwen3.6.
 
+For [LIBERO-Pro fast mode](https://arxiv.org/pdf/2612.20788#page=9), set
+`RACE_A3B_MODEL` to the served Qwen3.6-35B-A3B ID including provider prefix.
+The following evaluation reads the same frozen rules and overrides K only for
+the two long (`libero_10_*`) and two goal suites. It leaves the rule files intact.
+
+```bash
+export RACE_A3B_MODEL
+RUNNER_SCRIPT=run_ecc_rules.sh scripts/race_paper.sh --libero-fast \
+  python scripts/ecc/run_escalation_batch80.py "$OUT/test-fast" --seeds 1 --repeats 3
+```
+
+The summary counts only the selected cells. A launch that never reached turn 1
+stays pending after retries and returns a nonzero batch exit code. Started failures
+remain in the denominator. For older correction runs, the standalone rule launcher
+still reads `CORR_DIR`. The retired Stage 3 generator is available at commit `2946b30`.
+
 ## RoboTwin
 
 Set `GPT_MEMORY` to the source corpus containing `task-specific/<task>_s0.json`
@@ -73,6 +90,19 @@ The old Qwen3.8 and Compact commands delegate to the common runners. Random sear
 requires a separate rules directory when old rules lack worker metadata.
 For solo evaluation, the HF profile reads the repository's `memory/robotwin`
 directory. Use `--memory-profile local` for a custom Stage 1 corpus.
+
+[Replanning and random search](../docs/robotwin_brace_hsp_plan_ablation.md)
+use the same task split. Search shares the conversation between models. Evaluation
+also renders a separate GPT memory for the senior. The optional Qwen router and
+candidate verifier follow `RACE_WORKER_MODEL` and implement separate experiments
+from RouteLLM and COPE.
+
+The LIBERO-Pro and RoboTwin rule launchers reject a matching search and evaluation
+seed for the same task. A warning means a legacy rule lacks that seed. New RoboTwin
+rules also record the routing controls and reject a mismatch at evaluation.
+RoboTwin retries only episodes without a Boolean environment outcome, retaining
+the previous attempt in `.attempts/`. Check `pending_count` in `summary.json`
+before computing success rates. An incomplete batch exits with a nonzero status.
 
 ## RoboCasa365
 

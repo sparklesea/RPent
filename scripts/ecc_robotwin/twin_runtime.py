@@ -16,13 +16,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -180,12 +183,16 @@ def environment_result(output_dir: Path) -> dict[str, Any]:
     if states_path.is_file():
         try:
             states = json.loads(states_path.read_text(encoding="utf-8"))
-            outcomes = [
-                (step.get("result") or {}).get("episode_status", {}).get("eval_success")
-                for step in states.get("steps") or []
-            ]
-            if any(isinstance(value, bool) for value in outcomes):
-                environment_success = any(value is True for value in outcomes)
+            for step in states.get("steps") or []:
+                # The recorded state also covers episodes without an action result.
+                for key in ("state", "result"):
+                    status = (step.get(key) or {}).get("episode_status") or {}
+                    value = status.get("eval_success")
+                    if isinstance(value, bool):
+                        environment_success = value
+                        break
+                if environment_success:
+                    break
         except (OSError, json.JSONDecodeError):
             environment_success = None
     return {
@@ -195,19 +202,25 @@ def environment_result(output_dir: Path) -> dict[str, Any]:
     }
 
 
-def parse_episode(output_dir: Path) -> dict[str, Any]:
-    gpt_calls = 0
-    escalation_path = output_dir / "escalation.jsonl"
-    if escalation_path.is_file():
-        for line in escalation_path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            try:
-                gpt_calls += json.loads(line).get("role") == "senior"
-            except json.JSONDecodeError:
-                # A timeout can interrupt the last write.
-                continue
+def log_rows(path: Path) -> list[dict[str, Any]]:
+    rows = []
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError:
+                    # The watchdog can interrupt the final write.
+                    continue
+    return rows
 
+
+def parse_episode(output_dir: Path) -> dict[str, Any]:
+    senior = Counter(
+        str(row.get("reason") or "unknown")
+        for row in log_rows(output_dir / "escalation.jsonl")
+        if row.get("role") == "senior"
+    )
     turns = None
     finish_status = None
     transcripts = sorted(output_dir.glob("transcript_*.json"))
@@ -221,7 +234,125 @@ def parse_episode(output_dir: Path) -> dict[str, Any]:
 
     return {
         **environment_result(output_dir),
-        "gpt_calls": gpt_calls,
+        "gpt_calls": sum(senior.values()),
+        "senior_reason_counts": dict(senior),
         "turns": turns,
         "finish_status": finish_status,
     }
+
+
+def routing_controls() -> dict:
+    """The three additional intervention controls used by the episode launcher."""
+    return {
+        "max_share": float(os.getenv("RPENT_ESCALATION_MAX_SHARE") or "0.2"),
+        "stall": os.getenv("RPENT_ESCALATION_STALL") or None,
+        "max_vetoes": int(os.getenv("RPENT_ESCALATION_MAX_VETOES") or "3"),
+    }
+
+
+def launch_episode(
+    runner: Path,
+    output_dir: Path,
+    task: dict,
+    gpu: str,
+    endpoint: str,
+    settings: dict,
+    extra: dict,
+) -> dict:
+    """Run one episode in its own process group and retain failed launch logs."""
+    if output_dir.exists() and any(output_dir.iterdir()):
+        if not any(
+            (output_dir / f).exists()
+            for f in ("stdout.log", "states.json", "result.json")
+        ):
+            raise FileExistsError(f"Unrecognized episode directory: {output_dir}")
+        # A retry must not read a prior transcript or append to its call log.
+        archive = output_dir.parent / ".attempts"
+        archive.mkdir(exist_ok=True)
+        output_dir.rename(archive / f"{output_dir.name}-{time.time_ns()}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    timeout = settings["subprocess_timeout_s"]
+    budget = settings.get("planner_timeout_s", settings["timeout_s"])
+    env = {
+        **os.environ,
+        "TASK_NAME": task["task_name"],
+        "SEED": str(task["seed"]),
+        "GPU": gpu,
+        "VLA_ENDPOINT": endpoint,
+        "OUTPUT_DIR": str(output_dir.resolve()),
+        "ROBOTWIN_ASSETS_PATH": str(Path(settings["assets_path"]).resolve()),
+        "LINGBOT_MODEL_PATH": str(Path(settings["model_path"]).resolve()),
+        "SESSION_TIMEOUT_S": str(budget),
+        "TOOL_TIMEOUT_S": str(budget),
+        "MAX_TURNS": str(settings["max_turns"]),
+        "MAX_EPISODE_STEPS": str(settings["max_episode_steps"]),
+        **extra,
+    }
+    if settings.get("rpent"):
+        env["RPENT_BIN"] = settings["rpent"]
+    started = time.monotonic()
+    timed_out = False
+    with (output_dir / "stdout.log").open("w", encoding="utf-8") as log:
+        process = subprocess.Popen(
+            [str(runner)],
+            cwd=ROOT,
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            code = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            code = 124
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=20)
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            log.write(f"\n[runner] subprocess timeout after {timeout}s\n")
+    return {
+        "task": task["task_name"],
+        "seed": task["seed"],
+        "task_language": task["task_language"],
+        "gpu": gpu,
+        "planner_timeout_s": budget,
+        "tool_timeout_s": budget,
+        "exit_code": code,
+        "subprocess_timeout": timed_out,
+        "elapsed_s": round(time.monotonic() - started, 1),
+        "finished_at": utc_now(),
+        **parse_episode(output_dir),
+    }
+
+
+def search_episode(
+    runner: Path,
+    output_dir: Path,
+    task: dict,
+    config: tuple[bool, int, int],
+    memory_dir: Path,
+    gpu: str,
+    settings: dict,
+) -> dict:
+    plan, k, n = config
+    return launch_episode(
+        runner,
+        output_dir,
+        task,
+        gpu,
+        settings["vla_endpoints"][gpu],
+        settings,
+        {
+            "RACE_WORKER_MODEL": settings["model"],
+            "MEMORY_DIR": str(memory_dir.resolve()),
+            "INFINI_BASE_URL": settings["worker_base_url"],
+            "RPENT_BASE_URL": settings["senior_base_url"],
+            "RPENT_ESCALATION_PLAN": str(int(plan)),
+            "RPENT_ESCALATION_CHECKIN": str(k),
+            "RPENT_ESCALATION_ERRORS": str(n),
+        },
+    )
